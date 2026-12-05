@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Data;
 using System.Diagnostics;
 using System.Globalization;
@@ -15,7 +16,7 @@ using SqlServerMcp.Tools;
 
 namespace SqlServerMcp.Sql;
 
-public sealed class SqlMetadataService
+public sealed partial class SqlMetadataService
 {
     private const int DefaultModuleContextLines = 3;
     private const int MaxModuleContextLines = 50;
@@ -28,14 +29,30 @@ public sealed class SqlMetadataService
     private const int DefaultCompactDiffLinesPerSide = 120;
     private const int MaxConfiguredDiffHunks = 50;
     private const int MaxConfiguredDiffLinesPerSide = 1000;
+    internal const int InlineTableColumnLimit = 60;
+    internal const int InlineTotalColumnLimit = 120;
+    internal const double ReferencedColumnCandidateThreshold = 0.52;
+    internal const double HighSimilarityColumnThreshold = 0.65;
+    internal const double UnscopedColumnCandidateThreshold = 0.45;
+    private const int MaxReferencedObjectsForErrorSuggestions = 16;
+    private const int MaxInvalidColumnsForErrorSuggestions = 10;
     private static readonly TimeSpan ModuleCatalogFreshness = TimeSpan.FromSeconds(10);
+    private static readonly Regex Sql207InvalidColumnRegex = new(
+        @"(?:Invalid column name\s+'(?<value>[^']+)'|列名\s*'(?<value>[^']+)'\s*无效)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private static readonly Regex QuotedReferenceRegex = new(
+        @"'(?<value>[^']+)'",
+        RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private static readonly Regex FallbackReferencedTableRegex = new(
+        @"\b(?:FROM|JOIN)\s+(?<target>(?:\[(?:[^\]\r\n]|\]\])+\]|[\p{L}_][\p{L}\p{N}_$#@]*)(?:\s*\.\s*(?:\[(?:[^\]\r\n]|\]\])+\]|[\p{L}_][\p{L}\p{N}_$#@]*)?)*)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
     private static readonly Regex TempTableNameRegex = new(@"(?<![#\w])#[A-Za-z_][A-Za-z0-9_]*", RegexOptions.Compiled);
     private static readonly Regex SqlBatchSeparatorRegex = new(@"^\s*GO(?:\s+\d+)?\s*;?\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex SqlModuleCreateRegex = new(
         @"^\s*(?:CREATE\s+OR\s+ALTER|CREATE|ALTER)\s+(PROC(?:EDURE)?|FUNCTION|VIEW|TRIGGER)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex SqlSessionSetRegex = new(
-        @"^\s*SET\s+(?:ANSI_NULLS|QUOTED_IDENTIFIER)\s+(?:ON|OFF)\s*;?\s*$",
+        @"^\s*SET\s+(?:ANSI_NULLS|QUOTED_IDENTIFIER|NOCOUNT)\s+(?:ON|OFF)\s*;?\s*$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex SqlIdentifierCandidateRegex = new(
         @"\[[^\]\r\n]+\]|[@#]?[\p{L}_][\p{L}\p{N}_$#@]*",
@@ -89,28 +106,45 @@ public sealed class SqlMetadataService
         "is_active"
     ];
 
+    private static readonly string? LoadedAssemblySha256 = ComputeLoadedAssemblySha256();
+
     private readonly SqlServerMcpOptions _options;
     private readonly SqlConnectionFactory _connectionFactory;
     private readonly ReadonlySqlGuard _sqlGuard;
+    private readonly DdlDeploymentSqlGuard _deploymentGuard;
     private readonly SemaphoreSlim _moduleCatalogRefreshLock = new(1, 1);
     private readonly SemaphoreSlim _dependencyEdgeRefreshLock = new(1, 1);
-    private ModuleCatalogSnapshot? _moduleCatalogSnapshot;
-    private DependencyEdgeSnapshot? _dependencyEdgeSnapshot;
+    private readonly ConcurrentDictionary<string, ModuleCatalogSnapshot> _moduleCatalogSnapshots = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DependencyEdgeSnapshot> _dependencyEdgeSnapshots = new(StringComparer.OrdinalIgnoreCase);
 
     public SqlMetadataService(
         SqlServerMcpOptions options,
         SqlConnectionFactory connectionFactory,
-        ReadonlySqlGuard sqlGuard)
+        ReadonlySqlGuard sqlGuard,
+        DdlDeploymentSqlGuard? deploymentGuard = null)
     {
+        _ = LoadedAssemblySha256;
         _options = options;
         _connectionFactory = connectionFactory;
         _sqlGuard = sqlGuard;
+        _deploymentGuard = deploymentGuard ?? new DdlDeploymentSqlGuard(options);
     }
 
     internal void ClearMetadataCaches()
     {
-        Volatile.Write(ref _moduleCatalogSnapshot, null);
-        Volatile.Write(ref _dependencyEdgeSnapshot, null);
+        _moduleCatalogSnapshots.Clear();
+        _dependencyEdgeSnapshots.Clear();
+    }
+
+    internal void ClearDatabaseMetadataCaches(string database)
+    {
+        if (string.IsNullOrWhiteSpace(database))
+        {
+            return;
+        }
+
+        _moduleCatalogSnapshots.TryRemove(database, out _);
+        _dependencyEdgeSnapshots.TryRemove(database, out _);
     }
 
     public async Task<object> TestConnectionAsync(CancellationToken cancellationToken)
@@ -129,7 +163,10 @@ public sealed class SqlMetadataService
 
         if (!await reader.ReadAsync(cancellationToken))
         {
-            throw new SqlMcpException(ErrorCodes.SqlConnectionFailed, "Connection test returned no rows.");
+            throw new SqlMcpException(
+                ErrorCodes.SqlConnectionFailed,
+                "Connection test returned no rows.",
+                hint: SqlConnectionFactory.ConnectionFailedHint);
         }
 
         return new
@@ -261,7 +298,7 @@ public sealed class SqlMetadataService
                 errorCode = ex.ErrorCode,
                 message = ex.Message,
                 detail = ex.Detail,
-                hint = ex.Hint
+                hint = ex.Hint ?? SqlServerToolService.BuildSqlErrorHint(ex.ErrorCode)
             };
         }
         catch (Exception ex)
@@ -280,6 +317,8 @@ public sealed class SqlMetadataService
         {
             ok = error is null,
             mcpServerVersion,
+            mcpInformationalVersion = GetInformationalVersion(),
+            mcpAssemblySha256 = GetLoadedAssemblySha256(),
             serverVersion = mcpServerVersion,
             serverVersionSemantics = "compatibility_alias_of_mcpServerVersion",
             sqlServerProductVersion,
@@ -289,7 +328,9 @@ public sealed class SqlMetadataService
             {
                 configPath = _options.ConfigPath,
                 server = _options.Server,
-                database = _options.Database,
+                database = _connectionFactory.CurrentDatabase,
+                defaultDatabase = _options.Database,
+                allowedDatabases = _options.GetEffectiveAllowedDatabases(),
                 credentialTarget = _options.CredentialTarget,
                 runtime = new
                 {
@@ -303,6 +344,17 @@ public sealed class SqlMetadataService
             },
             limits = _options.Limits,
             security = _options.Security,
+            deployment = new
+            {
+                allowModuleDeployment = _options.Deployment.AllowModuleDeployment,
+                allowAdditiveTableDdl = _options.Deployment.AllowAdditiveTableDdl,
+                writableDatabases = _options.Deployment.WritableDatabases,
+                allowedSchemas = _options.Deployment.AllowedSchemas,
+                isCurrentDatabaseWritable = _options.Deployment.IsEnabled
+                    && _options.Deployment.WritableDatabases.Any(
+                        db => db.Equals(_connectionFactory.CurrentDatabase, StringComparison.OrdinalIgnoreCase)),
+                backupDirectory = _options.Deployment.IsEnabled ? _options.Deployment.ResolvedBackupDirectory : null
+            },
             compare = new
             {
                 repoExcludePatterns = _options.Compare.RepoExcludePatterns
@@ -474,6 +526,33 @@ public sealed class SqlMetadataService
             ?? "unknown";
     }
 
+    internal static string GetInformationalVersion()
+    {
+        return typeof(SqlMetadataService).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+            ?? GetServerVersion();
+    }
+
+    internal static string? GetLoadedAssemblySha256() => LoadedAssemblySha256;
+
+    private static string? ComputeLoadedAssemblySha256()
+    {
+        try
+        {
+            var location = typeof(SqlMetadataService).Assembly.Location;
+            if (string.IsNullOrWhiteSpace(location) || !File.Exists(location))
+            {
+                return null;
+            }
+
+            using var stream = new FileStream(location, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public async Task<object> FindObjectsAsync(
         string keyword,
         string[]? objectTypes,
@@ -630,7 +709,21 @@ public sealed class SqlMetadataService
         int? limit,
         CancellationToken cancellationToken)
     {
-        var (requestedSchema, requestedName) = ParseObjectReference(name, schema);
+        var (resolvedDatabase, requestedSchema, requestedName) = _options.ResolveQualifiedObject(
+            null,
+            schema,
+            name,
+            "dbo",
+            _connectionFactory.CurrentDatabase);
+        if (!IsSafeIdentifier(requestedSchema) || !IsSafeIdentifier(requestedName))
+        {
+            throw new SqlMcpException(
+                ErrorCodes.ConfigInvalid,
+                "Object reference contains an invalid identifier.",
+                name);
+        }
+
+        using var _ = _connectionFactory.UseDatabase(resolvedDatabase);
         var effectiveLimit = Math.Clamp(limit ?? 10, 1, 50);
         var typeCodes = ObjectTypeMapper.MapAllTypes(objectTypes);
         var parameters = new List<SqlParameter>();
@@ -712,16 +805,15 @@ public sealed class SqlMetadataService
         string? sql,
         CancellationToken cancellationToken)
     {
-        var quotedReference = Regex.Match(message, @"'(?<value>[^']+)'");
-        if (!quotedReference.Success)
-        {
-            return [];
-        }
-
-        var requested = quotedReference.Groups["value"].Value;
         if (sqlErrorNumber == 208)
         {
-            var resolved = await ResolveObjectAsync(requested, null, null, 5, cancellationToken);
+            var quotedReference = QuotedReferenceRegex.Match(message);
+            if (!quotedReference.Success)
+            {
+                return [];
+            }
+
+            var resolved = await ResolveObjectAsync(quotedReference.Groups["value"].Value, null, null, 5, cancellationToken);
             var element = JsonSerializer.SerializeToElement(resolved, JsonResponse.Options);
             return element.GetProperty("candidates")
                 .EnumerateArray()
@@ -735,55 +827,806 @@ public sealed class SqlMetadataService
             return [];
         }
 
-        const string columnSql = """
-                                 SELECT TOP (20000)
-                                     schema_name=S.name,
-                                     object_name=O.name,
-                                     column_name=C.name
-                                 FROM sys.columns C
-                                 INNER JOIN sys.objects O ON O.object_id=C.object_id
-                                 INNER JOIN sys.schemas S ON S.schema_id=O.schema_id
-                                 WHERE O.is_ms_shipped=0 AND O.type IN (N'U', N'V')
-                                 ORDER BY S.name, O.name, C.column_id;
-                                 """;
+        var invalidColumns = ExtractInvalidColumnNames(message);
+        if (invalidColumns.Length == 0)
+        {
+            return [];
+        }
+
+        var referencedObjects = ExtractReferencedObjectNames(sql);
+        var currentDatabase = _connectionFactory.CurrentDatabase;
+        if (referencedObjects.Count > 0)
+        {
+            var scope = ResolveReferencedObjectScope(referencedObjects, currentDatabase, _options);
+            var scopedRows = new List<(string? Database, string Schema, string ObjectName, string ColumnName)>();
+
+            foreach (var batch in scope.AllowedBatches)
+            {
+                var (scopedSql, scopedParameters) = BuildReferencedObjectColumnsQuery(batch.Objects);
+                try
+                {
+                    using var _ = _connectionFactory.UseDatabase(batch.Database);
+                    var batchRows = await QueryAsync(
+                        scopedSql,
+                        scopedParameters,
+                        reader => (
+                            Database: (string?)batch.Database,
+                            Schema: reader.GetString("schema_name"),
+                            ObjectName: reader.GetString("object_name"),
+                            ColumnName: reader.GetString("column_name")),
+                        cancellationToken);
+                    scopedRows.AddRange(batchRows);
+                }
+                catch (Exception) when (!cancellationToken.IsCancellationRequested && scope.AllowedBatches.Count > 1)
+                {
+                    // Preserve suggestions from remaining accessible databases if one cross-database query fails.
+                }
+            }
+
+            return RankColumnSuggestions(
+                invalidColumns,
+                scopedRows,
+                scope.AllowedReferences,
+                currentDatabase,
+                scope.SkippedNotes);
+        }
+
+        var unscopedParameters = new List<SqlParameter>(invalidColumns.Length);
+        var matchPredicates = new List<string>(invalidColumns.Length);
+        for (var i = 0; i < invalidColumns.Length; i++)
+        {
+            var paramName = $"@requested{i}";
+            var value = invalidColumns[i];
+            unscopedParameters.Add(new SqlParameter(paramName, SqlDbType.NVarChar, 128)
+            {
+                Value = value.Length <= 128 ? value : value[..128]
+            });
+            matchPredicates.Add($"CHARINDEX({paramName}, C.name) > 0 OR CHARINDEX(C.name, {paramName}) > 0");
+        }
+
+        var columnSql = $"""
+                         SELECT TOP (5000)
+                             schema_name=S.name,
+                             object_name=O.name,
+                             column_name=C.name
+                         FROM sys.columns C
+                         INNER JOIN sys.objects O ON O.object_id=C.object_id
+                         INNER JOIN sys.schemas S ON S.schema_id=O.schema_id
+                         WHERE O.is_ms_shipped=0 AND O.type IN (N'U', N'V')
+                         ORDER BY
+                             CASE WHEN {string.Join(" OR ", matchPredicates)} THEN 0 ELSE 1 END,
+                             ABS(LEN(C.name) - LEN(@requested0)),
+                             S.name, O.name, C.column_id;
+                         """;
         var rows = await QueryAsync(
             columnSql,
-            [],
-            reader => new
-            {
-                Schema = reader.GetString("schema_name"),
-                ObjectName = reader.GetString("object_name"),
-                ColumnName = reader.GetString("column_name")
-            },
+            unscopedParameters,
+            reader => (
+                Database: (string?)currentDatabase,
+                Schema: reader.GetString("schema_name"),
+                ObjectName: reader.GetString("object_name"),
+                ColumnName: reader.GetString("column_name")),
             cancellationToken);
-        return rows
-            .Select(row =>
+        return RankColumnSuggestions(invalidColumns, rows, currentDatabase: currentDatabase);
+    }
+
+    internal static string[] ExtractInvalidColumnNames(string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return [];
+        }
+
+        var matches = Sql207InvalidColumnRegex.Matches(message);
+        if (matches.Count == 0)
+        {
+            matches = QuotedReferenceRegex.Matches(message);
+        }
+
+        var results = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (Match match in matches)
+        {
+            var value = match.Groups["value"].Value.Trim();
+            if (!string.IsNullOrWhiteSpace(value) && seen.Add(value))
             {
-                var distance = ComputeLevenshteinDistance(
-                    requested.ToUpperInvariant(),
-                    row.ColumnName.ToUpperInvariant());
-                var maxLength = Math.Max(requested.Length, row.ColumnName.Length);
-                var similarity = maxLength == 0 ? 1.0 : 1.0 - (double)distance / maxLength;
-                var containsBoost = row.ColumnName.Contains(requested, StringComparison.OrdinalIgnoreCase)
-                                    || requested.Contains(row.ColumnName, StringComparison.OrdinalIgnoreCase)
-                    ? 0.25
-                    : 0;
-                return new
+                results.Add(value);
+                if (results.Count >= MaxInvalidColumnsForErrorSuggestions)
                 {
-                    row.Schema,
-                    row.ObjectName,
-                    row.ColumnName,
-                    Score = similarity + containsBoost
-                };
-            })
-            .Where(candidate => candidate.Score >= 0.45)
-            .OrderByDescending(candidate => candidate.Score)
-            .ThenBy(candidate => candidate.Schema, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(candidate => candidate.ObjectName, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(candidate => candidate.ColumnName, StringComparer.OrdinalIgnoreCase)
-            .Take(8)
-            .Select(candidate => $"{candidate.Schema}.{candidate.ObjectName}.{candidate.ColumnName}")
+                    break;
+                }
+            }
+        }
+
+        return results.ToArray();
+    }
+
+    internal static IReadOnlyList<(string? Database, string? Schema, string Name)> ExtractReferencedObjectNames(string? sql)
+    {
+        if (string.IsNullOrWhiteSpace(sql))
+        {
+            return [];
+        }
+
+        var results = new List<(string? Database, string? Schema, string Name)>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var cteNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        try
+        {
+            var parser = new TSql180Parser(initialQuotedIdentifiers: true);
+            using var reader = new StringReader(sql);
+            var fragment = parser.Parse(reader, out _);
+            if (fragment is not null)
+            {
+                fragment.Accept(new ReferencedObjectCollector(results, seen, cteNames));
+                results.RemoveAll(r => r.Database is null && r.Schema is null && cteNames.Contains(r.Name));
+            }
+        }
+        catch
+        {
+            // Fall through to best-effort regex extraction when SQL is partially malformed.
+        }
+
+        if (results.Count == 0)
+        {
+            foreach (Match match in FallbackReferencedTableRegex.Matches(sql))
+            {
+                if (!TryParseMultipartObjectReference(match.Groups["target"].Value, out var reference))
+                {
+                    continue;
+                }
+
+                var key = $"{reference.Database ?? "*"}.{reference.Schema ?? "*"}.{reference.Name}";
+                if (seen.Add(key))
+                {
+                    results.Add(reference);
+                }
+            }
+        }
+
+        return results;
+    }
+
+    internal sealed record ReferencedDatabaseBatch(
+        string Database,
+        IReadOnlyList<(string? Schema, string Name)> Objects);
+
+    internal sealed record ReferencedObjectScopeResolution(
+        IReadOnlyList<ReferencedDatabaseBatch> AllowedBatches,
+        IReadOnlyList<(string? Database, string? Schema, string Name)> AllowedReferences,
+        IReadOnlyList<string> SkippedNotes);
+
+    internal static ReferencedObjectScopeResolution ResolveReferencedObjectScope(
+        IReadOnlyList<(string? Database, string? Schema, string Name)> referencedObjects,
+        string currentDatabase,
+        SqlServerMcpOptions options)
+    {
+        var effectiveCurrentDb = string.IsNullOrWhiteSpace(currentDatabase)
+            ? SqlServerMcpOptions.NormalizeIdentifier(options.Database)
+            : SqlServerMcpOptions.NormalizeIdentifier(currentDatabase);
+        var allowedDatabases = options.GetEffectiveAllowedDatabases();
+        var batchOrder = new List<string>();
+        var objectsByDb = new Dictionary<string, List<(string? Schema, string Name)>>(StringComparer.OrdinalIgnoreCase);
+        var seenPerDb = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        var allowedReferences = new List<(string? Database, string? Schema, string Name)>();
+        var skippedNotes = new List<string>();
+        var seenSkippedNotes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var obj in referencedObjects.Take(MaxReferencedObjectsForErrorSuggestions))
+        {
+            string targetDb;
+            if (string.IsNullOrWhiteSpace(obj.Database))
+            {
+                targetDb = effectiveCurrentDb;
+            }
+            else
+            {
+                var requestedDb = SqlServerMcpOptions.NormalizeIdentifier(obj.Database);
+                if (requestedDb.Equals(effectiveCurrentDb, StringComparison.OrdinalIgnoreCase))
+                {
+                    targetDb = effectiveCurrentDb;
+                }
+                else
+                {
+                    var display = FormatObjectDisplayName(requestedDb, obj.Schema, obj.Name, effectiveCurrentDb);
+                    if (!options.Security.AllowSystemDatabases && SecurityOptions.SystemDatabases.Contains(requestedDb))
+                    {
+                        var note = $"Skipped column lookup for {display}: database '{requestedDb}' is blocked by allowSystemDatabases=false.";
+                        if (seenSkippedNotes.Add(note))
+                        {
+                            skippedNotes.Add(note);
+                        }
+
+                        continue;
+                    }
+
+                    var matchedAllowedDb = allowedDatabases.FirstOrDefault(
+                        db => db.Equals(requestedDb, StringComparison.OrdinalIgnoreCase));
+                    if (matchedAllowedDb is null)
+                    {
+                        var note = $"Skipped column lookup for {display}: database '{requestedDb}' is not in allowedDatabases.";
+                        if (seenSkippedNotes.Add(note))
+                        {
+                            skippedNotes.Add(note);
+                        }
+
+                        continue;
+                    }
+
+                    if (!options.Security.AllowCrossDatabase)
+                    {
+                        var note = $"Skipped column lookup for {display}: cross-database lookup is disabled (allowCrossDatabase=false).";
+                        if (seenSkippedNotes.Add(note))
+                        {
+                            skippedNotes.Add(note);
+                        }
+
+                        continue;
+                    }
+
+                    targetDb = matchedAllowedDb;
+                }
+            }
+
+            if (!objectsByDb.TryGetValue(targetDb, out var dbObjects))
+            {
+                dbObjects = [];
+                objectsByDb[targetDb] = dbObjects;
+                seenPerDb[targetDb] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                batchOrder.Add(targetDb);
+            }
+
+            var objectKey = $"{obj.Schema ?? "*"}.{obj.Name}";
+            if (seenPerDb[targetDb].Add(objectKey))
+            {
+                dbObjects.Add((obj.Schema, obj.Name));
+                allowedReferences.Add((targetDb, obj.Schema, obj.Name));
+            }
+        }
+
+        var batches = batchOrder
+            .Select(db => new ReferencedDatabaseBatch(db, objectsByDb[db]))
             .ToArray();
+        return new ReferencedObjectScopeResolution(batches, allowedReferences, skippedNotes);
+    }
+
+    internal static (string Sql, List<SqlParameter> Parameters) BuildReferencedObjectColumnsQuery(
+        IReadOnlyList<(string? Schema, string Name)> referencedObjects)
+    {
+        var parameters = new List<SqlParameter>(referencedObjects.Count * 2);
+        var predicates = new List<string>(referencedObjects.Count);
+        var idx = 0;
+
+        foreach (var obj in referencedObjects.Take(MaxReferencedObjectsForErrorSuggestions))
+        {
+            var objParam = $"@refObj{idx}";
+            parameters.Add(new SqlParameter(objParam, SqlDbType.NVarChar, 128)
+            {
+                Value = obj.Name.Length <= 128 ? obj.Name : obj.Name[..128]
+            });
+
+            if (!string.IsNullOrWhiteSpace(obj.Schema))
+            {
+                var schemaParam = $"@refSchema{idx}";
+                parameters.Add(new SqlParameter(schemaParam, SqlDbType.NVarChar, 128)
+                {
+                    Value = obj.Schema.Length <= 128 ? obj.Schema : obj.Schema[..128]
+                });
+                predicates.Add($"(S.name = {schemaParam} AND O.name = {objParam})");
+            }
+            else
+            {
+                predicates.Add($"(O.name = {objParam})");
+            }
+
+            idx++;
+        }
+
+        var filterClause = string.Join(" OR ", predicates);
+        var sql = $"""
+                   SELECT
+                       schema_name=S.name,
+                       object_name=O.name,
+                       column_name=C.name
+                   FROM sys.columns C
+                   INNER JOIN sys.objects O ON O.object_id=C.object_id
+                   INNER JOIN sys.schemas S ON S.schema_id=O.schema_id
+                   WHERE O.is_ms_shipped=0
+                       AND O.type IN (N'U', N'V')
+                       AND ({filterClause})
+                   ORDER BY S.name, O.name, C.column_id;
+                   """;
+        return (sql, parameters);
+    }
+
+    private static bool TryParseMultipartObjectReference(
+        string raw,
+        out (string? Database, string? Schema, string Name) reference)
+    {
+        reference = default;
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return false;
+        }
+
+        var trimmed = raw.Trim();
+        var parts = new List<(string Value, bool WasBracketed)>(3);
+        var index = 0;
+
+        while (true)
+        {
+            while (index < trimmed.Length && char.IsWhiteSpace(trimmed[index]))
+            {
+                index++;
+            }
+
+            if (index < trimmed.Length && trimmed[index] == '[')
+            {
+                index++;
+                var sb = new StringBuilder();
+                var closed = false;
+                while (index < trimmed.Length)
+                {
+                    if (trimmed[index] == ']')
+                    {
+                        if (index + 1 < trimmed.Length && trimmed[index + 1] == ']')
+                        {
+                            sb.Append(']');
+                            index += 2;
+                            continue;
+                        }
+
+                        index++;
+                        closed = true;
+                        break;
+                    }
+
+                    sb.Append(trimmed[index]);
+                    index++;
+                }
+
+                if (!closed)
+                {
+                    return false;
+                }
+
+                while (index < trimmed.Length && char.IsWhiteSpace(trimmed[index]))
+                {
+                    index++;
+                }
+
+                if (index < trimmed.Length && trimmed[index] != '.')
+                {
+                    return false;
+                }
+
+                parts.Add((sb.ToString().Trim(), true));
+            }
+            else
+            {
+                var start = index;
+                while (index < trimmed.Length && trimmed[index] != '.')
+                {
+                    if (trimmed[index] is '[' or ']')
+                    {
+                        return false;
+                    }
+
+                    index++;
+                }
+
+                parts.Add((trimmed[start..index].Trim(), false));
+            }
+
+            if (index >= trimmed.Length)
+            {
+                break;
+            }
+
+            index++;
+        }
+
+        if (parts.Count == 0 || parts.Count > 3)
+        {
+            return false;
+        }
+
+        string? database = null;
+        string? schema = null;
+        (string Value, bool WasBracketed) namePart;
+
+        if (parts.Count == 1)
+        {
+            namePart = parts[0];
+        }
+        else if (parts.Count == 2)
+        {
+            if (string.IsNullOrWhiteSpace(parts[0].Value))
+            {
+                return false;
+            }
+
+            schema = parts[0].Value;
+            namePart = parts[1];
+        }
+        else
+        {
+            if (string.IsNullOrWhiteSpace(parts[0].Value))
+            {
+                return false;
+            }
+
+            database = parts[0].Value;
+            schema = string.IsNullOrWhiteSpace(parts[1].Value) ? null : parts[1].Value;
+            namePart = parts[2];
+        }
+
+        var name = namePart.Value;
+        if (string.IsNullOrWhiteSpace(name)
+            || name.StartsWith('#')
+            || name.StartsWith('@')
+            || (!namePart.WasBracketed && SqlIdentifierKeywords.Contains(name)))
+        {
+            return false;
+        }
+
+        reference = (database, schema, name);
+        return true;
+    }
+
+    private sealed class ReferencedObjectCollector : TSqlFragmentVisitor
+    {
+        private readonly List<(string? Database, string? Schema, string Name)> _results;
+        private readonly HashSet<string> _seen;
+        private readonly HashSet<string> _cteNames;
+
+        public ReferencedObjectCollector(
+            List<(string? Database, string? Schema, string Name)> results,
+            HashSet<string> seen,
+            HashSet<string> cteNames)
+        {
+            _results = results;
+            _seen = seen;
+            _cteNames = cteNames;
+        }
+
+        public override void ExplicitVisit(CommonTableExpression node)
+        {
+            if (!string.IsNullOrWhiteSpace(node.ExpressionName?.Value))
+            {
+                _cteNames.Add(node.ExpressionName.Value);
+            }
+
+            base.ExplicitVisit(node);
+        }
+
+        public override void ExplicitVisit(NamedTableReference node)
+        {
+            if (!string.IsNullOrWhiteSpace(node.SchemaObject?.ServerIdentifier?.Value))
+            {
+                base.ExplicitVisit(node);
+                return;
+            }
+
+            var baseName = node.SchemaObject?.BaseIdentifier?.Value;
+            if (!string.IsNullOrWhiteSpace(baseName)
+                && !baseName.StartsWith('#')
+                && !baseName.StartsWith('@'))
+            {
+                var databaseName = node.SchemaObject?.DatabaseIdentifier?.Value;
+                var schemaName = node.SchemaObject?.SchemaIdentifier?.Value;
+                var normalizedDatabase = string.IsNullOrWhiteSpace(databaseName) ? null : databaseName;
+                var normalizedSchema = string.IsNullOrWhiteSpace(schemaName) ? null : schemaName;
+                if (!(normalizedDatabase is null && normalizedSchema is null && _cteNames.Contains(baseName)))
+                {
+                    var key = $"{normalizedDatabase ?? "*"}.{normalizedSchema ?? "*"}.{baseName}";
+                    if (_seen.Add(key))
+                    {
+                        _results.Add((normalizedDatabase, normalizedSchema, baseName));
+                    }
+                }
+            }
+
+            base.ExplicitVisit(node);
+        }
+    }
+
+    internal static string[] RankColumnSuggestions(
+        string requested,
+        IEnumerable<(string? Database, string Schema, string ObjectName, string ColumnName)> rows,
+        IReadOnlyCollection<(string? Database, string? Schema, string Name)>? referencedObjects = null,
+        string? currentDatabase = null)
+    {
+        var requestedColumns = string.IsNullOrWhiteSpace(requested) ? [] : new[] { requested.Trim() };
+        return RankColumnSuggestions(requestedColumns, rows, referencedObjects, currentDatabase);
+    }
+
+    internal static string[] RankColumnSuggestions(
+        IReadOnlyList<string> requestedColumns,
+        IEnumerable<(string? Database, string Schema, string ObjectName, string ColumnName)> rows,
+        IReadOnlyCollection<(string? Database, string? Schema, string Name)>? referencedObjects = null,
+        string? currentDatabase = null,
+        IReadOnlyList<string>? skippedNotes = null)
+    {
+        var normalizedRequested = requestedColumns
+            .Where(col => !string.IsNullOrWhiteSpace(col))
+            .Select(col => col.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(MaxInvalidColumnsForErrorSuggestions)
+            .ToArray();
+
+        if (normalizedRequested.Length == 0)
+        {
+            return skippedNotes is { Count: > 0 }
+                ? skippedNotes.Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
+                : [];
+        }
+
+        var hasReferencedScope = (referencedObjects is { Count: > 0 }) || (skippedNotes is { Count: > 0 });
+        var allRows = rows.ToList();
+        var candidatePool = hasReferencedScope
+            ? (referencedObjects is { Count: > 0 }
+                ? allRows.Where(row => referencedObjects.Any(r => MatchesReferencedObject(row, r, currentDatabase))).ToList()
+                : [])
+            : allRows;
+
+        var minScore = hasReferencedScope
+            ? ReferencedColumnCandidateThreshold
+            : UnscopedColumnCandidateThreshold;
+        var maxCandidatesPerColumn = normalizedRequested.Length == 1 ? 8 : 5;
+        var suggestions = new List<string>();
+        var anyMissingHighMatch = false;
+
+        foreach (var req in normalizedRequested)
+        {
+            var requestedTokens = req
+                .Split('_', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Where(t => t.Length >= 3)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            var scored = candidatePool
+                .Select(row =>
+                {
+                    var distance = ComputeLevenshteinDistance(
+                        req.ToUpperInvariant(),
+                        row.ColumnName.ToUpperInvariant());
+                    var maxLength = Math.Max(req.Length, row.ColumnName.Length);
+                    var similarity = maxLength == 0 ? 1.0 : 1.0 - (double)distance / maxLength;
+                    var containsBoost = row.ColumnName.Contains(req, StringComparison.OrdinalIgnoreCase)
+                                        || req.Contains(row.ColumnName, StringComparison.OrdinalIgnoreCase)
+                        ? 0.25
+                        : 0;
+                    var tokenBoost = requestedTokens.Count > 0
+                        && row.ColumnName
+                            .Split('_', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                            .Any(t => requestedTokens.Contains(t))
+                        ? 0.15
+                        : 0;
+                    return new
+                    {
+                        row.Database,
+                        row.Schema,
+                        row.ObjectName,
+                        row.ColumnName,
+                        Score = similarity + containsBoost + tokenBoost
+                    };
+                })
+                .Where(candidate => candidate.Score >= minScore)
+                .OrderByDescending(candidate => candidate.Score)
+                .ThenBy(candidate => candidate.Database ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(candidate => candidate.Schema, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(candidate => candidate.ObjectName, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(candidate => candidate.ColumnName, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            var topScore = scored.Count > 0 ? scored[0].Score : 0.0;
+            if (topScore < HighSimilarityColumnThreshold)
+            {
+                anyMissingHighMatch = true;
+            }
+
+            var topCandidates = scored
+                .Select(candidate => FormatColumnDisplayName(
+                    candidate.Database,
+                    candidate.Schema,
+                    candidate.ObjectName,
+                    candidate.ColumnName,
+                    currentDatabase))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(maxCandidatesPerColumn)
+                .ToArray();
+
+            if (normalizedRequested.Length == 1)
+            {
+                suggestions.AddRange(topCandidates);
+            }
+            else if (topCandidates.Length > 0)
+            {
+                suggestions.Add($"Invalid column '{req}' -> {string.Join(", ", topCandidates)}");
+            }
+        }
+
+        if (hasReferencedScope && anyMissingHighMatch && referencedObjects is { Count: > 0 })
+        {
+            AppendReferencedTableColumnDetails(suggestions, candidatePool, referencedObjects, currentDatabase);
+        }
+
+        if (skippedNotes is { Count: > 0 })
+        {
+            foreach (var note in skippedNotes)
+            {
+                if (!string.IsNullOrWhiteSpace(note)
+                    && !suggestions.Contains(note, StringComparer.OrdinalIgnoreCase))
+                {
+                    suggestions.Add(note);
+                }
+            }
+        }
+
+        return suggestions.ToArray();
+    }
+
+    private static void AppendReferencedTableColumnDetails(
+        List<string> suggestions,
+        List<(string? Database, string Schema, string ObjectName, string ColumnName)> candidatePool,
+        IReadOnlyCollection<(string? Database, string? Schema, string Name)> referencedObjects,
+        string? currentDatabase)
+    {
+        var tableEntries = new List<(string DisplayName, List<string> Columns)>();
+        var seenTables = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var unmatchedRefs = new List<string>();
+
+        foreach (var refObj in referencedObjects)
+        {
+            var matchingRows = candidatePool
+                .Where(row => MatchesReferencedObject(row, refObj, currentDatabase))
+                .ToList();
+
+            if (matchingRows.Count == 0)
+            {
+                var refDisplay = FormatObjectDisplayName(refObj.Database, refObj.Schema, refObj.Name, currentDatabase);
+                if (seenTables.Add(refDisplay))
+                {
+                    unmatchedRefs.Add(refDisplay);
+                }
+
+                continue;
+            }
+
+            foreach (var tableGroup in matchingRows.GroupBy(
+                         r => (
+                             Database: string.IsNullOrWhiteSpace(r.Database) ? currentDatabase : r.Database,
+                             r.Schema,
+                             r.ObjectName),
+                         new TableKeyComparer()))
+            {
+                var displayName = FormatObjectDisplayName(
+                    tableGroup.Key.Database,
+                    tableGroup.Key.Schema,
+                    tableGroup.Key.ObjectName,
+                    currentDatabase);
+                if (!seenTables.Add(displayName))
+                {
+                    continue;
+                }
+
+                var distinctColumns = new List<string>();
+                var seenCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var colRow in tableGroup)
+                {
+                    if (seenCols.Add(colRow.ColumnName))
+                    {
+                        distinctColumns.Add(colRow.ColumnName);
+                    }
+                }
+
+                tableEntries.Add((displayName, distinctColumns));
+            }
+        }
+
+        var inlinedTotalColumns = 0;
+        foreach (var (displayName, columns) in tableEntries)
+        {
+            var columnCount = columns.Count;
+            if (columnCount <= InlineTableColumnLimit && inlinedTotalColumns + columnCount <= InlineTotalColumnLimit)
+            {
+                inlinedTotalColumns += columnCount;
+                suggestions.Add($"{displayName} columns ({columnCount}): {string.Join(", ", columns)}");
+            }
+            else if (columnCount > InlineTableColumnLimit)
+            {
+                suggestions.Add(
+                    $"{displayName} has {columnCount} columns (> {InlineTableColumnLimit} inline limit); call describe_table for {displayName} to inspect available columns.");
+            }
+            else
+            {
+                suggestions.Add(
+                    $"{displayName} has {columnCount} columns (exceeds {InlineTotalColumnLimit} total inline column limit); call describe_table for {displayName} to inspect available columns.");
+            }
+        }
+
+        foreach (var unmatchedDisplay in unmatchedRefs.Take(3))
+        {
+            suggestions.Add($"Call describe_table for {unmatchedDisplay} to inspect available columns.");
+        }
+    }
+
+    private static bool MatchesReferencedObject(
+        (string? Database, string Schema, string ObjectName, string ColumnName) row,
+        (string? Database, string? Schema, string Name) reference,
+        string? currentDatabase)
+    {
+        if (!string.Equals(reference.Name, row.ObjectName, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (reference.Schema is not null
+            && !string.Equals(reference.Schema, row.Schema, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var effectiveRefDb = string.IsNullOrWhiteSpace(reference.Database) ? currentDatabase : reference.Database;
+        var effectiveRowDb = string.IsNullOrWhiteSpace(row.Database) ? currentDatabase : row.Database;
+        if (!string.IsNullOrWhiteSpace(effectiveRefDb) || !string.IsNullOrWhiteSpace(effectiveRowDb))
+        {
+            return string.Equals(effectiveRefDb, effectiveRowDb, StringComparison.OrdinalIgnoreCase);
+        }
+
+        return true;
+    }
+
+    private static string FormatObjectDisplayName(
+        string? database,
+        string? schema,
+        string objectName,
+        string? currentDatabase)
+    {
+        var includeDatabase = !string.IsNullOrWhiteSpace(database)
+            && !string.Equals(database, currentDatabase, StringComparison.OrdinalIgnoreCase);
+        if (includeDatabase)
+        {
+            return string.IsNullOrWhiteSpace(schema)
+                ? $"{database}..{objectName}"
+                : $"{database}.{schema}.{objectName}";
+        }
+
+        return string.IsNullOrWhiteSpace(schema)
+            ? objectName
+            : $"{schema}.{objectName}";
+    }
+
+    private static string FormatColumnDisplayName(
+        string? database,
+        string schema,
+        string objectName,
+        string columnName,
+        string? currentDatabase)
+    {
+        var objectDisplay = FormatObjectDisplayName(database, schema, objectName, currentDatabase);
+        return $"{objectDisplay}.{columnName}";
+    }
+
+    private sealed class TableKeyComparer : IEqualityComparer<(string? Database, string Schema, string ObjectName)>
+    {
+        public bool Equals(
+            (string? Database, string Schema, string ObjectName) x,
+            (string? Database, string Schema, string ObjectName) y)
+        {
+            return string.Equals(x.Database, y.Database, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(x.Schema, y.Schema, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(x.ObjectName, y.ObjectName, StringComparison.OrdinalIgnoreCase);
+        }
+
+        public int GetHashCode((string? Database, string Schema, string ObjectName) obj)
+        {
+            return HashCode.Combine(
+                obj.Database is null ? 0 : StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Database),
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Schema),
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.ObjectName));
+        }
     }
 
     public async Task<object> DescribeTableAsync(
@@ -1316,13 +2159,14 @@ public sealed class SqlMetadataService
             maxMatches,
             occurrence,
             collapseOverlaps,
-            _options.Limits.MaxRows);
+            _options.Limits.MaxRows,
+            includeLineNumbers);
 
         var hint = slice.Truncated
             ? "Use a narrower keyword, smaller line range, or lower contextLines."
             : null;
 
-        return new
+        var result = new
         {
             schema = module.Schema,
             name = module.Name,
@@ -1331,7 +2175,7 @@ public sealed class SqlMetadataService
             createDate = module.CreateDate,
             modifyDate = module.ModifyDate,
             definition = slice.Definition,
-            slices = slice.Slices,
+            slices = slice.IsPartial ? slice.Slices : null,
             definitionLength = definition.Length,
             definitionSha256 = ComputeSha256Hex(definition),
             lineCount = slice.TotalLines,
@@ -1351,6 +2195,7 @@ public sealed class SqlMetadataService
                 maxMatches,
                 occurrence,
                 collapseOverlaps,
+                includeLineNumbers,
                 slice.StartLine,
                 slice.EndLine,
                 slice.SelectedLineCount,
@@ -1360,7 +2205,7 @@ public sealed class SqlMetadataService
             },
             resultInfo = BuildResultInfo(
                 slice.SelectedLineCount,
-                _options.Limits.MaxRows,
+                GetModuleDefinitionEffectiveLimit(slice.Reason, _options.Limits.MaxRows),
                 slice.Truncated,
                 hint,
                 slice.Reason,
@@ -1374,10 +2219,12 @@ public sealed class SqlMetadataService
                 }),
             hint,
             nextActions = ModuleDefinitionNextActions,
-            lines = includeLineNumbers || slice.IsPartial
-                ? slice.Lines
-                : null
+            lines = (object?)null
         };
+        EnsureQueryResultBudget(
+            result,
+            "Use keyword/keywords or startLine/endLine to slice large module definitions within maxResultMb.");
+        return result;
     }
 
     public async Task<object> ValidateTsqlFileAsync(
@@ -1385,9 +2232,8 @@ public sealed class SqlMetadataService
         string? detailLevel,
         CancellationToken cancellationToken)
     {
-        var file = GetReadableCompareFile(filePath);
-        var script = await File.ReadAllTextAsync(file.FullName, Encoding.UTF8, cancellationToken);
-        return await ValidateTsqlScriptAsync(script, file.FullName, detailLevel, cancellationToken);
+        var decoded = await SqlFileTextDecoder.ReadSqlFileAsync(filePath, cancellationToken, MaxCompareFileBytes);
+        return await ValidateTsqlScriptAsync(decoded.Text, decoded.FullPath, detailLevel, cancellationToken);
     }
 
     public async Task<object> ValidateTsqlScriptAsync(
@@ -1412,7 +2258,8 @@ public sealed class SqlMetadataService
         CancellationToken cancellationToken)
     {
         var file = GetReadableCompareFile(filePath);
-        var script = await File.ReadAllTextAsync(file.FullName, Encoding.UTF8, cancellationToken);
+        var decoded = await SqlFileTextDecoder.ReadSqlFileAsync(file.FullName, cancellationToken, MaxCompareFileBytes);
+        var script = decoded.Text;
         var analysis = TsqlScriptAnalyzer.Analyze(script);
         var validation = await ValidateTsqlScriptCoreAsync(
             script,
@@ -1920,7 +2767,7 @@ public sealed class SqlMetadataService
                                 || !reference.Name.Equals(analysis.Module.Name, StringComparison.OrdinalIgnoreCase))
             .Where(reference => string.IsNullOrWhiteSpace(reference.Server))
             .Where(reference => string.IsNullOrWhiteSpace(reference.Database)
-                                || reference.Database.Equals(_options.Database, StringComparison.OrdinalIgnoreCase))
+                                || reference.Database.Equals(_connectionFactory.CurrentDatabase, StringComparison.OrdinalIgnoreCase))
             .GroupBy(reference => new { reference.Schema, reference.Name })
             .Select(group => group.First())
             .Take(500)
@@ -1928,7 +2775,7 @@ public sealed class SqlMetadataService
         var externalReferences = analysis.ObjectReferences
             .Where(reference => !string.IsNullOrWhiteSpace(reference.Server)
                                 || (!string.IsNullOrWhiteSpace(reference.Database)
-                                    && !reference.Database.Equals(_options.Database, StringComparison.OrdinalIgnoreCase)))
+                                    && !reference.Database.Equals(_connectionFactory.CurrentDatabase, StringComparison.OrdinalIgnoreCase)))
             .ToArray();
         foreach (var reference in externalReferences)
         {
@@ -2289,7 +3136,7 @@ public sealed class SqlMetadataService
         CancellationToken cancellationToken)
     {
         var file = GetReadableCompareFile(filePath);
-        var script = await File.ReadAllTextAsync(file.FullName, Encoding.UTF8, cancellationToken);
+        var script = (await SqlFileTextDecoder.ReadSqlFileAsync(file.FullName, cancellationToken, MaxCompareFileBytes)).Text;
         var analysis = TableScriptAnalyzer.Analyze(script, schema, name);
         var staticValidationState = analysis.Diagnostics.Any(diagnostic => diagnostic.Severity == "error")
             ? "error"
@@ -2496,25 +3343,49 @@ public sealed class SqlMetadataService
             maxHunks: null,
             maxDiffLinesPerSide: null);
         var effectiveIncludeDiff = includeDiff ?? !diffOptions.Mode.Equals("summary", StringComparison.OrdinalIgnoreCase);
-        var plannedModules = modules
-            .Where(module => !string.IsNullOrWhiteSpace(module.Schema) && !string.IsNullOrWhiteSpace(module.Name))
-            .Select(module => BuildTargetKey(module.Schema, module.Name))
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var plannedModules = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var module in modules)
+        {
+            if (module is null || string.IsNullOrWhiteSpace(module.Name))
+            {
+                continue;
+            }
+
+            try
+            {
+                var (_, resolvedPlanSchema, resolvedPlanName) = _options.ResolveQualifiedObject(
+                    module.Database,
+                    module.Schema,
+                    module.Name,
+                    "dbo",
+                    _connectionFactory.CurrentDatabase);
+                plannedModules.Add(BuildTargetKey(resolvedPlanSchema, resolvedPlanName));
+            }
+            catch (SqlMcpException)
+            {
+                if (!string.IsNullOrWhiteSpace(module.Schema))
+                {
+                    plannedModules.Add(BuildTargetKey(module.Schema, module.Name));
+                }
+            }
+        }
+
         var items = new List<Dictionary<string, object?>>();
         for (var i = 0; i < modules.Length; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var moduleInput = modules[i];
-            if (string.IsNullOrWhiteSpace(moduleInput.Schema)
+            if (moduleInput is null
+                || string.IsNullOrWhiteSpace(moduleInput.Schema)
                 || string.IsNullOrWhiteSpace(moduleInput.Name)
                 || string.IsNullOrWhiteSpace(moduleInput.FilePath))
             {
                 items.Add(new Dictionary<string, object?>
                 {
                     ["deploymentOrder"] = i + 1,
-                    ["schema"] = moduleInput.Schema,
-                    ["name"] = moduleInput.Name,
-                    ["filePath"] = moduleInput.FilePath,
+                    ["schema"] = moduleInput?.Schema,
+                    ["name"] = moduleInput?.Name,
+                    ["filePath"] = moduleInput?.FilePath,
                     ["status"] = "local_invalid",
                     ["deploymentState"] = "inconclusive",
                     ["matched"] = false,
@@ -2526,9 +3397,18 @@ public sealed class SqlMetadataService
                 continue;
             }
 
+            string moduleDatabase = _connectionFactory.CurrentDatabase;
+            string moduleSchema = moduleInput.Schema;
+            string moduleName = moduleInput.Name;
             FileInfo file;
             try
             {
+                (moduleDatabase, moduleSchema, moduleName) = _options.ResolveQualifiedObject(
+                    moduleInput.Database,
+                    moduleInput.Schema,
+                    moduleInput.Name,
+                    "dbo",
+                    _connectionFactory.CurrentDatabase);
                 file = GetReadableCompareFile(moduleInput.FilePath);
             }
             catch (SqlMcpException ex)
@@ -2537,8 +3417,9 @@ public sealed class SqlMetadataService
                 items.Add(new Dictionary<string, object?>
                 {
                     ["deploymentOrder"] = i + 1,
-                    ["schema"] = moduleInput.Schema,
-                    ["name"] = moduleInput.Name,
+                    ["database"] = moduleDatabase,
+                    ["schema"] = moduleSchema,
+                    ["name"] = moduleName,
                     ["filePath"] = moduleInput.FilePath,
                     ["status"] = localMissing ? "local_missing" : "local_invalid",
                     ["deploymentState"] = "inconclusive",
@@ -2551,7 +3432,9 @@ public sealed class SqlMetadataService
                 continue;
             }
 
-            var script = await File.ReadAllTextAsync(file.FullName, Encoding.UTF8, cancellationToken);
+            using var _ = _connectionFactory.UseDatabase(moduleDatabase);
+
+            var script = (await SqlFileTextDecoder.ReadSqlFileAsync(file.FullName, cancellationToken, MaxCompareFileBytes)).Text;
             var validationObject = await ValidateTsqlScriptCoreAsync(
                 script,
                 file.FullName,
@@ -2570,8 +3453,8 @@ public sealed class SqlMetadataService
             try
             {
                 var databaseModule = await GetModuleDefinitionCoreAsync(
-                    moduleInput.Schema,
-                    moduleInput.Name,
+                    moduleSchema,
+                    moduleName,
                     cancellationToken);
                 var comparison = await BuildModuleFileComparisonAsync(
                     databaseModule,
@@ -2589,6 +3472,7 @@ public sealed class SqlMetadataService
                 var item = new Dictionary<string, object?>
                 {
                     ["deploymentOrder"] = i + 1,
+                    ["database"] = moduleDatabase,
                     ["schema"] = databaseModule.Schema,
                     ["name"] = databaseModule.Name,
                     ["filePath"] = file.FullName,
@@ -2626,8 +3510,9 @@ public sealed class SqlMetadataService
                 var item = new Dictionary<string, object?>
                 {
                     ["deploymentOrder"] = i + 1,
-                    ["schema"] = moduleInput.Schema,
-                    ["name"] = moduleInput.Name,
+                    ["database"] = moduleDatabase,
+                    ["schema"] = moduleSchema,
+                    ["name"] = moduleName,
                     ["filePath"] = file.FullName,
                     ["status"] = "target_missing",
                     ["deploymentState"] = "not_deployed",
@@ -2744,12 +3629,33 @@ public sealed class SqlMetadataService
         foreach (var table in tables)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (table is null)
+            {
+                items.Add(BuildDeploymentErrorItem(
+                    "table",
+                    "dbo",
+                    string.Empty,
+                    null,
+                    new SqlMcpException(ErrorCodes.ConfigInvalid, "Table deployment item cannot be null.")));
+                continue;
+            }
+
             object result;
+            string tableDatabase = _connectionFactory.CurrentDatabase;
+            string tableSchema = table.Schema;
+            string tableName = table.Name;
             try
             {
-                result = await CompareTableToFileAsync(
+                (tableDatabase, tableSchema, tableName) = _options.ResolveQualifiedObject(
+                    table.Database,
                     table.Schema,
                     table.Name,
+                    "dbo",
+                    _connectionFactory.CurrentDatabase);
+                using var _ = _connectionFactory.UseDatabase(tableDatabase);
+                result = await CompareTableToFileAsync(
+                    tableSchema,
+                    tableName,
                     table.FilePath,
                     includeDetails: includeDiff,
                     includeDescriptions: table.IncludeDescriptions,
@@ -2759,7 +3665,7 @@ public sealed class SqlMetadataService
             }
             catch (SqlMcpException ex)
             {
-                items.Add(BuildDeploymentErrorItem("table", table.Schema, table.Name, table.FilePath, ex));
+                items.Add(BuildDeploymentErrorItem("table", tableSchema, tableName, table.FilePath, ex));
                 continue;
             }
 
@@ -2767,8 +3673,9 @@ public sealed class SqlMetadataService
             var item = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
             {
                 ["kind"] = "table",
-                ["schema"] = table.Schema,
-                ["name"] = table.Name,
+                ["database"] = tableDatabase,
+                ["schema"] = tableSchema,
+                ["name"] = tableName,
                 ["filePath"] = table.FilePath,
                 ["status"] = GetJsonString(element, "status") ?? "inconclusive",
                 ["deploymentState"] = GetJsonString(element, "deploymentState") ?? "inconclusive",
@@ -2810,9 +3717,23 @@ public sealed class SqlMetadataService
         foreach (var configPatch in configPatches)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (configPatch is null)
+            {
+                items.Add(BuildDeploymentErrorItem(
+                    "config_patch",
+                    null,
+                    string.Empty,
+                    null,
+                    new SqlMcpException(ErrorCodes.ConfigInvalid, "Configuration patch item cannot be null.")));
+                continue;
+            }
+
             object result;
+            string patchDatabase = _connectionFactory.CurrentDatabase;
             try
             {
+                patchDatabase = _options.ResolveAllowedDatabase(configPatch.Database, _connectionFactory.CurrentDatabase);
+                using var _ = _connectionFactory.UseDatabase(patchDatabase);
                 result = await VerifyConfigPatchFileAsync(
                     configPatch.FilePath,
                     configPatch.Profile,
@@ -2835,6 +3756,7 @@ public sealed class SqlMetadataService
             var item = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
             {
                 ["kind"] = "config_patch",
+                ["database"] = patchDatabase,
                 ["schema"] = null,
                 ["name"] = Path.GetFileName(configPatch.FilePath),
                 ["filePath"] = configPatch.FilePath,
@@ -3449,7 +4371,7 @@ public sealed class SqlMetadataService
         CancellationToken cancellationToken)
     {
         var file = GetReadableCompareFile(filePath);
-        var script = await File.ReadAllTextAsync(file.FullName, Encoding.UTF8, cancellationToken);
+        var script = (await SqlFileTextDecoder.ReadSqlFileAsync(file.FullName, cancellationToken, MaxCompareFileBytes)).Text;
         var analysis = ConfigPatchAnalyzer.Analyze(script);
         var targets = _options.TextSearch.Targets
             .Where(target => target.Enabled)
@@ -3680,7 +4602,7 @@ public sealed class SqlMetadataService
         bool includeXml,
         CancellationToken cancellationToken)
     {
-        _sqlGuard.ValidateShowplanQuery(sql);
+        _sqlGuard.ValidateShowplanQuery(sql, _connectionFactory.CurrentDatabase);
 
         var stopwatch = Stopwatch.StartNew();
         await using var connection = await _connectionFactory.OpenConnectionAsync(cancellationToken);
@@ -3724,7 +4646,7 @@ public sealed class SqlMetadataService
         CancellationToken cancellationToken)
     {
         var template = ApplySqlTemplateValues(sql, templateValues);
-        _sqlGuard.ValidateReadonlyQuery(template.Sql);
+        _sqlGuard.ValidateReadonlyQuery(template.Sql, _connectionFactory.CurrentDatabase);
 
         var parameterSpecs = BuildUserSqlParameters(parameters);
         const string metadataSql = """
@@ -3828,7 +4750,7 @@ public sealed class SqlMetadataService
         string? cursor,
         CancellationToken cancellationToken)
     {
-        _sqlGuard.ValidateReadonlyQuery(sql);
+        _sqlGuard.ValidateReadonlyQuery(sql, _connectionFactory.CurrentDatabase);
 
         var parameterSpecs = BuildUserSqlParameters(parameters);
         var effectiveMaxRows = _options.Limits.ClampRows(maxRows);
@@ -3855,11 +4777,14 @@ public sealed class SqlMetadataService
 
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
 
+        var columnKeys = QueryResultShape.BuildColumnKeys(Enumerable.Range(0, reader.FieldCount).Select(reader.GetName).ToArray());
         for (var i = 0; i < reader.FieldCount; i++)
         {
             columns.Add(new
             {
                 name = reader.GetName(i),
+                key = columnKeys[i],
+                ordinal = i,
                 dataType = reader.GetDataTypeName(i)
             });
         }
@@ -3882,7 +4807,7 @@ public sealed class SqlMetadataService
             for (var i = 0; i < reader.FieldCount; i++)
             {
                 var value = ReadValue(reader, i, truncation);
-                row[reader.GetName(i)] = value;
+                row[columnKeys[i]] = value;
                 estimatedBytes += EstimateBytes(value);
             }
 
@@ -3914,7 +4839,7 @@ public sealed class SqlMetadataService
         var hint = rowLimitTruncated
             ? "Add WHERE filters, select fewer rows, or raise maxRows within the configured server cap."
             : truncation.TextValuesTruncated > 0
-                ? "Select shorter expressions, use SUBSTRING in SQL, or raise limits.maxTextLength in config."
+                ? "Use read_lob with a one-row/one-column SELECT for complete text, resumable chunks, or full-value searchTerms."
                 : null;
 
         var columnsWithTruncatedText = truncation.ColumnsWithTruncatedText.OrderBy(column => column).ToArray();
@@ -3922,55 +4847,27 @@ public sealed class SqlMetadataService
             ? EncodeCursor(offset + rows.Count, fingerprint)
             : null;
 
-        return new
-        {
+        var result = BuildReadonlyQueryResult(
             columns,
             rows,
-            rowCount = rows.Count,
-            truncated = rowLimitTruncated,
+            queryTruncated,
             cursor,
             nextCursor,
-            hasMore = rowLimitTruncated,
-            resultInfo = BuildResultInfo(
-                rows.Count,
-                effectiveMaxRows,
-                queryTruncated,
-                hint,
-                truncationReasons.Count == 0 ? null : string.Join(",", truncationReasons),
-                new
-                {
-                    rowLimitTruncated,
-                    textValuesTruncated = truncation.TextValuesTruncated,
-                    columnsWithTruncatedText,
-                    maxTextLength = _options.Limits.MaxTextLength,
-                    maxResultMb = _options.Limits.MaxResultMb,
-                    estimatedBytes
-                }),
-            truncation = new
-            {
-                rowLimitTruncated,
-                textValuesTruncated = truncation.TextValuesTruncated,
-                columnsWithTruncatedText,
-                maxRows = effectiveMaxRows,
-                maxTextLength = _options.Limits.MaxTextLength,
-                maxResultMb = _options.Limits.MaxResultMb,
-                estimatedBytes,
-                reason = truncationReasons.Count == 0 ? null : string.Join(",", truncationReasons),
-                hint
-            },
-            nextRequest = rowLimitTruncated
-                ? new
-                {
-                    sql,
-                    parameters,
-                    maxRows = effectiveMaxRows,
-                    cursor = nextCursor,
-                    requiresDeterministicOrder = true
-                }
-                : null,
-            parameters = parameterSpecs.Select(ToParameterSummary).ToArray(),
-            elapsedMs = stopwatch.ElapsedMilliseconds
-        };
+            rowLimitTruncated,
+            truncation.TextValuesTruncated,
+            columnsWithTruncatedText,
+            effectiveMaxRows,
+            _options.Limits.MaxTextLength,
+            _options.Limits.MaxResultMb,
+            estimatedBytes,
+            truncationReasons.Count == 0 ? null : string.Join(",", truncationReasons),
+            hint,
+            sql,
+            parameters,
+            parameterSpecs.Select(ToParameterSummary).ToArray(),
+            stopwatch.ElapsedMilliseconds);
+        EnsureQueryResultBudget(result);
+        return result;
     }
 
     public async Task<object> RunReadonlyBatchAsync(
@@ -3979,7 +4876,7 @@ public sealed class SqlMetadataService
         int? maxRows,
         CancellationToken cancellationToken)
     {
-        _sqlGuard.ValidateReadonlyBatch(sql);
+        _sqlGuard.ValidateReadonlyBatch(sql, _connectionFactory.CurrentDatabase);
         var parameterSpecs = BuildUserSqlParameters(parameters);
         var effectiveMaxRows = _options.Limits.ClampRows(maxRows);
         var resultLimitBytes = _options.Limits.MaxResultMb * 1024L * 1024L;
@@ -4026,11 +4923,14 @@ public sealed class SqlMetadataService
                 var rows = new List<Dictionary<string, object?>>();
                 var resultSetTruncation = new QueryValueTruncationInfo();
                 var resultSetRowLimitTruncated = false;
+                var columnKeys = QueryResultShape.BuildColumnKeys(Enumerable.Range(0, reader.FieldCount).Select(reader.GetName).ToArray());
                 for (var i = 0; i < reader.FieldCount; i++)
                 {
                     columns.Add(new
                     {
                         name = reader.GetName(i),
+                        key = columnKeys[i],
+                        ordinal = i,
                         dataType = reader.GetDataTypeName(i)
                     });
                 }
@@ -4048,7 +4948,7 @@ public sealed class SqlMetadataService
                     for (var i = 0; i < reader.FieldCount; i++)
                     {
                         var value = ReadValue(reader, i, resultSetTruncation);
-                        row[reader.GetName(i)] = value;
+                        row[columnKeys[i]] = value;
                         estimatedBytes += EstimateBytes(value);
                     }
 
@@ -4109,19 +5009,127 @@ public sealed class SqlMetadataService
             truncationReasons.Add("maxTextLength");
         }
 
+        var result = BuildReadonlyBatchResult(
+            lastColumns,
+            lastRows,
+            resultSets,
+            resultSetCount,
+            totalRowCount,
+            rowLimitTruncated,
+            totalTextValuesTruncated,
+            columnsWithTruncatedText.OrderBy(column => column).ToArray(),
+            effectiveMaxRows,
+            _options.Limits.MaxRows,
+            _options.Limits.MaxTextLength,
+            _options.Limits.MaxResultMb,
+            estimatedBytes,
+            truncationReasons.Count == 0 ? null : string.Join(",", truncationReasons),
+            parameterSpecs.Select(ToParameterSummary).ToArray(),
+            stopwatch.ElapsedMilliseconds);
+        EnsureQueryResultBudget(result);
+        return result;
+    }
+
+    internal static object BuildReadonlyQueryResult(
+        IReadOnlyList<object> columns,
+        IReadOnlyList<Dictionary<string, object?>> rows,
+        bool truncated,
+        string? cursor,
+        string? nextCursor,
+        bool rowLimitTruncated,
+        int textValuesTruncated,
+        string[] columnsWithTruncatedText,
+        int maxRows,
+        int maxTextLength,
+        int maxResultMb,
+        long estimatedBytes,
+        string? truncationReason,
+        string? hint,
+        string sql,
+        IReadOnlyDictionary<string, object?>? requestParameters,
+        object[] parameterSummaries,
+        long elapsedMs)
+    {
+        return new
+        {
+            columns,
+            rows,
+            rowCount = rows.Count,
+            truncated,
+            cursor,
+            nextCursor,
+            hasMore = rowLimitTruncated,
+            resultInfo = BuildResultInfo(
+                rows.Count,
+                maxRows,
+                truncated,
+                hint,
+                truncationReason),
+            truncation = new
+            {
+                rowLimitTruncated,
+                textValuesTruncated,
+                columnsWithTruncatedText,
+                maxRows,
+                maxTextLength,
+                maxResultMb,
+                estimatedBytes,
+                reason = truncationReason,
+                hint
+            },
+            nextRequest = rowLimitTruncated
+                ? new
+                {
+                    sql,
+                    parameters = requestParameters,
+                    maxRows,
+                    cursor = nextCursor,
+                    requiresDeterministicOrder = true
+                }
+                : null,
+            parameters = parameterSummaries,
+            elapsedMs
+        };
+    }
+
+    internal static object BuildReadonlyBatchResult(
+        object[] lastColumns,
+        Dictionary<string, object?>[] lastRows,
+        IReadOnlyList<object> resultSets,
+        int resultSetCount,
+        int totalRowCount,
+        bool rowLimitTruncated,
+        int textValuesTruncated,
+        string[] columnsWithTruncatedText,
+        int maxRowsPerResultSet,
+        int maxRowsCap,
+        int maxTextLength,
+        int maxResultMb,
+        long estimatedBytes,
+        string? truncationReason,
+        object[] parameterSummaries,
+        long elapsedMs)
+    {
+        var truncated = rowLimitTruncated || textValuesTruncated > 0;
+        var hint = rowLimitTruncated
+            ? "Add filters or raise maxRows within the configured cap."
+            : textValuesTruncated > 0
+                ? "Use read_lob for complete or chunked LOB values."
+                : null;
         var nextRequest = rowLimitTruncated
             ? new
             {
-                maxRows = Math.Min(effectiveMaxRows * 2, _options.Limits.MaxRows),
+                maxRows = Math.Min(maxRowsPerResultSet * 2, maxRowsCap),
                 note = "Add deterministic filtering or raise maxRows; batch cursors are not emitted because temp-table state is per execution."
             }
             : null;
+        var isSingleResultSet = resultSetCount == 1;
         return new
         {
-            columns = lastColumns,
-            rows = lastRows,
-            rowCount = lastRows.Length,
-            resultSets,
+            columns = isSingleResultSet ? lastColumns : null,
+            rows = isSingleResultSet ? lastRows : null,
+            rowCount = isSingleResultSet ? lastRows.Length : (int?)null,
+            resultSets = isSingleResultSet ? null : resultSets,
             resultSetCount,
             totalRowCount,
             transactionRolledBack = true,
@@ -4129,24 +5137,26 @@ public sealed class SqlMetadataService
             truncated,
             resultInfo = BuildResultInfo(
                 totalRowCount,
-                effectiveMaxRows * Math.Max(resultSetCount, 1),
+                maxRowsPerResultSet * Math.Max(resultSetCount, 1),
                 truncated,
-                rowLimitTruncated ? "Add filters or raise maxRows within the configured cap." : totalTextValuesTruncated > 0 ? "Use read_lob for complete or chunked LOB values." : null,
-                truncationReasons.Count == 0 ? null : string.Join(",", truncationReasons),
-                new
-                {
-                    resultSetCount,
-                    rowLimitTruncated,
-                    textValuesTruncated = totalTextValuesTruncated,
-                    columnsWithTruncatedText = columnsWithTruncatedText.OrderBy(column => column).ToArray(),
-                    maxRowsPerResultSet = effectiveMaxRows,
-                    maxTextLength = _options.Limits.MaxTextLength,
-                    maxResultMb = _options.Limits.MaxResultMb,
-                    estimatedBytes
-                }),
+                hint,
+                truncationReason),
+            truncation = new
+            {
+                resultSetCount,
+                rowLimitTruncated,
+                textValuesTruncated,
+                columnsWithTruncatedText,
+                maxRowsPerResultSet,
+                maxTextLength,
+                maxResultMb,
+                estimatedBytes,
+                reason = truncationReason,
+                hint
+            },
             nextRequest,
-            parameters = parameterSpecs.Select(ToParameterSummary).ToArray(),
-            elapsedMs = stopwatch.ElapsedMilliseconds
+            parameters = parameterSummaries,
+            elapsedMs
         };
     }
 
@@ -4162,9 +5172,28 @@ public sealed class SqlMetadataService
         string[]? searchTerms,
         int? searchContextCharacters,
         int? maxMatchesPerTerm,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        long? offset = null)
     {
-        _sqlGuard.ValidateReadonlyQuery(sql);
+        if (offset is < 0)
+        {
+            throw new SqlMcpException(
+                ErrorCodes.ConfigInvalid,
+                "read_lob offset must be greater than or equal to 0.",
+                $"offset={offset}",
+                "Pass a non-negative 0-based character or byte offset.");
+        }
+
+        if (offset.HasValue && !string.IsNullOrWhiteSpace(cursor))
+        {
+            throw new SqlMcpException(
+                ErrorCodes.ConfigInvalid,
+                "Specify either offset or cursor for read_lob, not both.",
+                null,
+                "Use offset for an initial random-access jump, then pass nextCursor on subsequent pages without offset.");
+        }
+
+        _sqlGuard.ValidateReadonlyQuery(sql, _connectionFactory.CurrentDatabase);
         var normalizedSearchTerms = LobValueCodec.NormalizeSearchTerms(searchTerms);
         var parameterSpecs = BuildUserSqlParameters(parameters);
         var responseSafeChunkLimit = Math.Max(
@@ -4177,9 +5206,9 @@ public sealed class SqlMetadataService
             : Math.Clamp(chunkSize.Value, 1, responseSafeChunkLimit);
         var fingerprint = LobValueCodec.ComputeSha256Hex(
             Encoding.UTF8.GetBytes(
-                $"read_lob\n{sql}\n{JsonSerializer.Serialize(parameters, JsonResponse.Options)}"));
+                $"read_lob\n{_connectionFactory.CurrentDatabase}\n{sql}\n{JsonSerializer.Serialize(parameters, JsonResponse.Options)}"));
         var cursorState = LobValueCodec.DecodeCursor(cursor, fingerprint);
-        var offset = cursorState?.Offset ?? 0;
+        var effectiveOffset = cursorState?.Offset ?? offset ?? 0;
         var maxLobBytes = _options.Limits.MaxLobMb * 1024L * 1024L;
         var stopwatch = Stopwatch.StartNew();
 
@@ -4270,7 +5299,7 @@ public sealed class SqlMetadataService
             await using var stream = reader.GetStream(0);
             var scan = await LobValueCodec.ScanBinaryAsync(
                 stream,
-                offset,
+                effectiveOffset,
                 effectiveChunkSize,
                 maxLobBytes,
                 deferCursorBoundaryValidation: cursorState is not null,
@@ -4284,7 +5313,7 @@ public sealed class SqlMetadataService
             LobValueCodec.ValidateCursorSource(cursorState, identity);
             LobValueCodec.ValidateDeferredCursorBoundary(
                 scan.BoundaryError,
-                offset,
+                effectiveOffset,
                 scan.TotalLengthBytes);
             var nextCursor = scan.Chunk.NextOffsetBytes is long nextOffset
                 ? LobValueCodec.EncodeCursor(new LobCursorState(
@@ -4316,7 +5345,7 @@ public sealed class SqlMetadataService
                 cursor,
                 nextCursor,
                 hasMore = nextCursor is not null,
-                partial = nextCursor is not null || offset > 0,
+                partial = nextCursor is not null || effectiveOffset > 0,
                 truncated = false,
                 chunkLimit = responseSafeChunkLimit,
                 maxLobMb = _options.Limits.MaxLobMb,
@@ -4330,7 +5359,7 @@ public sealed class SqlMetadataService
             using var textReader = reader.GetTextReader(0);
             var scan = await LobValueCodec.ScanTextAsync(
                 textReader,
-                offset,
+                effectiveOffset,
                 effectiveChunkSize,
                 maxLobBytes,
                 captureFullText: inspectBase64GzipXml,
@@ -4349,7 +5378,7 @@ public sealed class SqlMetadataService
             LobValueCodec.ValidateCursorSource(cursorState, identity);
             LobValueCodec.ValidateDeferredCursorBoundary(
                 scan.BoundaryError,
-                offset,
+                effectiveOffset,
                 scan.TotalLengthCharacters);
             var nextCursor = scan.Chunk.NextOffsetCharacters is long nextOffset
                 ? LobValueCodec.EncodeCursor(new LobCursorState(
@@ -4396,7 +5425,7 @@ public sealed class SqlMetadataService
                 cursor,
                 nextCursor,
                 hasMore = nextCursor is not null,
-                partial = nextCursor is not null || offset > 0,
+                partial = nextCursor is not null || effectiveOffset > 0,
                 truncated = false,
                 chunkLimit = responseSafeChunkLimit,
                 maxLobMb = _options.Limits.MaxLobMb,
@@ -4753,23 +5782,48 @@ public sealed class SqlMetadataService
 
     private async Task<MetadataBatchItemResult> ExecuteMetadataBatchItemAsync(
         int index,
-        MetadataBatchRequest request,
+        MetadataBatchRequest? request,
         CancellationToken cancellationToken)
     {
+        var itemDatabase = _connectionFactory.CurrentDatabase;
         try
         {
+            if (request is null)
+            {
+                throw new SqlMcpException(
+                    ErrorCodes.ConfigInvalid,
+                    $"requests[{index}] must be an object, not null.");
+            }
+
             var operation = request.Operation?.Trim().ToLowerInvariant();
+            var resolvedSchema = request.Schema;
+            var resolvedName = request.Name;
+            if (operation is "resolve_object" or "describe_table" or "get_indexes" or "get_module_definition" or "compare_module_to_file" or "compare_table_to_file"
+                && !string.IsNullOrWhiteSpace(request.Name))
+            {
+                (itemDatabase, resolvedSchema, resolvedName) = _options.ResolveOptionalQualifiedObject(
+                    request.Database,
+                    request.Schema,
+                    request.Name,
+                    _connectionFactory.CurrentDatabase);
+            }
+            else
+            {
+                itemDatabase = _options.ResolveAllowedDatabase(request.Database, _connectionFactory.CurrentDatabase);
+            }
+
+            using var _ = _connectionFactory.UseDatabase(itemDatabase);
             object result = operation switch
             {
                 "resolve_object" => await ResolveObjectAsync(
-                    RequireBatchValue(request.Name, "name", operation),
-                    request.Schema,
+                    RequireBatchValue(resolvedName, "name", operation),
+                    resolvedSchema,
                     request.ObjectTypes,
                     request.Limit,
                     cancellationToken),
                 "describe_table" => await DescribeTableAsync(
-                    request.Schema ?? "dbo",
-                    RequireBatchValue(request.Name, "name", operation),
+                    resolvedSchema ?? "dbo",
+                    RequireBatchValue(resolvedName, "name", operation),
                     request.Mode,
                     request.Columns,
                     request.IncludeIndexes,
@@ -4779,8 +5833,8 @@ public sealed class SqlMetadataService
                     request.IncludeDescriptions,
                     cancellationToken),
                 "get_indexes" => await GetIndexesAsync(
-                    request.Schema ?? "dbo",
-                    RequireBatchValue(request.Name, "name", operation),
+                    resolvedSchema ?? "dbo",
+                    RequireBatchValue(resolvedName, "name", operation),
                     cancellationToken),
                 "find_column" => await FindColumnAsync(
                     RequireBatchValue(request.Column ?? request.Name, "column", operation),
@@ -4789,8 +5843,8 @@ public sealed class SqlMetadataService
                     request.Cursor,
                     cancellationToken),
                 "get_module_definition" => await GetModuleDefinitionAsync(
-                    request.Schema ?? "dbo",
-                    RequireBatchValue(request.Name, "name", operation),
+                    resolvedSchema ?? "dbo",
+                    RequireBatchValue(resolvedName, "name", operation),
                     request.Keyword,
                     request.Keywords,
                     request.StartLine,
@@ -4804,8 +5858,8 @@ public sealed class SqlMetadataService
                     request.IncludeLineNumbers ?? false,
                     cancellationToken),
                 "compare_module_to_file" => await CompareModuleToFileAsync(
-                    request.Schema ?? "dbo",
-                    RequireBatchValue(request.Name, "name", operation),
+                    resolvedSchema ?? "dbo",
+                    RequireBatchValue(resolvedName, "name", operation),
                     RequireBatchValue(request.FilePath, "filePath", operation),
                     request.ContextLines,
                     request.DiffMode ?? "summary",
@@ -4813,8 +5867,8 @@ public sealed class SqlMetadataService
                     request.MaxDiffLinesPerSide,
                     cancellationToken),
                 "compare_table_to_file" => await CompareTableToFileAsync(
-                    request.Schema ?? "dbo",
-                    RequireBatchValue(request.Name, "name", operation),
+                    resolvedSchema ?? "dbo",
+                    RequireBatchValue(resolvedName, "name", operation),
                     RequireBatchValue(request.FilePath, "filePath", operation),
                     request.IncludeDetails ?? false,
                     request.IncludeDescriptions ?? false,
@@ -4832,13 +5886,14 @@ public sealed class SqlMetadataService
                     request.Operation,
                     "Use resolve_object, describe_table, get_indexes, find_column, get_module_definition, compare_module_to_file, compare_table_to_file, or verify_config_patch_file.")
             };
-            return new MetadataBatchItemResult(index, request.Operation ?? string.Empty, true, result, null);
+            return new MetadataBatchItemResult(index, request.Operation ?? string.Empty, itemDatabase, true, result, null);
         }
         catch (SqlMcpException ex)
         {
             return new MetadataBatchItemResult(
                 index,
-                request.Operation ?? string.Empty,
+                request?.Operation ?? string.Empty,
+                itemDatabase,
                 false,
                 null,
                 new
@@ -4846,7 +5901,7 @@ public sealed class SqlMetadataService
                     errorCode = ex.ErrorCode,
                     ex.Message,
                     ex.Detail,
-                    ex.Hint,
+                    hint = ex.Hint ?? SqlServerToolService.BuildSqlErrorHint(ex.ErrorCode),
                     ex.SqlErrorNumber,
                     ex.LineNumber,
                     ex.Suggestions
@@ -4856,7 +5911,8 @@ public sealed class SqlMetadataService
         {
             return new MetadataBatchItemResult(
                 index,
-                request.Operation ?? string.Empty,
+                request?.Operation ?? string.Empty,
+                itemDatabase,
                 false,
                 null,
                 new
@@ -5192,9 +6248,10 @@ public sealed class SqlMetadataService
 
     private async Task<DependencyEdge[]> LoadDependencyEdgesAsync(CancellationToken cancellationToken)
     {
+        var currentDatabase = _connectionFactory.CurrentDatabase;
         var now = DateTimeOffset.UtcNow;
-        var cached = Volatile.Read(ref _dependencyEdgeSnapshot);
-        if (cached is not null && now - cached.LoadedAt < ModuleCatalogFreshness)
+        if (_dependencyEdgeSnapshots.TryGetValue(currentDatabase, out var cached)
+            && now - cached.LoadedAt < ModuleCatalogFreshness)
         {
             return cached.Edges;
         }
@@ -5203,8 +6260,8 @@ public sealed class SqlMetadataService
         try
         {
             now = DateTimeOffset.UtcNow;
-            cached = Volatile.Read(ref _dependencyEdgeSnapshot);
-            if (cached is not null && now - cached.LoadedAt < ModuleCatalogFreshness)
+            if (_dependencyEdgeSnapshots.TryGetValue(currentDatabase, out cached)
+                && now - cached.LoadedAt < ModuleCatalogFreshness)
             {
                 return cached.Edges;
             }
@@ -5242,7 +6299,7 @@ public sealed class SqlMetadataService
                     reader.GetString("to_type").Trim()),
                 cancellationToken);
             var edges = rows.ToArray();
-            Volatile.Write(ref _dependencyEdgeSnapshot, new DependencyEdgeSnapshot(now, edges));
+            _dependencyEdgeSnapshots[currentDatabase] = new DependencyEdgeSnapshot(now, edges);
             return edges;
         }
         finally
@@ -5256,8 +6313,9 @@ public sealed class SqlMetadataService
         bool incoming,
         CancellationToken cancellationToken)
     {
-        var cached = Volatile.Read(ref _dependencyEdgeSnapshot);
-        if (cached is not null && DateTimeOffset.UtcNow - cached.LoadedAt < ModuleCatalogFreshness)
+        var currentDatabase = _connectionFactory.CurrentDatabase;
+        if (_dependencyEdgeSnapshots.TryGetValue(currentDatabase, out var cached)
+            && DateTimeOffset.UtcNow - cached.LoadedAt < ModuleCatalogFreshness)
         {
             return cached.Edges
                 .Where(edge => incoming
@@ -5592,9 +6650,10 @@ public sealed class SqlMetadataService
 
     private async Task<UsageModuleSource[]> LoadModuleCatalogAsync(CancellationToken cancellationToken)
     {
+        var currentDatabase = _connectionFactory.CurrentDatabase;
         var now = DateTimeOffset.UtcNow;
-        var cached = Volatile.Read(ref _moduleCatalogSnapshot);
-        if (cached is not null && now - cached.ValidatedAt < ModuleCatalogFreshness)
+        if (_moduleCatalogSnapshots.TryGetValue(currentDatabase, out var cached)
+            && now - cached.ValidatedAt < ModuleCatalogFreshness)
         {
             return cached.Modules;
         }
@@ -5603,8 +6662,8 @@ public sealed class SqlMetadataService
         try
         {
             now = DateTimeOffset.UtcNow;
-            cached = Volatile.Read(ref _moduleCatalogSnapshot);
-            if (cached is not null && now - cached.ValidatedAt < ModuleCatalogFreshness)
+            if (_moduleCatalogSnapshots.TryGetValue(currentDatabase, out cached)
+                && now - cached.ValidatedAt < ModuleCatalogFreshness)
             {
                 return cached.Modules;
             }
@@ -5615,7 +6674,7 @@ public sealed class SqlMetadataService
                 if (ModuleCatalogVersionsMatch(cached.Versions, currentVersions))
                 {
                     var refreshed = cached with { ValidatedAt = now };
-                    Volatile.Write(ref _moduleCatalogSnapshot, refreshed);
+                    _moduleCatalogSnapshots[currentDatabase] = refreshed;
                     return refreshed.Modules;
                 }
             }
@@ -5625,7 +6684,7 @@ public sealed class SqlMetadataService
                 now,
                 modules,
                 modules.ToDictionary(module => module.ObjectId, module => module.ModifyDate));
-            Volatile.Write(ref _moduleCatalogSnapshot, snapshot);
+            _moduleCatalogSnapshots[currentDatabase] = snapshot;
             return snapshot.Modules;
         }
         finally
@@ -6029,22 +7088,24 @@ public sealed class SqlMetadataService
         return char.IsLetterOrDigit(value) || value is '_' or '$' or '#';
     }
 
-    private static string EncodeCursor(int offset, string fingerprint)
+    private string EncodeCursor(int offset, string fingerprint)
     {
-        var json = JsonSerializer.Serialize(new PaginationCursor(offset, fingerprint), JsonResponse.Options);
+        var scopedFingerprint = $"{_connectionFactory.CurrentDatabase}\n{fingerprint}";
+        var json = JsonSerializer.Serialize(new PaginationCursor(offset, scopedFingerprint), JsonResponse.Options);
         return Convert.ToBase64String(Encoding.UTF8.GetBytes(json))
             .TrimEnd('=')
             .Replace('+', '-')
             .Replace('/', '_');
     }
 
-    private static int DecodeCursor(string? cursor, string fingerprint)
+    private int DecodeCursor(string? cursor, string fingerprint)
     {
         if (string.IsNullOrWhiteSpace(cursor))
         {
             return 0;
         }
 
+        var scopedFingerprint = $"{_connectionFactory.CurrentDatabase}\n{fingerprint}";
         try
         {
             var base64 = cursor.Trim().Replace('-', '+').Replace('_', '/');
@@ -6054,7 +7115,7 @@ public sealed class SqlMetadataService
                 JsonResponse.Options);
             if (value is null
                 || value.Offset < 0
-                || !string.Equals(value.Fingerprint, fingerprint, StringComparison.Ordinal))
+                || !string.Equals(value.Fingerprint, scopedFingerprint, StringComparison.Ordinal))
             {
                 throw new FormatException();
             }
@@ -7148,7 +8209,7 @@ public sealed class SqlMetadataService
         DiffOutputOptions diffOptions,
         CancellationToken cancellationToken)
     {
-        var fileText = await File.ReadAllTextAsync(file.FullName, Encoding.UTF8, cancellationToken);
+        var fileText = (await SqlFileTextDecoder.ReadSqlFileAsync(file.FullName, cancellationToken, MaxCompareFileBytes)).Text;
         var dbNormalized = NormalizeTextForComparison(module.Definition);
         var fileNormalized = NormalizeTextForComparison(fileText);
         var dbSqlNormalized = NormalizeSqlModuleTextForComparison(module.Definition);
@@ -7821,7 +8882,18 @@ public sealed class SqlMetadataService
 
         truncation.TextValuesTruncated++;
         truncation.ColumnsWithTruncatedText.Add(columnName);
-        return string.Concat(text.AsSpan(0, _options.Limits.MaxTextLength), "...<truncated>");
+        return QueryResultShape.TruncateText(text, _options.Limits.MaxTextLength);
+    }
+
+    internal void EnsureQueryResultBudget(object result, string? hint = null)
+    {
+        // Reserve room for the final elapsed-time/timestamp context, which is added after this check.
+        if (JsonResponse.GetSuccessPayloadLengthBytes(result, _options, _connectionFactory.CachedUserName, database: _connectionFactory.CurrentDatabase) + 256
+            > _options.Limits.MaxResultMb * 1024L * 1024L)
+        {
+            throw new SqlMcpException(ErrorCodes.ResultTooLarge, "Serialized query response exceeded maxResultMb.",
+                hint: hint ?? "Reduce selected columns, shorten aliases, add filters, or lower maxRows; JSON structure and escaping count toward the limit.");
+        }
     }
 
     private static long EstimateBytes(object? value)
@@ -7860,13 +8932,21 @@ public sealed class SqlMetadataService
             .ToArray();
     }
 
+    internal static int? GetModuleDefinitionEffectiveLimit(string reason, int maxRows)
+    {
+        return string.Equals(reason, "full", StringComparison.OrdinalIgnoreCase)
+            ? null
+            : Math.Clamp(maxRows, 1, 5000);
+    }
+
     internal static ModuleDefinitionSlice BuildModuleDefinitionSlice(
         string definition,
         string? keyword,
         int? startLine,
         int? endLine,
         int? contextLines,
-        int maxLines)
+        int maxLines,
+        bool includeLineNumbers = false)
     {
         return BuildModuleDefinitionSlice(
             definition,
@@ -7880,7 +8960,8 @@ public sealed class SqlMetadataService
             null,
             null,
             true,
-            maxLines);
+            maxLines,
+            includeLineNumbers);
     }
 
     internal static ModuleDefinitionSlice BuildModuleDefinitionSlice(
@@ -7895,7 +8976,8 @@ public sealed class SqlMetadataService
         int? maxMatches,
         int? occurrence,
         bool collapseOverlaps,
-        int maxLines)
+        int maxLines,
+        bool includeLineNumbers = false)
     {
         var lines = SplitDefinitionLines(definition);
         var totalLines = lines.Length;
@@ -7950,7 +9032,8 @@ public sealed class SqlMetadataService
                 "line_range",
                 effectiveContextLines,
                 effectiveMaxLines,
-                true);
+                true,
+                includeLineNumbers);
         }
 
         if (searchTerms.Length > 0)
@@ -7981,7 +9064,8 @@ public sealed class SqlMetadataService
                 searchTerms.Length == 1 ? "keyword" : "keywords",
                 effectiveContextLines,
                 effectiveMaxLines,
-                collapseOverlaps);
+                collapseOverlaps,
+                includeLineNumbers);
         }
 
         return BuildSlice(
@@ -7992,7 +9076,8 @@ public sealed class SqlMetadataService
             "full",
             effectiveContextLines,
             totalLines,
-            true);
+            true,
+            includeLineNumbers);
     }
 
     private static ModuleDefinitionSlice BuildSlice(
@@ -8003,44 +9088,62 @@ public sealed class SqlMetadataService
         string reason,
         int contextLines,
         int maxLines,
-        bool collapseOverlaps)
+        bool collapseOverlaps,
+        bool includeLineNumbers)
     {
         var effectiveRanges = collapseOverlaps
             ? MergeLineRanges(ranges)
             : ranges.OrderBy(range => range.Start).ThenBy(range => range.End).ToArray();
-        var selectedLines = new List<ModuleDefinitionLine>();
         var slices = new List<ModuleDefinitionSliceSegment>();
         var matchedLines = new List<int>();
+        var outputParts = new List<string>();
+        var selectedLineCount = 0;
+        int? firstLine = null;
+        int? lastLine = null;
         var truncated = false;
+        ModuleDefinitionSliceSegment? previousSlice = null;
 
         foreach (var range in effectiveRanges)
         {
-            var sliceLines = new List<ModuleDefinitionLine>();
+            var segmentLines = new List<string>();
+            int? segStart = null;
+            int? segEnd = null;
             for (var lineNumber = range.Start; lineNumber <= range.End; lineNumber++)
             {
-                if (selectedLines.Count >= maxLines)
+                if (selectedLineCount >= maxLines)
                 {
                     truncated = true;
                     break;
                 }
 
                 var text = allLines[lineNumber - 1];
-                var selectedLine = new ModuleDefinitionLine(lineNumber, text);
-                selectedLines.Add(selectedLine);
-                sliceLines.Add(selectedLine);
+                selectedLineCount++;
+                firstLine = firstLine.HasValue ? Math.Min(firstLine.Value, lineNumber) : lineNumber;
+                lastLine = lastLine.HasValue ? Math.Max(lastLine.Value, lineNumber) : lineNumber;
+                segStart ??= lineNumber;
+                segEnd = lineNumber;
+                segmentLines.Add(includeLineNumbers ? $"{lineNumber}: {text}" : text);
+
                 if (keywords.Any(keyword => text.Contains(keyword, StringComparison.OrdinalIgnoreCase)))
                 {
                     matchedLines.Add(lineNumber);
                 }
             }
 
-            if (sliceLines.Count > 0)
+            if (segmentLines.Count > 0)
             {
-                slices.Add(new ModuleDefinitionSliceSegment(
-                    sliceLines[0].LineNumber,
-                    sliceLines[^1].LineNumber,
-                    string.Join(Environment.NewLine, sliceLines.Select(line => line.Text)),
-                    sliceLines.ToArray()));
+                var segment = new ModuleDefinitionSliceSegment(segStart!.Value, segEnd!.Value, segmentLines.Count);
+                if (previousSlice is not null)
+                {
+                    var separator = segment.StartLine > previousSlice.EndLine + 1
+                        ? $"-- ... omitted lines {previousSlice.EndLine + 1}-{segment.StartLine - 1} ..."
+                        : $"-- ... next selected slice starts at line {segment.StartLine} ...";
+                    outputParts.Add(separator);
+                }
+
+                outputParts.Add(string.Join(Environment.NewLine, segmentLines));
+                slices.Add(segment);
+                previousSlice = segment;
             }
 
             if (truncated)
@@ -8050,42 +9153,21 @@ public sealed class SqlMetadataService
         }
 
         var isPartial = reason != "full" || truncated;
-        var returnedDefinition = BuildSlicedDefinition(slices);
+        var returnedDefinition = outputParts.Count == 0
+            ? string.Empty
+            : string.Join(Environment.NewLine, outputParts);
         return new ModuleDefinitionSlice(
             returnedDefinition,
             totalLines,
-            selectedLines.Count == 0 ? null : selectedLines.Min(line => line.LineNumber),
-            selectedLines.Count == 0 ? null : selectedLines.Max(line => line.LineNumber),
-            selectedLines.Count,
+            firstLine,
+            lastLine,
+            selectedLineCount,
             isPartial,
             truncated,
             reason,
             contextLines,
             matchedLines.Distinct().ToArray(),
-            selectedLines.ToArray(),
-            slices.ToArray());
-    }
-
-    private static string BuildSlicedDefinition(IReadOnlyList<ModuleDefinitionSliceSegment> slices)
-    {
-        if (slices.Count == 0)
-        {
-            return string.Empty;
-        }
-
-        var parts = new List<string> { slices[0].Definition };
-        for (var i = 1; i < slices.Count; i++)
-        {
-            var previous = slices[i - 1];
-            var current = slices[i];
-            var separator = current.StartLine > previous.EndLine + 1
-                ? $"-- ... omitted lines {previous.EndLine + 1}-{current.StartLine - 1} ..."
-                : $"-- ... next selected slice starts at line {current.StartLine} ...";
-            parts.Add(separator);
-            parts.Add(current.Definition);
-        }
-
-        return string.Join(Environment.NewLine, parts);
+            isPartial ? slices.ToArray() : []);
     }
 
     private static IReadOnlyList<(int Start, int End)> MergeLineRanges(IReadOnlyList<(int Start, int End)> ranges)
@@ -10781,16 +11863,12 @@ public sealed class SqlMetadataService
         string Reason,
         int ContextLines,
         int[] MatchedLines,
-        ModuleDefinitionLine[] Lines,
         ModuleDefinitionSliceSegment[] Slices);
-
-    internal sealed record ModuleDefinitionLine(int LineNumber, string Text);
 
     internal sealed record ModuleDefinitionSliceSegment(
         int StartLine,
         int EndLine,
-        string Definition,
-        ModuleDefinitionLine[] Lines);
+        int LineCount);
 
     private sealed record ModuleDefinitionInfo(
         string Schema,
@@ -11144,6 +12222,7 @@ public sealed class SqlMetadataService
     private sealed record MetadataBatchItemResult(
         int Index,
         string Operation,
+        string Database,
         bool Ok,
         object? Result,
         object? Error);

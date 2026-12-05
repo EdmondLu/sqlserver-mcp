@@ -1,3 +1,4 @@
+using System.Text;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -7,6 +8,8 @@ using SqlServerMcp.Configuration;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 using SqlServerMcp.Tools;
+
+Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
 var configPath = CommandLineOptions.GetConfigPath(args);
 SqlServerMcpOptions options;
@@ -24,6 +27,10 @@ catch (Exception ex)
 Directory.CreateDirectory(options.Runtime.LogDirectory);
 Directory.CreateDirectory(options.Runtime.CacheDirectory);
 Directory.CreateDirectory(options.Runtime.TempDirectory);
+if (options.Deployment.IsEnabled && !string.IsNullOrWhiteSpace(options.Deployment.ResolvedBackupDirectory))
+{
+    Directory.CreateDirectory(options.Deployment.ResolvedBackupDirectory);
+}
 
 Log.Logger = new LoggerConfiguration()
     .MinimumLevel.Information()
@@ -40,7 +47,7 @@ Log.Logger = new LoggerConfiguration()
 
 try
 {
-    var builder = Host.CreateApplicationBuilder(args);
+    var builder = McpHost.CreateBuilder(args);
 
     // stdout is reserved for MCP stdio protocol. All app logs go to files.
     builder.Logging.ClearProviders();
@@ -50,13 +57,15 @@ try
     builder.Services.AddSingleton<IWindowsCredentialReader, WindowsCredentialReader>();
     builder.Services.AddSingleton<SqlConnectionFactory>();
     builder.Services.AddSingleton<ReadonlySqlGuard>();
+    builder.Services.AddSingleton<DdlDeploymentSqlGuard>();
     builder.Services.AddSingleton<SqlMetadataService>();
     builder.Services.AddSingleton<SqlServerToolService>();
 
-    builder.Services
+    var mcpBuilder = builder.Services
         .AddMcpServer()
         .WithStdioServerTransport()
-        .WithToolsFromAssembly();
+        .ConfigureToolCallFilter();
+    SqlServerDeploymentTools.ConfigureServerTools(mcpBuilder, options);
 
     await builder.Build().RunAsync();
     return 0;

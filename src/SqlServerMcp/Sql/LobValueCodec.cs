@@ -519,7 +519,7 @@ internal static class LobValueCodec
             ErrorCodes.ConfigInvalid,
             message,
             totalLength is null ? $"offset={offset}" : $"offset={offset}; totalLength={totalLength}",
-            "Restart read_lob without cursor.");
+            "Use an offset within totalLength, or restart read_lob without cursor/offset.");
     }
 }
 

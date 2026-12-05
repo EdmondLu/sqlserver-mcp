@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented here.
 
+## 2.6.0 - 2026-12-05
+
+- Added configurable `response.format` (`content_json` [default], `structured_only`, `dual`) with wire-escaped UTF-8 byte-budget accounting; deduplicated `get_module_definition` range-only `slices[]`/`lines` and enforced `limits.maxResultMb`; and deduplicated `run_readonly_query`/`run_readonly_batch` result sets and `resultInfo.sections` while preserving top-level `truncation` metadata.
+- Added single-instance multi-database routing via `allowedDatabases`, optional per-call `database` (and `otherDatabase` on `compare_modules`), and three-part `database.schema.object` qualification across metadata, validation, batch, and comparison tools. `SqlConnectionFactory` reuses one Credential Manager read across allowed databases, while module/dependency snapshots and pagination/LOB cursors are isolated per target database.
+- Added optional guarded DDL deployment tool `deploy_tsql_script` (disabled by default with zero protocol registration on read-only instances). When explicitly enabled for whitelisted `deployment.writableDatabases` and `allowedSchemas`, `DdlDeploymentSqlGuard` permits programmable modules, user-defined table types with paired metadata-guarded drops, top-level `SET ANSI_NULLS ON` / `QUOTED_IDENTIFIER ON` / `NOCOUNT ON`, and optional non-destructive additive schema DDL, executing all `GO` batches atomically in one transaction with automatic pre-deployment backup snapshots and `SqlFileTextDecoder` auto-detection (`UTF-8 BOM`, `UTF-8`, `GB18030`, `UTF-16 BOM`).
+- Added bounded `get_query_store_summary` and `get_query_store_plan` for object-level Query Store history and local compiled-plan XML analysis, plus `compare_modules` for comparing two deployed definitions directly without temporary files.
+- Defaulted `schema = "dbo"` across 15 object tools and `DeploymentModuleInput`/`DeploymentTableInput`, with recursive `AddCallToolFilter` argument validation, optional-`null` stripping, and structured exception metadata forwarding.
+- Widened `run_readonly_batch` to 150 statements with `#temp` `CREATE INDEX`, `DECLARE @t TABLE`, and single-layer `#temp`/`@t` CTE `UPDATE`/`DELETE`; hardened `ReadonlySqlGuard` against four-part linked-server references and unauthorized cross-database scalar UDF calls while clarifying dynamic-database qualifier hints.
+- Added random-access `offset` to `read_lob` and startup-pinned `mcpInformationalVersion` / `mcpAssemblySha256` build fingerprints to `health_check`.
+- Preserved SQL `bigint` values outside JavaScript's safe integer range as decimal strings, preserved duplicate/unnamed query columns with unique `columns[].key` and zero-based `ordinal`, aligned query truncation with text truncation and surrogate-pair safety, scoped SQL error 207 column suggestions strictly to referenced tables (including allowed cross-database three-part names) with inline column lists for compact tables, and added structured classification/guidance for SQL errors 206/241/242/245/529/8114/8115, 468/4191, 557, 7300–7399, 13609, and `SQL_CONNECTION_FAILED`.
+
+## 2.5.1 - 2026-09-27
+
+- Disabled unused default Host file configuration providers and pinned the content root to the executable directory. Starting an MCP instance from a user home directory no longer activates recursive configuration watching that can interfere with Windows atomic file replacement in other applications. SQL options still load once from `--config`; restart the MCP after changing them. Environment and command-line host configuration remain available, but cannot re-enable the omitted file providers.
+
 ## 2.5.0 - 2026-09-22
 
 - Search uses a bounded rolling window during the hash scan, without full-text capture. Serialized snippet budgets preserve exact counts; the complete LOB response enforces maxResultMb. Literal whitespace, non-overlapping counts, null results and cursor behavior are documented and covered by regression tests.

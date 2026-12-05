@@ -1,6 +1,8 @@
 # SQL Server MCP
 
-Current version: **2.5.0** (44 read-only tools).
+Current version: **2.6.0** (47 read-only tools by default; optional 48th guarded DDL tool `deploy_tsql_script` when explicitly enabled).
+
+Workflow and compatibility details: [Query Store, module comparison, multi-DB routing, and result handling](docs/workflow-improvements-2.6.md).
 
 [![CI](https://github.com/EdmondLu/sqlserver-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/EdmondLu/sqlserver-mcp/actions/workflows/ci.yml)
 [![GitHub release](https://img.shields.io/github/v/release/EdmondLu/sqlserver-mcp)](https://github.com/EdmondLu/sqlserver-mcp/releases)
@@ -12,11 +14,12 @@ A Windows-first, read-only [Model Context Protocol](https://modelcontextprotocol
 
 ## Highlights
 
-- 44 focused tools for connection checks, object resolution, schema inspection, dependency/call-graph analysis, deployment validation, guarded diagnostics, LOB/report-byte inspection, and estimated query plans.
+- 47 read-only tools by default covering connection checks, object resolution, schema inspection, dependency/call-graph analysis, deployment validation, guarded diagnostics, LOB/report-byte inspection, and query plans/performance history; plus an optional 48th guarded DDL tool (`deploy_tsql_script`) that is disabled by default and never registered on read-only instances.
+- Single-instance multi-database routing via `allowedDatabases`, per-call `database`, and three-part object names with per-database cache and cursor isolation.
 - Lazy database connections: startup registers tools but does not connect to SQL Server or scan the database.
 - Credentials are read from Windows Credential Manager and are never stored in the JSON config.
 - A ScriptDom-based guard accepts one `SELECT`/`WITH` query, including one-level `OPENQUERY` sources whose inner text independently passes the same guard, or a tightly controlled diagnostic batch limited to local variables, local `#temp` DML, and SELECT result sets; uncertain statements and persistent side effects remain rejected.
-- Every tool returns native MCP `structuredContent` plus a short compatibility text summary and a connection context containing server, database, read-only state, login, timestamp, elapsed time, and isolation level.
+- Every tool defaults to returning the complete result as compact JSON in a single `content` text block without `structuredContent` (`response.format = "content_json"`, configurable to `"structured_only"` or `"dual"`). Success and error results retain MCP `isError` signaling and a connection context containing server, database, read-only state, login, timestamp, elapsed time, and isolation level.
 - Result row, payload, text-length, lock-wait, command, and connection limits are configurable.
 - Bounded tools include a `resultInfo` block that summarizes returned rows/items, limits, truncation reasons, and narrowing hints.
 - MCP protocol output stays on stdout; application logs are written to files.
@@ -73,7 +76,8 @@ See [`docs/sqlserver_mcp.example.json`](docs/sqlserver_mcp.example.json) for a c
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `server` | required | SQL Server host or `host,port` |
-| `database` | required | Single allowed database |
+| `database` | required | Default target database |
+| `allowedDatabases` | `[database]` | Allow-listed non-system databases on the same instance reachable via `database` or three-part names |
 | `credentialTarget` | required | Windows Credential Manager target |
 | `limits.defaultLimit` | `50` | Default returned rows |
 | `limits.maxRows` | `500` | Hard row cap |
@@ -95,6 +99,12 @@ See [`docs/sqlserver_mcp.example.json`](docs/sqlserver_mcp.example.json) for a c
 | `connection.encrypt` | `true` | Encrypt SQL connections |
 | `connection.trustServerCertificate` | `false` | Skip certificate-chain validation |
 | `connection.applicationIntent` | `ReadOnly` | Set SQL client application intent |
+| `response.format` | `content_json` | Tool response payload mode: `content_json`, `structured_only`, or `dual` |
+| `deployment.allowModuleDeployment` | `false` | Opt in to registering the 48th guarded DDL tool `deploy_tsql_script` (requires non-empty `writableDatabases`) |
+| `deployment.allowAdditiveTableDdl` | `false` | Allow non-destructive additive table/index/extended-property DDL inside `deploy_tsql_script` |
+| `deployment.writableDatabases` | `[]` | Explicit subset of `allowedDatabases` permitted for `deploy_tsql_script` |
+| `deployment.allowedSchemas` | `["dbo"]` | Allowed target schemas for `deploy_tsql_script` |
+| `deployment.backupDirectory` | `logs/module-backups` | Directory for automatic pre-deployment backup snapshots |
 
 `textSearch.targets` can include optional locator fields such as `keyColumn`, `nameColumn`, `labelColumns`, `createdAtColumn`, `updatedAtColumn`, `createdByColumn`, `updatedByColumn`, and `contentKind`. `search_config_text` searches the configured text column plus key/name/label metadata, returns `matchColumn`, `matchedTerm`, and 1-based `matchStart`, and omits full target metadata unless `includeTargets=true`. If a target has a `usable`, `enabled`, or `active` style column, usable rows are sorted first by default and `usableOnly=true` filters to usable rows.
 
@@ -116,12 +126,13 @@ Relative `logs`, `cache`, and `tmp` directories are created beside the config fi
 | `get_constraints` | Inspect key, unique, default, and check constraints |
 | `get_foreign_keys` | Inspect incoming and outgoing foreign keys |
 | `search_sql_modules` | Search SQL module definitions with next-step compare hints |
-| `get_module_definition` | Read a module definition, optionally by keyword or line range, with explicit discontinuous `slices[]` |
+| `get_module_definition` | Read a module definition, optionally by keyword or line range, with range-only `slices[]` metadata |
 | `validate_tsql_script` | Summary-first static parse/metadata validation without execution or database writes |
 | `validate_tsql_file` | Summary-first static validation of a local `.sql` file without claiming unverified deployment safety |
 | `validate_deployment` | Combine one module file's static validation, target comparison, drift, and deployment risk |
 | `compare_table_to_file` | Compare a CREATE TABLE script's effective structure with the target table |
 | `compare_module_to_file` | Compare a database module definition with a known local file |
+| `compare_modules` | Compare two deployed modules (same or cross-database on the instance), with optional declaration-name normalization and original line diffs |
 | `compare_module_to_repo` | Auto-discover matching repository `.sql` files and compare the best unambiguous candidate with the database module |
 | `compare_modules_to_files` | Validate and compare an ordered deployment set with differences-only, field selection, diff suppression, and token budgets |
 | `verify_deployment_set` | Verify tables, modules, and configuration patches together with one deployment state |
@@ -146,16 +157,19 @@ Relative `logs`, `cache`, and `tmp` directories are created beside the config fi
 | `describe_query_result` | Describe guarded query result columns without executing the query, optionally applying explicit UI placeholder replacements |
 | `explain_query_plan` | Return an estimated-plan summary, with raw XML only when requested |
 | `explain_query_plan_summary` | Return only the compact estimated-plan summary |
+| `get_query_store_summary` | Rank historical statement/plan metrics for one object within a bounded time window |
+| `get_query_store_plan` | Fetch one bounded stored plan and summarize XML locally without executing the target statement |
 | `batch_metadata` | Run independent metadata requests in parallel with per-item errors |
 | `reload_connection` | Clear cached credentials, SQL connection pools, and metadata snapshots |
+| `deploy_tsql_script` | *(Optional; disabled by default)* Deploy AST-guarded T-SQL modules, table types, and optional additive DDL atomically to whitelisted non-production databases with pre-deployment backups |
 
-`health_check.mcpServerVersion` is the MCP executable version. The retained `serverVersion` field is only a compatibility alias and is not the database version; SQL Server identity is reported separately as `sqlServerProductVersion`, `sqlServerProductLevel`, and `sqlServerEdition`.
+`health_check.mcpServerVersion` is the MCP executable version, accompanied by startup-pinned `mcpInformationalVersion` and `mcpAssemblySha256` build fingerprints. The retained `serverVersion` field is only a compatibility alias and is not the database version; SQL Server identity is reported separately as `sqlServerProductVersion`, `sqlServerProductLevel`, and `sqlServerEdition`.
 
 Bounded search/query tools expose stable `cursor`, `nextCursor`, `hasMore`, and executable `nextRequest` metadata where paging is supported. `find_usage` performs literal matching rather than SQL `LIKE`, so `_` in procedure and column names is never treated as a wildcard.
 
 `find_usage` and caller analysis reuse an in-memory module catalog keyed by `object_id + modify_date`, plus line indexes and confirmed dependency edges. Hot calls avoid repeatedly transferring and scanning all module definitions; `reload_connection` explicitly invalidates these snapshots.
 
-Multi-keyword `get_module_definition` results expose each selected window in `slices[]`. The compatibility `definition` string inserts `-- ... omitted lines X-Y ...` between discontinuous windows instead of joining unrelated statements directly.
+Multi-keyword `get_module_definition` results expose only range metadata (`startLine`, `endLine`, `lineCount`) in `slices[]` without duplicating slice text or line arrays; full unnumbered requests return `slices=null` and `lines=null`. When `includeLineNumbers=true`, `definition` carries a single compact `lineNumber: text` representation. `get_module_definition` enforces `limits.maxResultMb`.
 
 Module/file comparison now reports `exactMatch`, `bodyMatch`, and `semanticMatch`, with `differenceKind` values `exact_match`, `wrapper_only`, `format_only`, `comment_only`, and `body_changed`. `CREATE`/`CREATE OR ALTER`, BOMs, leading/trailing blank lines, session `SET` wrappers, and trailing `GO` do not change `bodyMatch`. Ordered deployment-set comparison also reports `target_missing` and `local_missing`, and validates a missing target's local script before deployment.
 
@@ -175,9 +189,9 @@ Static validation reports `doomed_transaction_write_before_guard` when a CATCH b
 
 `describe_query_result` accepts optional `templateValues` for UI SQL placeholders, for example `{ "0": "1=1" }` replaces `{0}` before describing columns. Replacements are raw SQL fragments, and the final SQL is still parsed by the read-only guard.
 
-`run_readonly_batch` accepts `DECLARE`, `SET @local`, local `#temp` creation/`SELECT INTO`, local `#temp` `INSERT`/`UPDATE`/`DELETE` (directly or through one uniquely resolved top-level alias), and one or more SELECT result sets. It returns every result set in `resultSets[]` while retaining the last result in compatibility `columns`/`rows`. A local temporary identifier must have exactly one leading `#`; global `##temp` references are rejected for reads and writes. Permanent targets, write-target aliases that cannot be proven locally, `EXEC`, dynamic SQL, explicit transactions, unsupported DDL, `NEXT VALUE FOR`, and other uncertain statements are rejected with structured reasons. The MCP-owned transaction is rolled back even on success.
+`run_readonly_batch` accepts up to 150 statements including `DECLARE`, `DECLARE @t TABLE`, `SET @local`, local `#temp` creation/`SELECT INTO`, local `#temp` `CREATE INDEX`, local `#temp`/`@t` `INSERT`/`UPDATE`/`DELETE` (directly, through one uniquely resolved top-level alias, or through a single-layer direct CTE), and at least one row-returning `SELECT` result set. Single-result-set batches return `columns`/`rows` at the top level (`resultSets=null`); multi-result-set batches return `resultSets[]` without duplicating the last set at the top level, while preserving top-level `truncation` statistics (`resultInfo.sections=null`). A local temporary identifier must have exactly one leading `#` with no schema qualifier; global `##temp` references, linked-server four-part names, permanent targets, write-target aliases that cannot be proven locally, `EXEC`, dynamic SQL, explicit transactions, unsupported DDL, `NEXT VALUE FOR`, and other uncertain statements are rejected with structured reasons. The MCP-owned transaction is rolled back even on success.
 
-`read_lob` requires exactly one row and one text or binary column. Each call performs one sequential scan, incrementally hashing and measuring the complete bounded value while retaining the requested chunk and bounded search contexts. The byte limit means UTF-8 bytes for text and raw bytes for binary. `sha256` remains the cross-system content hash over normalized UTF-8 bytes for text or raw bytes for binary. `nextCursor` resumes by UTF-16 code-unit offset for text (without splitting valid surrogate pairs) or byte offset for binary. Its separate `cursorIdentity` binds the exact UTF-16LE code units (`identityEncoding=utf-16le-code-units`) for text or raw bytes (`identityEncoding=raw-bytes`) for binary, plus kind and lengths, in addition to the SQL/parameter fingerprint. This distinction prevents different malformed UTF-16 sequences that share the same replacement-fallback UTF-8 hash from being mixed. If a later scan sees different source content it returns `LOB_CURSOR_EXPIRED`; clients must discard prior chunks and restart. Optional `searchTerms` (up to 10 distinct terms) search the complete bounded text with ordinal case-insensitive matching and return exact total counts plus bounded contexts; `searchContextCharacters` is capped at 500 and `maxMatchesPerTerm` at 20. Search contexts never split valid UTF-16 surrogate pairs, and binary LOB search is rejected. Bounded `inspectBase64GzipXml=true` explicitly captures the full text for inspection. For `nvarchar`, the UTF-16LE database-value hash is also returned for exact SQL-value guards.
+`read_lob` requires exactly one row and one text or binary column. Each call performs one sequential scan, incrementally hashing and measuring the complete bounded value while retaining the requested chunk and bounded search contexts. Optional zero-based `offset` (mutually exclusive with `cursor`) jumps directly to a character/byte offset for random-access reads. The byte limit means UTF-8 bytes for text and raw bytes for binary. `sha256` remains the cross-system content hash over normalized UTF-8 bytes for text or raw bytes for binary. `nextCursor` resumes by UTF-16 code-unit offset for text (without splitting valid surrogate pairs) or byte offset for binary. Its separate `cursorIdentity` binds the exact UTF-16LE code units (`identityEncoding=utf-16le-code-units`) for text or raw bytes (`identityEncoding=raw-bytes`) for binary, plus kind and lengths, in addition to the SQL/parameter fingerprint. This distinction prevents different malformed UTF-16 sequences that share the same replacement-fallback UTF-8 hash from being mixed. If a later scan sees different source content it returns `LOB_CURSOR_EXPIRED`; clients must discard prior chunks and restart. Optional `searchTerms` (up to 10 distinct terms) search the complete bounded text with ordinal case-insensitive matching and return exact total counts plus bounded contexts; `searchContextCharacters` is capped at 500 and `maxMatchesPerTerm` at 20. Search contexts never split valid UTF-16 surrogate pairs, and binary LOB search is rejected. Bounded `inspectBase64GzipXml=true` explicitly captures the full text for inspection. For `nvarchar`, the UTF-16LE database-value hash is also returned for exact SQL-value guards.
 
 ### 2.5.0 selection and LOB search contract
 
@@ -191,7 +205,7 @@ Snippets share at most 256 KiB (or one quarter of `maxResultMb`), so fewer than 
 
 `replace_report_payload_fragment` closes the byte-sensitive candidate-construction step offline. It requires the original raw fragment to occur exactly once, substitutes the replacement directly in the decompressed byte array, creates a new GZip stream and canonical no-whitespace Base64 text, then returns all layer hashes, inspection/comparison/proof metadata, and guarded-patch payload arguments. When the optional complete `patchTarget` is supplied, `nextRequest.arguments` is directly callable as `generate_guarded_report_patch`; otherwise `readyToCall=false` and `requiredTargetArguments` lists the fields that must still be added. It never writes or connects to SQL Server and never reserializes XML. Exact preservation applies to decompressed bytes outside the replacement only: compressed bytes and GZip header metadata are explicitly not claimed to be preserved. If the original Base64 text is non-canonical or contains whitespace, the output policy reports canonicalization and keeps `safeForGuardedPatch=false` because the stored text policy changed.
 
-`generate_guarded_report_patch` is an offline generator. The tool itself never opens a database connection and no writable MCP tool exists. It requires Base64-encoded original/replacement raw fragments, proves the original fragment occurs exactly once, and proves the candidate is byte-for-byte the result of that single substitution; proof metadata includes occurrence/replacement counts and the expected candidate SHA-256. It also refuses BOM/declaration/newline-count/Base64-property/root/selector drift, embeds the exact old ReportString as a recovery preimage, and guards old/new text plus compressed and decompressed hashes. In the generated SQL, `@Apply=0` performs read-only checks and a preimage preview, then `RETURN`s before any transaction, write lock, or `UPDATE`. Only `@Apply=1` starts a transaction, reacquires `UPDLOCK`/`HOLDLOCK`, rechecks uniqueness and the old value, updates, verifies, and commits. A human must verify real key/column types, export the preimage, review the SQL, and enable execution outside this MCP in an approved write session.
+`generate_guarded_report_patch` is an offline generator. The tool itself never opens a database connection and all 47 default tools remain strictly read-only (writable deployment via `deploy_tsql_script` is opt-in and never registered unless `deployment.allowModuleDeployment=true` with explicit `writableDatabases`). It requires Base64-encoded original/replacement raw fragments, proves the original fragment occurs exactly once, and proves the candidate is byte-for-byte the result of that single substitution; proof metadata includes occurrence/replacement counts and the expected candidate SHA-256. It also refuses BOM/declaration/newline-count/Base64-property/root/selector drift, embeds the exact old ReportString as a recovery preimage, and guards old/new text plus compressed and decompressed hashes. In the generated SQL, `@Apply=0` performs read-only checks and a preimage preview, then `RETURN`s before any transaction, write lock, or `UPDATE`. Only `@Apply=1` starts a transaction, reacquires `UPDLOCK`/`HOLDLOCK`, rechecks uniqueness and the old value, updates, verifies, and commits. A human must verify real key/column types, export the preimage, review the SQL, and enable execution outside this MCP in an approved write session.
 
 Structure tools recognize the legacy view prefixes `vwp_`, `vwpr_`, `vwt_`, and `vwtr_`, and try the corresponding unprefixed physical table first.
 

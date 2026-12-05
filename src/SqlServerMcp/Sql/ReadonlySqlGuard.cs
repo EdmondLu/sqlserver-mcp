@@ -6,6 +6,8 @@ namespace SqlServerMcp.Sql;
 
 public sealed class ReadonlySqlGuard
 {
+    private const int MaxBatchStatements = 150;
+
     private static readonly HashSet<string> AllowedDatabaseScopedDmvs = new(StringComparer.OrdinalIgnoreCase)
     {
         "sys.dm_db_partition_stats"
@@ -23,23 +25,25 @@ public sealed class ReadonlySqlGuard
         _options = options;
     }
 
-    public void ValidateReadonlyQuery(string sql)
+    public void ValidateReadonlyQuery(string sql, string? currentDatabase = null)
     {
         ValidateReadonlySelect(
             sql,
             "Only one read-only SELECT or WITH CTE query is supported.",
-            allowOpenQuery: true);
+            allowOpenQuery: true,
+            currentDatabase);
     }
 
-    public void ValidateShowplanQuery(string sql)
+    public void ValidateShowplanQuery(string sql, string? currentDatabase = null)
     {
         ValidateReadonlySelect(
             sql,
             "Only one read-only SELECT or WITH CTE query can be explained.",
-            allowOpenQuery: true);
+            allowOpenQuery: true,
+            currentDatabase);
     }
 
-    public void ValidateReadonlyBatch(string sql)
+    public void ValidateReadonlyBatch(string sql, string? currentDatabase = null)
     {
         if (string.IsNullOrWhiteSpace(sql))
         {
@@ -81,38 +85,54 @@ public sealed class ReadonlySqlGuard
         }
 
         var statements = script.Batches[0].Statements.ToArray();
-        if (statements.Length == 0 || statements.Length > 50)
+        if (statements.Length == 0 || statements.Length > MaxBatchStatements)
         {
             throw GuardRejected(
-                [$"Statement count {statements.Length} is outside the allowed range 1..50."],
+                [$"Statement count {statements.Length} is outside the allowed range 1..{MaxBatchStatements}."],
                 statements.Length);
         }
 
-        if (!statements.Any(statement => statement is SelectStatement))
+        if (!statements.OfType<SelectStatement>().Any(HasResultSetProjection))
         {
             throw GuardRejected(
                 ["At least one SELECT result set is required."],
                 statements.Length);
         }
 
+        var effectiveDatabase = string.IsNullOrWhiteSpace(currentDatabase)
+            ? _options.Database
+            : currentDatabase;
         var batchVisitor = new ReadonlyBatchVisitor();
         fragment.Accept(batchVisitor);
-        var objectVisitor = new GuardVisitor(_options.Security, allowOpenQuery: false);
+        var scope = TableScopeCollector.Collect(fragment);
+        var objectVisitor = new GuardVisitor(
+            _options.Security,
+            allowOpenQuery: false,
+            scope,
+            currentDatabase: effectiveDatabase);
         fragment.Accept(objectVisitor);
         var allErrors = batchVisitor.Errors.Concat(objectVisitor.Errors).Distinct().ToArray();
         if (allErrors.Length > 0)
         {
-            throw GuardRejected(allErrors, statements.Length);
+            throw GuardRejected(allErrors, statements.Length, objectVisitor.HasCrossDatabaseRejection);
         }
     }
 
-    private static SqlMcpException GuardRejected(IReadOnlyList<string> reasons, int statementCount)
+    private static SqlMcpException GuardRejected(
+        IReadOnlyList<string> reasons,
+        int statementCount,
+        bool hasCrossDatabaseRejection = false)
     {
+        var baseHint = "Allowed state is limited to DECLARE, DECLARE @t TABLE, SET @local, CREATE/SELECT INTO local #temp, CREATE INDEX ON #temp, INSERT/UPDATE/DELETE local #temp/@t, and SELECT result sets. Omit DROP cleanup for local #temp state; the MCP-owned transaction is always rolled back. Use schema.object only after confirming the configured database is the intended target.";
+        var hint = hasCrossDatabaseRejection
+            ? $"当前库请去掉库名前缀（改用 schema.object），切换同实例允许的其他库请传 database 参数。{baseHint}"
+            : baseHint;
+
         return new SqlMcpException(
             ErrorCodes.SqlGuardRejected,
             "SQL batch was rejected by read-only guard.",
             string.Join("; ", reasons),
-            "Allowed state is limited to DECLARE, SET @local, CREATE/SELECT INTO local #temp, INSERT/UPDATE/DELETE local #temp, and SELECT result sets.",
+            hint,
             errorDetails: new
             {
                 stage = "ast_validation",
@@ -124,7 +144,7 @@ public sealed class ReadonlySqlGuard
             });
     }
 
-    private void ValidateReadonlySelect(string sql, string parseHint, bool allowOpenQuery)
+    private void ValidateReadonlySelect(string sql, string parseHint, bool allowOpenQuery, string? currentDatabase = null)
     {
         if (string.IsNullOrWhiteSpace(sql))
         {
@@ -177,22 +197,35 @@ public sealed class ReadonlySqlGuard
                 "Remove INTO and return rows directly.");
         }
 
+        var effectiveDatabase = string.IsNullOrWhiteSpace(currentDatabase)
+            ? _options.Database
+            : currentDatabase;
+        var scope = TableScopeCollector.Collect(selectStatement);
         var visitor = new GuardVisitor(
             _options.Security,
             allowOpenQuery,
+            scope,
             remoteSql => ValidateReadonlySelect(
                 remoteSql,
                 "The OPENQUERY text must contain one read-only SELECT or WITH CTE query.",
-                allowOpenQuery: false));
+                allowOpenQuery: false,
+                effectiveDatabase),
+            effectiveDatabase);
         selectStatement.Accept(visitor);
 
         if (visitor.Errors.Count > 0)
         {
+            const string defaultHint = "Use only objects inside the configured database and avoid write or server-level operations. Database-qualified names are rejected when cross-database access is disabled, even when the qualifier names the current database. After verifying the configured target, use schema.object; do not remove a qualifier that points to a different database.";
+            var hint = visitor.HasCrossDatabaseRejection
+                ? $"当前库请去掉库名前缀（改用 schema.object），切换同实例允许的其他库请传 database 参数。{defaultHint}"
+                : defaultHint;
+
             throw new SqlMcpException(
                 ErrorCodes.SqlGuardRejected,
                 "SQL was rejected by read-only guard.",
                 string.Join("; ", visitor.Errors),
-                "Use only objects inside the configured database and avoid write or server-level operations.");
+                hint,
+                errorDetails: new { stage = "ast_validation", reasons = visitor.Errors.ToArray() });
         }
     }
 
@@ -211,6 +244,97 @@ public sealed class ReadonlySqlGuard
             $"Line {error.Line}, Column {error.Column}: {message}");
     }
 
+    private static bool HasResultSetProjection(SelectStatement selectStatement)
+    {
+        return selectStatement.Into is null && QueryReturnsRows(selectStatement.QueryExpression);
+    }
+
+    private static bool QueryReturnsRows(QueryExpression? expression)
+    {
+        return expression switch
+        {
+            QuerySpecification spec => spec.SelectElements.Count > 0
+                && spec.SelectElements.Any(element => element is not SelectSetVariable),
+            BinaryQueryExpression binary => QueryReturnsRows(binary.FirstQueryExpression)
+                || QueryReturnsRows(binary.SecondQueryExpression),
+            QueryParenthesisExpression paren => QueryReturnsRows(paren.QueryExpression),
+            _ => false
+        };
+    }
+
+    private sealed class TableScopeCollector : TSqlFragmentVisitor
+    {
+        public HashSet<string> Aliases { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public HashSet<string> BareTableNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public HashSet<string> TwoPartTableNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public static TableScopeCollector Collect(TSqlFragment fragment)
+        {
+            var collector = new TableScopeCollector();
+            fragment.Accept(collector);
+            return collector;
+        }
+
+        public override void ExplicitVisit(NamedTableReference node)
+        {
+            if (!string.IsNullOrWhiteSpace(node.Alias?.Value))
+            {
+                Aliases.Add(node.Alias.Value);
+            }
+
+            var baseName = node.SchemaObject?.BaseIdentifier?.Value;
+            if (!string.IsNullOrWhiteSpace(baseName))
+            {
+                BareTableNames.Add(baseName);
+                var schemaName = node.SchemaObject?.SchemaIdentifier?.Value;
+                if (!string.IsNullOrWhiteSpace(schemaName))
+                {
+                    TwoPartTableNames.Add($"{schemaName}.{baseName}");
+                }
+            }
+
+            base.ExplicitVisit(node);
+        }
+
+        public override void ExplicitVisit(VariableTableReference node)
+        {
+            if (!string.IsNullOrWhiteSpace(node.Alias?.Value))
+            {
+                Aliases.Add(node.Alias.Value);
+            }
+
+            if (!string.IsNullOrWhiteSpace(node.Variable?.Name))
+            {
+                Aliases.Add(node.Variable.Name);
+            }
+
+            base.ExplicitVisit(node);
+        }
+
+        public override void ExplicitVisit(TableReferenceWithAlias node)
+        {
+            if (!string.IsNullOrWhiteSpace(node.Alias?.Value))
+            {
+                Aliases.Add(node.Alias.Value);
+            }
+
+            base.ExplicitVisit(node);
+        }
+
+        public override void ExplicitVisit(CommonTableExpression node)
+        {
+            if (!string.IsNullOrWhiteSpace(node.ExpressionName?.Value))
+            {
+                Aliases.Add(node.ExpressionName.Value);
+                BareTableNames.Add(node.ExpressionName.Value);
+            }
+
+            base.ExplicitVisit(node);
+        }
+    }
+
     private sealed class GuardVisitor : TSqlFragmentVisitor
     {
         private static readonly HashSet<string> ServerLevelDmvPrefixes = new(StringComparer.OrdinalIgnoreCase)
@@ -224,19 +348,27 @@ public sealed class ReadonlySqlGuard
 
         private readonly SecurityOptions _security;
         private readonly bool _allowOpenQuery;
+        private readonly TableScopeCollector _scope;
         private readonly Action<string>? _validateOpenQuery;
+        private readonly string? _currentDatabase;
 
         public GuardVisitor(
             SecurityOptions security,
             bool allowOpenQuery,
-            Action<string>? validateOpenQuery = null)
+            TableScopeCollector scope,
+            Action<string>? validateOpenQuery = null,
+            string? currentDatabase = null)
         {
             _security = security;
             _allowOpenQuery = allowOpenQuery;
+            _scope = scope;
             _validateOpenQuery = validateOpenQuery;
+            _currentDatabase = currentDatabase;
         }
 
         public List<string> Errors { get; } = [];
+
+        public bool HasCrossDatabaseRejection { get; private set; }
 
         public override void ExplicitVisit(NamedTableReference node)
         {
@@ -244,9 +376,65 @@ public sealed class ReadonlySqlGuard
             base.ExplicitVisit(node);
         }
 
+        public override void ExplicitVisit(CreateIndexStatement node)
+        {
+            ValidateSchemaObject(node.OnName);
+            base.ExplicitVisit(node);
+        }
+
         public override void ExplicitVisit(SchemaObjectFunctionTableReference node)
         {
             ValidateSchemaObject(node.SchemaObject);
+            base.ExplicitVisit(node);
+        }
+
+        public override void ExplicitVisit(FunctionCall node)
+        {
+            if (node.CallTarget is MultiPartIdentifierCallTarget multiPart
+                && multiPart.MultiPartIdentifier?.Identifiers is { Count: > 0 } ids)
+            {
+                var fnName = node.FunctionName?.Value ?? string.Empty;
+                var isXmlColumnMethod = fnName is "value" or "query" or "exist" or "modify";
+                var display = string.Join(".", ids.Select(id => id.Value).Concat([fnName]));
+
+                if (ids.Count >= 4)
+                {
+                    Errors.Add($"Server-qualified / linked-server object reference '{display}' is not allowed.");
+                }
+                else if (ids.Count == 3)
+                {
+                    var p0 = ids[0].Value;
+                    var p1 = ids[1].Value;
+                    var p2 = ids[2].Value;
+                    var isScopedXmlCall = isXmlColumnMethod
+                        && !string.IsNullOrWhiteSpace(p0)
+                        && !string.IsNullOrWhiteSpace(p1)
+                        && !string.IsNullOrWhiteSpace(p2)
+                        && _scope.TwoPartTableNames.Contains($"{p0}.{p1}");
+                    if (!isScopedXmlCall)
+                    {
+                        ValidateMultipartReference(p0, p1, p2, fnName, 4, display);
+                    }
+                }
+                else if (ids.Count == 2)
+                {
+                    var p0 = ids[0].Value;
+                    var p1 = ids[1].Value;
+                    var isScopedXmlCall = isXmlColumnMethod
+                        && !string.IsNullOrWhiteSpace(p0)
+                        && !string.IsNullOrWhiteSpace(p1)
+                        && (_scope.Aliases.Contains(p0) || _scope.BareTableNames.Contains(p0));
+                    if (!isScopedXmlCall)
+                    {
+                        ValidateMultipartReference(null, p0, p1, fnName, 3, display);
+                    }
+                }
+                else if (ids.Count == 1)
+                {
+                    ValidateMultipartReference(null, null, ids[0].Value, fnName, 2, display);
+                }
+            }
+
             base.ExplicitVisit(node);
         }
 
@@ -298,33 +486,71 @@ public sealed class ReadonlySqlGuard
 
         private void ValidateSchemaObject(SchemaObjectName name)
         {
-            var parts = name.Identifiers.Select(identifier => identifier.Value).ToList();
-            if (parts.Count == 0)
+            if (name.Identifiers.Count == 0)
             {
                 return;
             }
 
-            if (parts[^1].StartsWith("##", StringComparison.Ordinal))
+            var display = string.Join(".", name.Identifiers.Select(identifier => identifier.Value));
+            ValidateMultipartReference(
+                name.ServerIdentifier?.Value,
+                name.DatabaseIdentifier?.Value,
+                name.SchemaIdentifier?.Value,
+                name.BaseIdentifier?.Value ?? string.Empty,
+                name.Identifiers.Count,
+                display);
+        }
+
+        private void ValidateMultipartReference(
+            string? serverName,
+            string? databaseName,
+            string? schemaName,
+            string baseName,
+            int partCount,
+            string display)
+        {
+            if (baseName.StartsWith("##", StringComparison.Ordinal))
             {
-                Errors.Add($"Global temporary object '{parts[^1]}' is not allowed; only local #temp state is permitted in guarded SQL.");
+                Errors.Add($"Global temporary object '{baseName}' is not allowed; only local #temp state is permitted in guarded SQL.");
                 return;
             }
 
-            if (!_security.AllowCrossDatabase && parts.Count >= 3)
+            if (serverName is not null || partCount >= 4)
             {
-                Errors.Add($"Cross-database object reference '{string.Join(".", parts)}' is not allowed.");
+                Errors.Add($"Server-qualified / linked-server object reference '{display}' is not allowed.");
                 return;
             }
 
-            if (!_security.AllowSystemDatabases && parts.Count >= 3 && SecurityOptions.SystemDatabases.Contains(parts[0]))
+            if (databaseName is not null || partCount == 3)
             {
-                Errors.Add($"System database reference '{parts[0]}' is not allowed.");
-                return;
+                if (string.IsNullOrWhiteSpace(databaseName))
+                {
+                    Errors.Add($"Malformed database-qualified object reference '{display}' is not allowed.");
+                    return;
+                }
+
+                if (!_security.AllowCrossDatabase)
+                {
+                    HasCrossDatabaseRejection = true;
+                    var isSameDb = !string.IsNullOrWhiteSpace(_currentDatabase)
+                        && string.Equals(databaseName, _currentDatabase, StringComparison.OrdinalIgnoreCase);
+                    var sameDbNote = isSameDb
+                        ? $" (matches current database '{_currentDatabase}'; omit database prefix and use schema.object)"
+                        : string.Empty;
+                    Errors.Add($"Cross-database object reference '{display}' is not allowed{sameDbNote}.");
+                    return;
+                }
+
+                if (!_security.AllowSystemDatabases && SecurityOptions.SystemDatabases.Contains(databaseName))
+                {
+                    Errors.Add($"System database reference '{databaseName}' is not allowed.");
+                    return;
+                }
             }
 
-            var twoPartName = parts.Count >= 2
-                ? $"{parts[^2]}.{parts[^1]}"
-                : parts[^1];
+            var twoPartName = !string.IsNullOrWhiteSpace(schemaName)
+                ? $"{schemaName}.{baseName}"
+                : baseName;
 
             if (twoPartName.StartsWith("sys.dm_", StringComparison.OrdinalIgnoreCase))
             {
@@ -364,13 +590,45 @@ public sealed class ReadonlySqlGuard
 
     private sealed class ReadonlyBatchVisitor : TSqlFragmentVisitor
     {
+        private WithCtesAndXmlNamespaces? _currentWithCtes;
+
         public List<string> Errors { get; } = [];
+
+        public override void ExplicitVisit(UpdateStatement node)
+        {
+            var previousCtes = _currentWithCtes;
+            _currentWithCtes = node.WithCtesAndXmlNamespaces;
+            try
+            {
+                base.ExplicitVisit(node);
+            }
+            finally
+            {
+                _currentWithCtes = previousCtes;
+            }
+        }
+
+        public override void ExplicitVisit(DeleteStatement node)
+        {
+            var previousCtes = _currentWithCtes;
+            _currentWithCtes = node.WithCtesAndXmlNamespaces;
+            try
+            {
+                base.ExplicitVisit(node);
+            }
+            finally
+            {
+                _currentWithCtes = previousCtes;
+            }
+        }
 
         public override void Visit(TSqlStatement node)
         {
             if (node is not (DeclareVariableStatement
+                or DeclareTableVariableStatement
                 or SetVariableStatement
                 or CreateTableStatement
+                or CreateIndexStatement
                 or InsertStatement
                 or UpdateStatement
                 or DeleteStatement
@@ -392,11 +650,21 @@ public sealed class ReadonlySqlGuard
             base.ExplicitVisit(node);
         }
 
+        public override void ExplicitVisit(CreateIndexStatement node)
+        {
+            if (!IsTempObject(node.OnName))
+            {
+                Errors.Add("CREATE INDEX is allowed only on local #temp tables.");
+            }
+
+            base.ExplicitVisit(node);
+        }
+
         public override void ExplicitVisit(InsertSpecification node)
         {
-            if (node.Target is not NamedTableReference namedTarget || !IsTempObject(namedTarget.SchemaObject))
+            if (!IsTempOrTableVariableTarget(node.Target))
             {
-                Errors.Add("INSERT is allowed only when the target is a local #temp table.");
+                Errors.Add("INSERT is allowed only when the target is a local #temp table or @table variable.");
             }
 
             if (node.InsertSource is not (SelectInsertSource or ValuesInsertSource))
@@ -409,9 +677,9 @@ public sealed class ReadonlySqlGuard
 
         public override void ExplicitVisit(UpdateSpecification node)
         {
-            if (!IsTempWriteTarget(node.Target, node.FromClause))
+            if (!IsTempWriteTarget(node.Target, node.FromClause, _currentWithCtes))
             {
-                Errors.Add("UPDATE is allowed only when the target is a local #temp table, directly or through one uniquely resolved top-level #temp alias.");
+                Errors.Add("UPDATE is allowed only when the target is a local #temp table or @table variable, directly or through one uniquely resolved top-level alias.");
             }
 
             base.ExplicitVisit(node);
@@ -419,9 +687,9 @@ public sealed class ReadonlySqlGuard
 
         public override void ExplicitVisit(DeleteSpecification node)
         {
-            if (!IsTempWriteTarget(node.Target, node.FromClause))
+            if (!IsTempWriteTarget(node.Target, node.FromClause, _currentWithCtes))
             {
-                Errors.Add("DELETE is allowed only when the target is a local #temp table, directly or through one uniquely resolved top-level #temp alias.");
+                Errors.Add("DELETE is allowed only when the target is a local #temp table or @table variable, directly or through one uniquely resolved top-level alias.");
             }
 
             base.ExplicitVisit(node);
@@ -429,9 +697,9 @@ public sealed class ReadonlySqlGuard
 
         public override void ExplicitVisit(OutputIntoClause node)
         {
-            if (node.IntoTable is not NamedTableReference namedTarget || !IsTempObject(namedTarget.SchemaObject))
+            if (!IsTempOrTableVariableTarget(node.IntoTable))
             {
-                Errors.Add("OUTPUT INTO is allowed only when the target is a local #temp table.");
+                Errors.Add("OUTPUT INTO is allowed only when the target is a local #temp table or @table variable.");
             }
 
             base.ExplicitVisit(node);
@@ -447,6 +715,24 @@ public sealed class ReadonlySqlGuard
             base.ExplicitVisit(node);
         }
 
+        private static bool IsTempOrTableVariableTarget(TableReference? target)
+        {
+            return target switch
+            {
+                NamedTableReference named => IsTempObject(named.SchemaObject),
+                VariableTableReference tableVar => IsLocalTableVariable(tableVar),
+                _ => false
+            };
+        }
+
+        private static bool IsLocalTableVariable(VariableTableReference? tableVar)
+        {
+            var name = tableVar?.Variable?.Name;
+            return name is { Length: > 1 }
+                   && name[0] == '@'
+                   && name[1] != '@';
+        }
+
         private static bool IsTempObject(SchemaObjectName? name)
         {
             var identifier = name?.BaseIdentifier?.Value;
@@ -454,11 +740,20 @@ public sealed class ReadonlySqlGuard
                    && identifier[0] == '#'
                    && identifier[1] != '#'
                    && name!.ServerIdentifier is null
-                   && name.DatabaseIdentifier is null;
+                   && name.DatabaseIdentifier is null
+                   && name.SchemaIdentifier is null;
         }
 
-        private static bool IsTempWriteTarget(TableReference? target, FromClause? fromClause)
+        private static bool IsTempWriteTarget(
+            TableReference? target,
+            FromClause? fromClause,
+            WithCtesAndXmlNamespaces? ctes)
         {
+            if (target is VariableTableReference varTarget)
+            {
+                return IsLocalTableVariable(varTarget);
+            }
+
             if (target is not NamedTableReference namedTarget)
             {
                 return false;
@@ -469,45 +764,110 @@ public sealed class ReadonlySqlGuard
                 return true;
             }
 
-            if (fromClause is null || namedTarget.SchemaObject.Identifiers.Count != 1)
+            if (namedTarget.SchemaObject.Identifiers.Count != 1)
             {
                 return false;
             }
 
-            var targetAlias = namedTarget.SchemaObject.BaseIdentifier?.Value;
-            if (string.IsNullOrWhiteSpace(targetAlias))
+            var targetName = namedTarget.SchemaObject.BaseIdentifier?.Value;
+            if (string.IsNullOrWhiteSpace(targetName))
             {
                 return false;
             }
 
-            var aliasMatches = fromClause.TableReferences
-                .SelectMany(EnumerateTopLevelNamedTables)
-                .Where(table => table.Alias?.Value.Equals(targetAlias, StringComparison.OrdinalIgnoreCase) == true)
-                .ToArray();
-            return aliasMatches.Length == 1 && IsTempObject(aliasMatches[0].SchemaObject);
+            if (fromClause is not null)
+            {
+                var aliasMatches = fromClause.TableReferences
+                    .SelectMany(EnumerateTopLevelTables)
+                    .Where(table => GetAlias(table)?.Equals(targetName, StringComparison.OrdinalIgnoreCase) == true)
+                    .ToArray();
+                if (aliasMatches.Length == 1)
+                {
+                    return IsTempOrTableVarOrSingleLayerTempCte(aliasMatches[0], ctes);
+                }
+
+                if (aliasMatches.Length > 1)
+                {
+                    return false;
+                }
+            }
+
+            return IsSingleLayerTempCte(targetName, ctes);
         }
 
-        private static IEnumerable<NamedTableReference> EnumerateTopLevelNamedTables(TableReference reference)
+        private static bool IsTempOrTableVarOrSingleLayerTempCte(
+            TableReference reference,
+            WithCtesAndXmlNamespaces? ctes)
+        {
+            return reference switch
+            {
+                NamedTableReference named => IsTempObject(named.SchemaObject)
+                    || (named.SchemaObject.Identifiers.Count == 1
+                        && IsSingleLayerTempCte(named.SchemaObject.BaseIdentifier?.Value, ctes)),
+                VariableTableReference tableVar => IsLocalTableVariable(tableVar),
+                _ => false
+            };
+        }
+
+        private static bool IsSingleLayerTempCte(string? cteName, WithCtesAndXmlNamespaces? ctes)
+        {
+            if (string.IsNullOrWhiteSpace(cteName) || ctes?.CommonTableExpressions is null)
+            {
+                return false;
+            }
+
+            var matches = ctes.CommonTableExpressions
+                .Where(cte => string.Equals(cte.ExpressionName?.Value, cteName, StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+            if (matches.Length != 1)
+            {
+                return false;
+            }
+
+            if (matches[0].QueryExpression is not QuerySpecification querySpec
+                || querySpec.FromClause is null
+                || querySpec.FromClause.TableReferences.Count != 1)
+            {
+                return false;
+            }
+
+            return IsTempOrTableVariableTarget(querySpec.FromClause.TableReferences[0]);
+        }
+
+        private static string? GetAlias(TableReference reference)
+        {
+            return reference switch
+            {
+                NamedTableReference named => named.Alias?.Value,
+                VariableTableReference tableVar => tableVar.Alias?.Value,
+                _ => null
+            };
+        }
+
+        private static IEnumerable<TableReference> EnumerateTopLevelTables(TableReference reference)
         {
             switch (reference)
             {
                 case NamedTableReference named:
                     yield return named;
                     break;
+                case VariableTableReference tableVar:
+                    yield return tableVar;
+                    break;
                 case JoinTableReference join:
-                    foreach (var table in EnumerateTopLevelNamedTables(join.FirstTableReference))
+                    foreach (var table in EnumerateTopLevelTables(join.FirstTableReference))
                     {
                         yield return table;
                     }
 
-                    foreach (var table in EnumerateTopLevelNamedTables(join.SecondTableReference))
+                    foreach (var table in EnumerateTopLevelTables(join.SecondTableReference))
                     {
                         yield return table;
                     }
 
                     break;
                 case JoinParenthesisTableReference parenthesized:
-                    foreach (var table in EnumerateTopLevelNamedTables(parenthesized.Join))
+                    foreach (var table in EnumerateTopLevelTables(parenthesized.Join))
                     {
                         yield return table;
                     }
