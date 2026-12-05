@@ -27,24 +27,46 @@ public sealed class SqlServerToolService
         _logger = logger;
     }
 
-    public Task<CallToolResult> TestConnectionAsync(CancellationToken cancellationToken)
+    public Task<CallToolResult> TestConnectionAsync(CancellationToken cancellationToken, string? database = null)
     {
-        return ExecuteAsync("test_connection", () => _metadataService.TestConnectionAsync(cancellationToken));
+        return ExecuteAsync("test_connection", () => _metadataService.TestConnectionAsync(cancellationToken), database: database);
     }
 
-    public Task<CallToolResult> HealthCheckAsync(CancellationToken cancellationToken)
+    public Task<CallToolResult> HealthCheckAsync(CancellationToken cancellationToken, string? database = null)
     {
-        return ExecuteAsync("health_check", () => _metadataService.HealthCheckAsync(cancellationToken));
+        return ExecuteAsync("health_check", () => _metadataService.HealthCheckAsync(cancellationToken), database: database);
     }
+
+    public Task<CallToolResult> CompareModulesAsync(string schema, string name, string otherSchema, string otherName,
+        bool ignoreDeclaredName, string? diffMode, int? maxHunks, int? maxDiffLinesPerSide, CancellationToken cancellationToken,
+        string? database = null, string? otherDatabase = null)
+        => ExecuteAsync("compare_modules", () =>
+        {
+            var (leftDb, _, _) = _options.ResolveQualifiedObject(database, schema, name, "dbo", _connectionFactory.CurrentDatabase);
+            using var _ = _connectionFactory.UseDatabase(leftDb);
+            return _metadataService.CompareModulesAsync(schema, name, otherSchema, otherName,
+                ignoreDeclaredName, diffMode, maxHunks, maxDiffLinesPerSide, cancellationToken, leftDb, otherDatabase);
+        }, schema, name, database: TryResolveObjectDatabase(database, schema, name));
+
+    public Task<CallToolResult> GetQueryStoreSummaryAsync(string schema, string name, string? since, string? until,
+        int? limit, string? sortBy, CancellationToken cancellationToken, string? database = null)
+        => ExecuteObjectAsync("get_query_store_summary", database, schema, name,
+            (s, n) => _metadataService.GetQueryStoreSummaryAsync(s, n, since, until, limit, sortBy, cancellationToken));
+
+    public Task<CallToolResult> GetQueryStorePlanAsync(string schema, string name, string planId, bool includeXml,
+        CancellationToken cancellationToken, string? database = null)
+        => ExecuteObjectAsync("get_query_store_plan", database, schema, name,
+            (s, n) => _metadataService.GetQueryStorePlanAsync(s, n, planId, includeXml, cancellationToken));
 
     public Task<CallToolResult> FindObjectsAsync(
         string keyword,
         string[]? objectTypes,
         int? limit,
         string? cursor,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
-        return ExecuteAsync("find_objects", () => _metadataService.FindObjectsAsync(keyword, objectTypes, limit, cursor, cancellationToken));
+        return ExecuteAsync("find_objects", () => _metadataService.FindObjectsAsync(keyword, objectTypes, limit, cursor, cancellationToken), database: database);
     }
 
     public Task<CallToolResult> ResolveObjectAsync(
@@ -52,13 +74,15 @@ public sealed class SqlServerToolService
         string? schema,
         string[]? objectTypes,
         int? limit,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
         return ExecuteAsync(
             "resolve_object",
             () => _metadataService.ResolveObjectAsync(name, schema, objectTypes, limit, cancellationToken),
             schema,
-            name);
+            name,
+            database: TryResolveObjectDatabase(database, schema, name));
     }
 
     public Task<CallToolResult> DescribeTableAsync(
@@ -71,13 +95,17 @@ public sealed class SqlServerToolService
         bool? includeForeignKeys,
         bool? includeDefaults,
         bool? includeDescriptions,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
-        return ExecuteAsync(
+        return ExecuteObjectAsync(
             "describe_table",
-            () => _metadataService.DescribeTableAsync(
-                schema,
-                name,
+            database,
+            schema,
+            name,
+            (s, n) => _metadataService.DescribeTableAsync(
+                s,
+                n,
                 mode,
                 columns,
                 includeIndexes,
@@ -85,9 +113,7 @@ public sealed class SqlServerToolService
                 includeForeignKeys,
                 includeDefaults,
                 includeDescriptions,
-                cancellationToken),
-            schema,
-            name);
+                cancellationToken));
     }
 
     public Task<CallToolResult> GetObjectOverviewAsync(
@@ -96,13 +122,15 @@ public sealed class SqlServerToolService
         bool includeColumns,
         bool includeIndexes,
         bool includeDependencies,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
-        return ExecuteAsync(
+        return ExecuteObjectAsync(
             "get_object_overview",
-            () => _metadataService.GetObjectOverviewAsync(schema, name, includeColumns, includeIndexes, includeDependencies, cancellationToken),
+            database,
             schema,
-            name);
+            name,
+            (s, n) => _metadataService.GetObjectOverviewAsync(s, n, includeColumns, includeIndexes, includeDependencies, cancellationToken));
     }
 
     public Task<CallToolResult> FindColumnAsync(
@@ -110,9 +138,10 @@ public sealed class SqlServerToolService
         bool exact,
         int? limit,
         string? cursor,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
-        return ExecuteAsync("find_column", () => _metadataService.FindColumnAsync(column, exact, limit, cursor, cancellationToken));
+        return ExecuteAsync("find_column", () => _metadataService.FindColumnAsync(column, exact, limit, cursor, cancellationToken), database: database);
     }
 
     public Task<CallToolResult> ProfileColumnAsync(
@@ -121,34 +150,36 @@ public sealed class SqlServerToolService
         string column,
         string? expectedFormat,
         int sampleLimit,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
-        return ExecuteAsync(
+        return ExecuteObjectAsync(
             "profile_column",
-            () => _metadataService.ProfileColumnAsync(
-                schema,
-                name,
+            database,
+            schema,
+            name,
+            (s, n) => _metadataService.ProfileColumnAsync(
+                s,
+                n,
                 column,
                 expectedFormat,
                 sampleLimit,
-                cancellationToken),
-            schema,
-            name);
+                cancellationToken));
     }
 
-    public Task<CallToolResult> GetIndexesAsync(string schema, string name, CancellationToken cancellationToken)
+    public Task<CallToolResult> GetIndexesAsync(string schema, string name, CancellationToken cancellationToken, string? database = null)
     {
-        return ExecuteAsync("get_indexes", () => _metadataService.GetIndexesAsync(schema, name, cancellationToken), schema, name);
+        return ExecuteObjectAsync("get_indexes", database, schema, name, (s, n) => _metadataService.GetIndexesAsync(s, n, cancellationToken));
     }
 
-    public Task<CallToolResult> GetConstraintsAsync(string schema, string name, CancellationToken cancellationToken)
+    public Task<CallToolResult> GetConstraintsAsync(string schema, string name, CancellationToken cancellationToken, string? database = null)
     {
-        return ExecuteAsync("get_constraints", () => _metadataService.GetConstraintsAsync(schema, name, cancellationToken), schema, name);
+        return ExecuteObjectAsync("get_constraints", database, schema, name, (s, n) => _metadataService.GetConstraintsAsync(s, n, cancellationToken));
     }
 
-    public Task<CallToolResult> GetForeignKeysAsync(string schema, string name, CancellationToken cancellationToken)
+    public Task<CallToolResult> GetForeignKeysAsync(string schema, string name, CancellationToken cancellationToken, string? database = null)
     {
-        return ExecuteAsync("get_foreign_keys", () => _metadataService.GetForeignKeysAsync(schema, name, cancellationToken), schema, name);
+        return ExecuteObjectAsync("get_foreign_keys", database, schema, name, (s, n) => _metadataService.GetForeignKeysAsync(s, n, cancellationToken));
     }
 
     public Task<CallToolResult> SearchSqlModulesAsync(
@@ -156,9 +187,10 @@ public sealed class SqlServerToolService
         string[]? objectTypes,
         int? limit,
         string? cursor,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
-        return ExecuteAsync("search_sql_modules", () => _metadataService.SearchSqlModulesAsync(keyword, objectTypes, limit, cursor, cancellationToken));
+        return ExecuteAsync("search_sql_modules", () => _metadataService.SearchSqlModulesAsync(keyword, objectTypes, limit, cursor, cancellationToken), database: database);
     }
 
     public Task<CallToolResult> GetModuleDefinitionAsync(
@@ -175,13 +207,17 @@ public sealed class SqlServerToolService
         int? occurrence,
         bool collapseOverlaps,
         bool includeLineNumbers,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
-        return ExecuteAsync(
+        return ExecuteObjectAsync(
             "get_module_definition",
-            () => _metadataService.GetModuleDefinitionAsync(
-                schema,
-                name,
+            database,
+            schema,
+            name,
+            (s, n) => _metadataService.GetModuleDefinitionAsync(
+                s,
+                n,
                 keyword,
                 keywords,
                 startLine,
@@ -193,30 +229,32 @@ public sealed class SqlServerToolService
                 occurrence,
                 collapseOverlaps,
                 includeLineNumbers,
-                cancellationToken),
-            schema,
-            name);
+                cancellationToken));
     }
 
     public Task<CallToolResult> ValidateTsqlScriptAsync(
         string script,
         string? sourceName,
         string? detailLevel,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
         return ExecuteAsync(
             "validate_tsql_script",
-            () => _metadataService.ValidateTsqlScriptAsync(script, sourceName, detailLevel, cancellationToken));
+            () => _metadataService.ValidateTsqlScriptAsync(script, sourceName, detailLevel, cancellationToken),
+            database: database);
     }
 
     public Task<CallToolResult> ValidateTsqlFileAsync(
         string filePath,
         string? detailLevel,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
         return ExecuteAsync(
             "validate_tsql_file",
-            () => _metadataService.ValidateTsqlFileAsync(filePath, detailLevel, cancellationToken));
+            () => _metadataService.ValidateTsqlFileAsync(filePath, detailLevel, cancellationToken),
+            database: database);
     }
 
     public Task<CallToolResult> ValidateDeploymentAsync(
@@ -224,7 +262,8 @@ public sealed class SqlServerToolService
         string? detailLevel,
         string? diffMode,
         bool includeDiff,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
         return ExecuteAsync(
             "validate_deployment",
@@ -233,7 +272,8 @@ public sealed class SqlServerToolService
                 detailLevel,
                 diffMode,
                 includeDiff,
-                cancellationToken));
+                cancellationToken),
+            database: database);
     }
 
     public Task<CallToolResult> CompareTableToFileAsync(
@@ -244,21 +284,23 @@ public sealed class SqlServerToolService
         bool includeDescriptions,
         int? maxTotalTokens,
         string[]? fields,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
-        return ExecuteAsync(
+        return ExecuteObjectAsync(
             "compare_table_to_file",
-            () => _metadataService.CompareTableToFileAsync(
-                schema,
-                name,
+            database,
+            schema,
+            name,
+            (s, n) => _metadataService.CompareTableToFileAsync(
+                s,
+                n,
                 filePath,
                 includeDetails,
                 includeDescriptions,
                 maxTotalTokens,
                 fields,
-                cancellationToken),
-            schema,
-            name);
+                cancellationToken));
     }
 
     public Task<CallToolResult> CompareModuleToFileAsync(
@@ -269,21 +311,23 @@ public sealed class SqlServerToolService
         string? diffMode,
         int? maxHunks,
         int? maxDiffLinesPerSide,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
-        return ExecuteAsync(
+        return ExecuteObjectAsync(
             "compare_module_to_file",
-            () => _metadataService.CompareModuleToFileAsync(
-                schema,
-                name,
+            database,
+            schema,
+            name,
+            (s, n) => _metadataService.CompareModuleToFileAsync(
+                s,
+                n,
                 filePath,
                 contextLines,
                 diffMode,
                 maxHunks,
                 maxDiffLinesPerSide,
-                cancellationToken),
-            schema,
-            name);
+                cancellationToken));
     }
 
     public Task<CallToolResult> CompareModuleToRepoAsync(
@@ -297,13 +341,17 @@ public sealed class SqlServerToolService
         string? diffMode,
         int? maxHunks,
         int? maxDiffLinesPerSide,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
-        return ExecuteAsync(
+        return ExecuteObjectAsync(
             "compare_module_to_repo",
-            () => _metadataService.CompareModuleToRepoAsync(
-                schema,
-                name,
+            database,
+            schema,
+            name,
+            (s, n) => _metadataService.CompareModuleToRepoAsync(
+                s,
+                n,
                 root,
                 patterns,
                 excludePatterns,
@@ -312,9 +360,7 @@ public sealed class SqlServerToolService
                 diffMode,
                 maxHunks,
                 maxDiffLinesPerSide,
-                cancellationToken),
-            schema,
-            name);
+                cancellationToken));
     }
 
     public Task<CallToolResult> CompareModulesToFilesAsync(
@@ -324,7 +370,8 @@ public sealed class SqlServerToolService
         bool? includeDiff,
         int? maxTotalTokens,
         string[]? fields,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
         return ExecuteAsync(
             "compare_modules_to_files",
@@ -335,7 +382,8 @@ public sealed class SqlServerToolService
                 includeDiff,
                 maxTotalTokens,
                 fields,
-                cancellationToken));
+                cancellationToken),
+            database: database);
     }
 
     public Task<CallToolResult> VerifyDeploymentSetAsync(
@@ -346,7 +394,8 @@ public sealed class SqlServerToolService
         bool includeDiff,
         int? maxTotalTokens,
         string[]? fields,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
         return ExecuteAsync(
             "verify_deployment_set",
@@ -358,32 +407,37 @@ public sealed class SqlServerToolService
                 includeDiff,
                 maxTotalTokens,
                 fields,
-                cancellationToken));
+                cancellationToken),
+            database: database);
     }
 
     public Task<CallToolResult> AnalyzeModuleTempTablesAsync(
         string schema,
         string name,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
-        return ExecuteAsync(
+        return ExecuteObjectAsync(
             "analyze_module_temp_tables",
-            () => _metadataService.AnalyzeModuleTempTablesAsync(schema, name, cancellationToken),
+            database,
             schema,
-            name);
+            name,
+            (s, n) => _metadataService.AnalyzeModuleTempTablesAsync(s, n, cancellationToken));
     }
 
     public Task<CallToolResult> GetDependenciesAsync(
         string schema,
         string name,
         string? direction,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
-        return ExecuteAsync(
+        return ExecuteObjectAsync(
             "get_dependencies",
-            () => _metadataService.GetDependenciesAsync(schema, name, direction, cancellationToken),
+            database,
             schema,
-            name);
+            name,
+            (s, n) => _metadataService.GetDependenciesAsync(s, n, direction, cancellationToken));
     }
 
     public Task<CallToolResult> GetCallersAsync(
@@ -391,26 +445,30 @@ public sealed class SqlServerToolService
         string name,
         string[]? objectTypes,
         int? limit,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
-        return ExecuteAsync(
+        return ExecuteObjectAsync(
             "get_callers",
-            () => _metadataService.GetCallersAsync(schema, name, objectTypes, limit, cancellationToken),
+            database,
             schema,
-            name);
+            name,
+            (s, n) => _metadataService.GetCallersAsync(s, n, objectTypes, limit, cancellationToken));
     }
 
     public Task<CallToolResult> GetCalleesAsync(
         string schema,
         string name,
         int? limit,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
-        return ExecuteAsync(
+        return ExecuteObjectAsync(
             "get_callees",
-            () => _metadataService.GetCalleesAsync(schema, name, limit, cancellationToken),
+            database,
             schema,
-            name);
+            name,
+            (s, n) => _metadataService.GetCalleesAsync(s, n, limit, cancellationToken));
     }
 
     public Task<CallToolResult> GetDependencyGraphAsync(
@@ -419,19 +477,21 @@ public sealed class SqlServerToolService
         string direction,
         int maxDepth,
         int? limit,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
-        return ExecuteAsync(
+        return ExecuteObjectAsync(
             "get_dependency_graph",
-            () => _metadataService.GetDependencyGraphAsync(
-                schema,
-                name,
+            database,
+            schema,
+            name,
+            (s, n) => _metadataService.GetDependencyGraphAsync(
+                s,
+                n,
                 direction,
                 maxDepth,
                 limit,
-                cancellationToken),
-            schema,
-            name);
+                cancellationToken));
     }
 
     public Task<CallToolResult> FindUsageAsync(
@@ -441,13 +501,33 @@ public sealed class SqlServerToolService
         string? matchMode,
         int? limit,
         string? cursor,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
+        var normalizedMode = matchMode?.Trim();
+        var isNonIdentifierPattern = normalizedMode is not null
+            && (normalizedMode.Equals("exact_text", StringComparison.OrdinalIgnoreCase)
+                || normalizedMode.Equals("contains", StringComparison.OrdinalIgnoreCase)
+                || normalizedMode.Equals("regex", StringComparison.OrdinalIgnoreCase));
+
         return ExecuteAsync(
             "find_usage",
-            () => _metadataService.FindUsageAsync(name, schema, objectTypes, matchMode, limit, cursor, cancellationToken),
+            async () =>
+            {
+                if (isNonIdentifierPattern)
+                {
+                    var targetDb = _options.ResolveAllowedDatabase(database, _connectionFactory.CurrentDatabase);
+                    using var literalDbScope = _connectionFactory.UseDatabase(targetDb);
+                    return await _metadataService.FindUsageAsync(name, schema, objectTypes, matchMode, limit, cursor, cancellationToken);
+                }
+
+                var (resolvedDb, resolvedSchema, resolvedName) = _options.ResolveOptionalQualifiedObject(database, schema, name, _connectionFactory.CurrentDatabase);
+                using var objectDbScope = _connectionFactory.UseDatabase(resolvedDb);
+                return await _metadataService.FindUsageAsync(resolvedName, resolvedSchema, objectTypes, matchMode, limit, cursor, cancellationToken);
+            },
             schema,
-            name);
+            name,
+            database: isNonIdentifierPattern ? database : TryResolveObjectDatabase(database, schema, name));
     }
 
     public Task<CallToolResult> SearchConfigTextAsync(
@@ -457,22 +537,26 @@ public sealed class SqlServerToolService
         bool includeTargets,
         bool usableOnly,
         string? cursor,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
         return ExecuteAsync(
             "search_config_text",
-            () => _metadataService.SearchConfigTextAsync(keyword, profile, limit, includeTargets, usableOnly, cursor, cancellationToken));
+            () => _metadataService.SearchConfigTextAsync(keyword, profile, limit, includeTargets, usableOnly, cursor, cancellationToken),
+            database: database);
     }
 
     public Task<CallToolResult> VerifyConfigPatchFileAsync(
         string filePath,
         string? profile,
         bool includeValues,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
         return ExecuteAsync(
             "verify_config_patch_file",
-            () => _metadataService.VerifyConfigPatchFileAsync(filePath, profile, includeValues, cancellationToken));
+            () => _metadataService.VerifyConfigPatchFileAsync(filePath, profile, includeValues, cancellationToken),
+            database: database);
     }
 
     public Task<CallToolResult> FindFieldConsumersAsync(
@@ -480,45 +564,61 @@ public sealed class SqlServerToolService
         string? schema,
         string? profile,
         int? limit,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
         return ExecuteAsync(
             "find_field_consumers",
             () => _metadataService.FindFieldConsumersAsync(column, schema, profile, limit, cancellationToken),
             schema,
-            column);
+            column,
+            database: database);
     }
 
     public Task<CallToolResult> FindPageByTableAsync(
         string name,
         string? profile,
         int? limit,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
         return ExecuteAsync(
             "find_page_by_table",
-            () => _metadataService.FindPageByConfiguredReferenceAsync(
-                name,
-                "table_or_view",
-                profile,
-                limit,
-                cancellationToken));
+            async () =>
+            {
+                var (resolvedDb, _, resolvedName) = _options.ResolveOptionalQualifiedObject(database, null, name, _connectionFactory.CurrentDatabase);
+                using var _ = _connectionFactory.UseDatabase(resolvedDb);
+                return await _metadataService.FindPageByConfiguredReferenceAsync(
+                    resolvedName,
+                    "table_or_view",
+                    profile,
+                    limit,
+                    cancellationToken);
+            },
+            database: TryResolveObjectDatabase(database, null, name));
     }
 
     public Task<CallToolResult> FindPageBySaveProcedureAsync(
         string name,
         string? profile,
         int? limit,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
         return ExecuteAsync(
             "find_page_by_save_procedure",
-            () => _metadataService.FindPageByConfiguredReferenceAsync(
-                name,
-                "save_procedure",
-                profile,
-                limit,
-                cancellationToken));
+            async () =>
+            {
+                var (resolvedDb, _, resolvedName) = _options.ResolveOptionalQualifiedObject(database, null, name, _connectionFactory.CurrentDatabase);
+                using var _ = _connectionFactory.UseDatabase(resolvedDb);
+                return await _metadataService.FindPageByConfiguredReferenceAsync(
+                    resolvedName,
+                    "save_procedure",
+                    profile,
+                    limit,
+                    cancellationToken);
+            },
+            database: TryResolveObjectDatabase(database, null, name));
     }
 
     public Task<CallToolResult> RunReadonlyQueryAsync(
@@ -526,24 +626,28 @@ public sealed class SqlServerToolService
         IReadOnlyDictionary<string, object?>? parameters,
         int? maxRows,
         string? cursor,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
         return ExecuteAsync(
             "run_readonly_query",
             () => _metadataService.RunReadonlyQueryAsync(sql, parameters, maxRows, cursor, cancellationToken),
-            sql: _options.Logging.LogSql ? sql : null);
+            sql: sql,
+            database: database);
     }
 
     public Task<CallToolResult> RunReadonlyBatchAsync(
         string sql,
         IReadOnlyDictionary<string, object?>? parameters,
         int? maxRows,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
         return ExecuteAsync(
             "run_readonly_batch",
             () => _metadataService.RunReadonlyBatchAsync(sql, parameters, maxRows, cancellationToken),
-            sql: _options.Logging.LogSql ? sql : null);
+            sql: sql,
+            database: database);
     }
 
     public Task<CallToolResult> ReadLobAsync(
@@ -551,6 +655,7 @@ public sealed class SqlServerToolService
         IReadOnlyDictionary<string, object?>? parameters,
         int? chunkSize,
         string? cursor,
+        long? offset,
         bool inspectBase64GzipXml,
         string? targetElementName,
         string? targetAttributeName,
@@ -558,7 +663,8 @@ public sealed class SqlServerToolService
         string[]? searchTerms,
         int? searchContextCharacters,
         int? maxMatchesPerTerm,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
         return ExecuteAsync(
             "read_lob",
@@ -574,8 +680,10 @@ public sealed class SqlServerToolService
                 searchTerms,
                 searchContextCharacters,
                 maxMatchesPerTerm,
-                cancellationToken),
-            sql: _options.Logging.LogSql ? sql : null);
+                cancellationToken,
+                offset),
+            sql: sql,
+            database: database);
     }
 
     public Task<CallToolResult> InspectReportPayloadAsync(
@@ -678,40 +786,47 @@ public sealed class SqlServerToolService
         string sql,
         IReadOnlyDictionary<string, object?>? parameters,
         IReadOnlyDictionary<string, object?>? templateValues,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
         return ExecuteAsync(
             "describe_query_result",
             () => _metadataService.DescribeQueryResultAsync(sql, parameters, templateValues, cancellationToken),
-            sql: _options.Logging.LogSql ? sql : null);
+            sql: sql,
+            database: database);
     }
 
     public Task<CallToolResult> ExplainQueryPlanAsync(
         string sql,
         bool includeXml,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
         return ExecuteAsync(
             "explain_query_plan",
             () => _metadataService.ExplainQueryPlanAsync(sql, includeXml, cancellationToken),
-            sql: _options.Logging.LogSql ? sql : null);
+            sql: sql,
+            database: database);
     }
 
-    public Task<CallToolResult> ExplainQueryPlanSummaryAsync(string sql, CancellationToken cancellationToken)
+    public Task<CallToolResult> ExplainQueryPlanSummaryAsync(string sql, CancellationToken cancellationToken, string? database = null)
     {
         return ExecuteAsync(
             "explain_query_plan_summary",
             () => _metadataService.ExplainQueryPlanAsync(sql, false, cancellationToken),
-            sql: _options.Logging.LogSql ? sql : null);
+            sql: sql,
+            database: database);
     }
 
     public Task<CallToolResult> BatchMetadataAsync(
         MetadataBatchRequest[] requests,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? database = null)
     {
         return ExecuteAsync(
             "batch_metadata",
-            () => _metadataService.BatchMetadataAsync(requests, cancellationToken));
+            () => _metadataService.BatchMetadataAsync(requests, cancellationToken),
+            database: database);
     }
 
     public Task<CallToolResult> ReloadConnectionAsync(CancellationToken cancellationToken)
@@ -731,26 +846,97 @@ public sealed class SqlServerToolService
             0));
     }
 
+    public Task<CallToolResult> DeployTsqlScriptAsync(
+        string database,
+        string? filePath,
+        string? script,
+        bool dryRun,
+        CancellationToken cancellationToken)
+    {
+        return ExecuteAsync(
+            "deploy_tsql_script",
+            () => _metadataService.DeployTsqlScriptAsync(database, filePath, script, dryRun, cancellationToken),
+            sql: script,
+            database: null,
+            readOnlyOverride: dryRun ? null : false,
+            effectiveDatabaseOverride: string.IsNullOrWhiteSpace(database) ? _options.Database : SqlServerMcpOptions.NormalizeIdentifier(database),
+            loggedSqlOverride: filePath ?? script);
+    }
+
+    private Task<CallToolResult> ExecuteObjectAsync(
+        string toolName,
+        string? database,
+        string schema,
+        string name,
+        Func<string, string, Task<object>> action)
+    {
+        return ExecuteAsync(
+            toolName,
+            async () =>
+            {
+                var (resolvedDb, resolvedSchema, resolvedName) = _options.ResolveQualifiedObject(
+                    database,
+                    schema,
+                    name,
+                    "dbo",
+                    _connectionFactory.CurrentDatabase);
+                using var _ = _connectionFactory.UseDatabase(resolvedDb);
+                return await action(resolvedSchema, resolvedName);
+            },
+            schema,
+            name,
+            database: TryResolveObjectDatabase(database, schema, name));
+    }
+
+    private string? TryResolveObjectDatabase(string? explicitDatabase, string? schema, string? name)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitDatabase))
+        {
+            return explicitDatabase;
+        }
+
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return null;
+        }
+
+        try
+        {
+            return _options.ResolveOptionalQualifiedObject(null, schema, name, _connectionFactory.CurrentDatabase).Database;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private async Task<CallToolResult> ExecuteAsync(
         string toolName,
         Func<Task<object>> action,
         string? schema = null,
         string? objectName = null,
-        string? sql = null)
+        string? sql = null,
+        string? database = null,
+        bool? readOnlyOverride = null,
+        string? effectiveDatabaseOverride = null,
+        string? loggedSqlOverride = null)
     {
         var stopwatch = Stopwatch.StartNew();
+        var loggedSql = _options.Logging.LogSql ? (loggedSqlOverride ?? sql) : null;
         try
         {
+            using var _ = string.IsNullOrWhiteSpace(database) ? null : _connectionFactory.UseDatabase(database);
             var result = await action();
             stopwatch.Stop();
+            var effectiveDatabase = effectiveDatabaseOverride ?? _connectionFactory.CurrentDatabase;
 
             _logger
                 .ForContext("tool_name", toolName)
                 .ForContext("elapsed_ms", stopwatch.ElapsedMilliseconds)
-                .ForContext("database", _options.Database)
+                .ForContext("database", effectiveDatabase)
                 .ForContext("schema", schema)
                 .ForContext("object", objectName)
-                .ForContext("sql", sql)
+                .ForContext("sql", loggedSql)
                 .Information("MCP tool completed");
 
             return JsonResponse.SuccessResult(
@@ -758,15 +944,18 @@ public sealed class SqlServerToolService
                 result,
                 _options,
                 _connectionFactory.CachedUserName,
-                stopwatch.ElapsedMilliseconds);
+                stopwatch.ElapsedMilliseconds,
+                effectiveDatabase,
+                readOnlyOverride);
         }
         catch (SqlMcpException ex)
         {
             stopwatch.Stop();
-            LogToolError(toolName, stopwatch.ElapsedMilliseconds, schema, objectName, sql, ex.ErrorCode, ex.Message);
+            var effectiveDatabase = effectiveDatabaseOverride ?? TryGetEffectiveDatabase(database);
+            LogToolError(toolName, stopwatch.ElapsedMilliseconds, schema, objectName, loggedSql, ex.ErrorCode, ex.Message, effectiveDatabase);
             var suggestions = ex.Suggestions.Count > 0
                 ? ex.Suggestions
-                : await GetSqlErrorSuggestionsSafeAsync(ex.SqlErrorNumber, ex.Message, sql);
+                : await GetSqlErrorSuggestionsSafeAsync(ex.SqlErrorNumber, ex.Message, sql, effectiveDatabase);
             return JsonResponse.ErrorResult(
                 toolName,
                 ex.ErrorCode,
@@ -775,16 +964,19 @@ public sealed class SqlServerToolService
                 _connectionFactory.CachedUserName,
                 stopwatch.ElapsedMilliseconds,
                 ex.Detail,
-                ex.Hint,
+                ex.Hint ?? BuildSqlErrorHint(ex.ErrorCode),
                 ex.SqlErrorNumber,
                 ex.LineNumber,
                 suggestions.Count > 0 ? suggestions : BuildSqlErrorSuggestions(ex.ErrorCode),
-                ex.ErrorDetails);
+                ex.ErrorDetails,
+                effectiveDatabase,
+                readOnlyOverride);
         }
         catch (SqlException ex) when (ex.Number == -2)
         {
             stopwatch.Stop();
-            LogToolError(toolName, stopwatch.ElapsedMilliseconds, schema, objectName, sql, ErrorCodes.SqlTimeout, ex.Message);
+            var effectiveDatabase = effectiveDatabaseOverride ?? TryGetEffectiveDatabase(database);
+            LogToolError(toolName, stopwatch.ElapsedMilliseconds, schema, objectName, loggedSql, ErrorCodes.SqlTimeout, ex.Message, effectiveDatabase);
             return JsonResponse.ErrorResult(
                 toolName,
                 ErrorCodes.SqlTimeout,
@@ -794,12 +986,15 @@ public sealed class SqlServerToolService
                 stopwatch.ElapsedMilliseconds,
                 ex.Message,
                 sqlErrorNumber: ex.Number,
-                lineNumber: ex.LineNumber);
+                lineNumber: ex.LineNumber,
+                database: effectiveDatabase,
+                readOnlyOverride: readOnlyOverride);
         }
         catch (SqlException ex) when (ex.Number == 1222)
         {
             stopwatch.Stop();
-            LogToolError(toolName, stopwatch.ElapsedMilliseconds, schema, objectName, sql, ErrorCodes.SqlLockTimeout, ex.Message);
+            var effectiveDatabase = effectiveDatabaseOverride ?? TryGetEffectiveDatabase(database);
+            LogToolError(toolName, stopwatch.ElapsedMilliseconds, schema, objectName, loggedSql, ErrorCodes.SqlLockTimeout, ex.Message, effectiveDatabase);
             return JsonResponse.ErrorResult(
                 toolName,
                 ErrorCodes.SqlLockTimeout,
@@ -809,12 +1004,15 @@ public sealed class SqlServerToolService
                 stopwatch.ElapsedMilliseconds,
                 ex.Message,
                 sqlErrorNumber: ex.Number,
-                lineNumber: ex.LineNumber);
+                lineNumber: ex.LineNumber,
+                database: effectiveDatabase,
+                readOnlyOverride: readOnlyOverride);
         }
         catch (SqlException ex) when (ex.Message.Contains("SHOWPLAN", StringComparison.OrdinalIgnoreCase))
         {
             stopwatch.Stop();
-            LogToolError(toolName, stopwatch.ElapsedMilliseconds, schema, objectName, sql, ErrorCodes.ShowplanPermissionRequired, ex.Message);
+            var effectiveDatabase = effectiveDatabaseOverride ?? TryGetEffectiveDatabase(database);
+            LogToolError(toolName, stopwatch.ElapsedMilliseconds, schema, objectName, loggedSql, ErrorCodes.ShowplanPermissionRequired, ex.Message, effectiveDatabase);
             return JsonResponse.ErrorResult(
                 toolName,
                 ErrorCodes.ShowplanPermissionRequired,
@@ -825,14 +1023,17 @@ public sealed class SqlServerToolService
                 ex.Message,
                 "Grant SHOWPLAN to the MCP login, for example: GRANT SHOWPLAN TO [readonly_user];",
                 ex.Number,
-                ex.LineNumber);
+                ex.LineNumber,
+                database: effectiveDatabase,
+                readOnlyOverride: readOnlyOverride);
         }
         catch (SqlException ex)
         {
             stopwatch.Stop();
+            var effectiveDatabase = effectiveDatabaseOverride ?? TryGetEffectiveDatabase(database);
             var errorCode = ClassifySqlError(ex.Number);
-            LogToolError(toolName, stopwatch.ElapsedMilliseconds, schema, objectName, sql, errorCode, ex.Message);
-            var suggestions = await GetSqlErrorSuggestionsSafeAsync(ex.Number, ex.Message, sql);
+            LogToolError(toolName, stopwatch.ElapsedMilliseconds, schema, objectName, loggedSql, errorCode, ex.Message, effectiveDatabase);
+            var suggestions = await GetSqlErrorSuggestionsSafeAsync(ex.Number, ex.Message, sql, effectiveDatabase);
             return JsonResponse.ErrorResult(
                 toolName,
                 errorCode,
@@ -844,12 +1045,15 @@ public sealed class SqlServerToolService
                 BuildSqlErrorHint(errorCode),
                 ex.Number,
                 ex.LineNumber,
-                suggestions.Count > 0 ? suggestions : BuildSqlErrorSuggestions(errorCode));
+                suggestions.Count > 0 ? suggestions : BuildSqlErrorSuggestions(errorCode),
+                database: effectiveDatabase,
+                readOnlyOverride: readOnlyOverride);
         }
         catch (OperationCanceledException ex)
         {
             stopwatch.Stop();
-            LogToolError(toolName, stopwatch.ElapsedMilliseconds, schema, objectName, sql, ErrorCodes.SqlTimeout, ex.Message);
+            var effectiveDatabase = effectiveDatabaseOverride ?? TryGetEffectiveDatabase(database);
+            LogToolError(toolName, stopwatch.ElapsedMilliseconds, schema, objectName, loggedSql, ErrorCodes.SqlTimeout, ex.Message, effectiveDatabase);
             return JsonResponse.ErrorResult(
                 toolName,
                 ErrorCodes.SqlTimeout,
@@ -857,12 +1061,15 @@ public sealed class SqlServerToolService
                 _options,
                 _connectionFactory.CachedUserName,
                 stopwatch.ElapsedMilliseconds,
-                ex.Message);
+                ex.Message,
+                database: effectiveDatabase,
+                readOnlyOverride: readOnlyOverride);
         }
         catch (Exception ex)
         {
             stopwatch.Stop();
-            LogToolError(toolName, stopwatch.ElapsedMilliseconds, schema, objectName, sql, ErrorCodes.UnknownError, ex.Message);
+            var effectiveDatabase = effectiveDatabaseOverride ?? TryGetEffectiveDatabase(database);
+            LogToolError(toolName, stopwatch.ElapsedMilliseconds, schema, objectName, loggedSql, ErrorCodes.UnknownError, ex.Message, effectiveDatabase);
             return JsonResponse.ErrorResult(
                 toolName,
                 ErrorCodes.UnknownError,
@@ -870,7 +1077,9 @@ public sealed class SqlServerToolService
                 _options,
                 _connectionFactory.CachedUserName,
                 stopwatch.ElapsedMilliseconds,
-                ex.Message);
+                ex.Message,
+                database: effectiveDatabase,
+                readOnlyOverride: readOnlyOverride);
         }
     }
 
@@ -881,36 +1090,51 @@ public sealed class SqlServerToolService
             207 => ErrorCodes.SqlInvalidColumn,
             208 => ErrorCodes.SqlInvalidObject,
             2715 => ErrorCodes.SqlInvalidType,
-            300 => ErrorCodes.SqlServerPermissionRequired,
+            229 or 262 or 300 => ErrorCodes.SqlServerPermissionRequired,
             201 or 8144 => ErrorCodes.SqlParameterMismatch,
             102 or 156 => ErrorCodes.SqlSyntaxError,
+            13609 => ErrorCodes.SqlInvalidJson,
+            206 or 241 or 242 or 245 or 529 or 8114 or 8115 => ErrorCodes.SqlTypeConversionError,
+            468 or 4191 => ErrorCodes.SqlCollationConflict,
+            >= 7300 and <= 7399 => ErrorCodes.SqlLinkedServerError,
+            557 => ErrorCodes.SqlFunctionExecutionRestricted,
             _ => ErrorCodes.UnknownError
         };
     }
 
-    private static string? BuildSqlErrorHint(string errorCode)
+    internal static string? BuildSqlErrorHint(string errorCode)
     {
         return errorCode switch
         {
+            ErrorCodes.SqlConnectionFailed => SqlConnectionFactory.ConnectionFailedHint,
             ErrorCodes.SqlInvalidObject => "Use resolve_object to find the intended table, view, procedure, or function.",
             ErrorCodes.SqlInvalidColumn => "Use describe_table or find_column to inspect available columns.",
             ErrorCodes.SqlInvalidType => "Use validate_tsql_script to verify referenced user-defined types.",
             ErrorCodes.SqlParameterMismatch => "Inspect the target procedure parameters or validate the T-SQL script.",
             ErrorCodes.SqlSyntaxError => "Use validate_tsql_script for line-and-column syntax diagnostics.",
+            ErrorCodes.SqlInvalidJson => "Inspect the source with ISJSON or read_lob. For JSON_VALUE/OPENJSON, pass CASE WHEN ISJSON(payload)=1 THEN payload ELSE NULL END and report invalid rows separately; a WHERE predicate alone does not guarantee evaluation order.",
+            ErrorCodes.SqlTypeConversionError => "Inspect actual column data types with describe_table or describe_query_result before casting or joining (for example uniqueidentifier vs bigint/nvarchar). Use TRY_CONVERT/TRY_CAST when dirty text rows may exist.",
+            ErrorCodes.SqlCollationConflict => "Apply an explicit COLLATE clause (such as COLLATE DATABASE_DEFAULT) on string comparisons, joins, or STRING_AGG inputs.",
+            ErrorCodes.SqlLinkedServerError => "SQL Server's OLE DB / linked-server provider rejected the remote query or metadata request. Verify the remote catalog/schema inside OPENQUERY and check linked-server connectivity.",
+            ErrorCodes.SqlFunctionExecutionRestricted => "SQL Server rejected an operation inside a referenced function. Inspect the function and its dependencies with get_module_definition/get_callees. Repeating SHOWPLAN or relaxing the MCP read-only guard will not repair the function.",
             ErrorCodes.SqlServerPermissionRequired => "SQL Server denied the submitted query. Call health_check to inspect SQL effective permissions and MCP policy separately; SQL error 300 identifies the SQL Server permission layer as the final blocker.",
             _ => null
         };
     }
 
-    private static string[] BuildSqlErrorSuggestions(string errorCode)
+    internal static string[] BuildSqlErrorSuggestions(string errorCode)
     {
         return errorCode switch
         {
+            ErrorCodes.SqlConnectionFailed => ["Stop retrying SQL tools on SQL_CONNECTION_FAILED and immediately remind the user to check intranet/VPN connectivity."],
             ErrorCodes.SqlInvalidObject => ["Call resolve_object with the reported object name."],
             ErrorCodes.SqlInvalidColumn => ["Call describe_table for the source object.", "Call find_column with the reported column name."],
             ErrorCodes.SqlInvalidType => ["Call validate_tsql_script and inspect unresolved types."],
             ErrorCodes.SqlParameterMismatch => ["Compare supplied arguments with the module parameter definition."],
             ErrorCodes.SqlSyntaxError => ["Call validate_tsql_script to get parser diagnostics."],
+            ErrorCodes.SqlTypeConversionError => ["Call describe_table on the joined/filtered tables to verify column data types.", "Use TRY_CONVERT instead of implicit conversion when scanning text columns."],
+            ErrorCodes.SqlCollationConflict => ["Add COLLATE DATABASE_DEFAULT to the conflicting string expression."],
+            ErrorCodes.SqlLinkedServerError => ["Inspect the remote schema/object inside OPENQUERY."],
             ErrorCodes.SqlServerPermissionRequired => ["Call health_check and inspect permissions.sqlServerEffectivePermissions, permissions.mcpPolicy, and permissions.serverLevelDmvAccess.blockedBy."],
             _ => []
         };
@@ -919,7 +1143,8 @@ public sealed class SqlServerToolService
     private async Task<IReadOnlyList<string>> GetSqlErrorSuggestionsSafeAsync(
         int? sqlErrorNumber,
         string message,
-        string? sql)
+        string? sql,
+        string? effectiveDatabase)
     {
         if (sqlErrorNumber is not (207 or 208))
         {
@@ -928,6 +1153,9 @@ public sealed class SqlServerToolService
 
         try
         {
+            using var _ = string.IsNullOrWhiteSpace(effectiveDatabase)
+                ? null
+                : _connectionFactory.UseDatabase(effectiveDatabase);
             return await _metadataService.GetSqlErrorSuggestionsAsync(
                 sqlErrorNumber.Value,
                 message,
@@ -951,17 +1179,30 @@ public sealed class SqlServerToolService
         string? objectName,
         string? sql,
         string errorCode,
-        string errorMessage)
+        string errorMessage,
+        string? database = null)
     {
         _logger
             .ForContext("tool_name", toolName)
             .ForContext("elapsed_ms", elapsedMs)
-            .ForContext("database", _options.Database)
+            .ForContext("database", string.IsNullOrWhiteSpace(database) ? _options.Database : database)
             .ForContext("schema", schema)
             .ForContext("object", objectName)
             .ForContext("sql", sql)
             .ForContext("error_code", errorCode)
             .ForContext("error_message", SensitiveDataRedactor.Redact(errorMessage))
             .Warning("MCP tool failed");
+    }
+
+    private string TryGetEffectiveDatabase(string? requestedDatabase)
+    {
+        try
+        {
+            return _options.ResolveAllowedDatabase(requestedDatabase, _connectionFactory.CurrentDatabase);
+        }
+        catch
+        {
+            return _options.Database;
+        }
     }
 }

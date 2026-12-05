@@ -1,6 +1,7 @@
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
 using SqlServerMcp.Configuration;
 
@@ -12,7 +13,13 @@ public static class JsonResponse
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         WriteIndented = true,
-        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        Converters = { new SafeInt64JsonConverter() }
+    };
+
+    private static readonly JsonSerializerOptions ContentOptions = new(Options)
+    {
+        WriteIndented = false
     };
 
     public static string Success(object result)
@@ -41,31 +48,26 @@ public static class JsonResponse
         object result,
         SqlServerMcpOptions options,
         string? login,
-        long elapsedMs)
+        long elapsedMs,
+        string? database = null,
+        bool? readOnlyOverride = null)
     {
-        var payload = AddConnectionContext(result, options, login, elapsedMs);
-        return new CallToolResult
-        {
-            Content =
-            [
-                new TextContentBlock
-                {
-                    Text = BuildTextSummary(toolName, payload, isError: false)
-                }
-            ],
-            StructuredContent = JsonSerializer.SerializeToElement(payload, Options),
-            IsError = false
-        };
+        var payload = AddConnectionContext(result, options, login, elapsedMs, database, readOnlyOverride);
+        return BuildCallToolResult(payload, options, isError: false);
     }
 
     internal static long GetSuccessPayloadLengthBytes(
         object result,
         SqlServerMcpOptions options,
         string? login = null,
-        long elapsedMs = 0)
+        long elapsedMs = 0,
+        string? database = null)
     {
-        var payload = AddConnectionContext(result, options, login, elapsedMs);
-        return JsonSerializer.SerializeToUtf8Bytes(payload, Options).LongLength;
+        var payload = AddConnectionContext(result, options, login, elapsedMs, database);
+        var callToolResult = BuildCallToolResult(payload, options, isError: false);
+        using var countingStream = new CountingStream();
+        JsonSerializer.Serialize(countingStream, callToolResult, McpJsonUtilities.DefaultOptions);
+        return countingStream.BytesWritten;
     }
 
     public static CallToolResult ErrorResult(
@@ -80,7 +82,9 @@ public static class JsonResponse
         int? sqlErrorNumber = null,
         int? lineNumber = null,
         IReadOnlyList<string>? suggestions = null,
-        object? errorDetails = null)
+        object? errorDetails = null,
+        string? database = null,
+        bool? readOnlyOverride = null)
     {
         var safeMessage = SensitiveDataRedactor.Redact(message);
         var safeDetail = detail is null ? null : SensitiveDataRedactor.Redact(detail);
@@ -96,18 +100,50 @@ public static class JsonResponse
             suggestions = suggestions ?? [],
             errorDetails
         };
-        var payload = AddConnectionContext(error, options, login, elapsedMs);
-        return new CallToolResult
+        var payload = AddConnectionContext(error, options, login, elapsedMs, database, readOnlyOverride);
+        return BuildCallToolResult(payload, options, isError: true);
+    }
+
+    private static CallToolResult BuildCallToolResult(
+        JsonObject payload,
+        SqlServerMcpOptions options,
+        bool isError)
+    {
+        var format = ResponseOptions.NormalizeFormat(options.Response?.Format);
+        return format switch
         {
-            Content =
-            [
-                new TextContentBlock
-                {
-                    Text = BuildTextSummary(toolName, payload, isError: true)
-                }
-            ],
-            StructuredContent = JsonSerializer.SerializeToElement(payload, Options),
-            IsError = true
+            ResponseOptions.ContentJson => new CallToolResult
+            {
+                Content =
+                [
+                    new TextContentBlock
+                    {
+                        Text = JsonSerializer.Serialize(payload, ContentOptions)
+                    }
+                ],
+                IsError = isError
+            },
+            ResponseOptions.StructuredOnly => new CallToolResult
+            {
+                Content = [],
+                StructuredContent = JsonSerializer.SerializeToElement(payload, ContentOptions),
+                IsError = isError
+            },
+            ResponseOptions.Dual => new CallToolResult
+            {
+                Content =
+                [
+                    new TextContentBlock
+                    {
+                        Text = JsonSerializer.Serialize(payload, ContentOptions)
+                    }
+                ],
+                StructuredContent = JsonSerializer.SerializeToElement(payload, ContentOptions),
+                IsError = isError
+            },
+            _ => throw new SqlMcpException(
+                ErrorCodes.ConfigInvalid,
+                $"Unsupported response.format '{format}'.")
         };
     }
 
@@ -115,7 +151,9 @@ public static class JsonResponse
         object result,
         SqlServerMcpOptions options,
         string? login,
-        long elapsedMs)
+        long elapsedMs,
+        string? database = null,
+        bool? readOnlyOverride = null)
     {
         var node = JsonSerializer.SerializeToNode(result, Options);
         var payload = node as JsonObject ?? new JsonObject { ["result"] = node };
@@ -123,8 +161,8 @@ public static class JsonResponse
             new
             {
                 server = options.Server,
-                database = options.Database,
-                readOnly = string.Equals(
+                database = string.IsNullOrWhiteSpace(database) ? options.Database : database,
+                readOnly = readOnlyOverride ?? string.Equals(
                     options.Connection.ApplicationIntent,
                     "ReadOnly",
                     StringComparison.OrdinalIgnoreCase),
@@ -181,21 +219,42 @@ public static class JsonResponse
                || name.Equals("errorDetails", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string BuildTextSummary(string toolName, JsonObject payload, bool isError)
+    private sealed class CountingStream : Stream
     {
-        if (isError)
+        public long BytesWritten { get; private set; }
+
+        public override bool CanRead => false;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => true;
+
+        public override long Length => BytesWritten;
+
+        public override long Position
         {
-            var code = payload["errorCode"]?.GetValue<string>() ?? ErrorCodes.UnknownError;
-            var message = payload["message"]?.GetValue<string>() ?? "Tool call failed.";
-            return $"{toolName} failed: {code}: {message} Structured details are available in structuredContent.";
+            get => BytesWritten;
+            set => throw new NotSupportedException();
         }
 
-        var summary = payload["summary"] is JsonValue summaryValue
-                      && summaryValue.TryGetValue<string>(out var summaryText)
-            ? summaryText
-            : null;
-        return string.IsNullOrWhiteSpace(summary)
-            ? $"{toolName} completed. Structured result is available in structuredContent."
-            : $"{toolName}: {summary}";
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            BytesWritten += count;
+        }
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            BytesWritten += buffer.Length;
+        }
     }
 }

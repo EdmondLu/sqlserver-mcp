@@ -6,6 +6,24 @@ namespace SqlServerMcp.Tests;
 
 public sealed class ReadonlySqlGuardTests
 {
+    [Fact]
+    public void Rejections_ExplainDatabaseQualifiersAndTempCleanupWithoutRelaxingPolicy()
+    {
+        var guard = new ReadonlySqlGuard(CreateOptions());
+        var qualified = Assert.Throws<SqlMcpException>(() => guard.ValidateReadonlyQuery("SELECT * FROM SampleDb.dbo.Items;"));
+        Assert.Contains("schema.object", qualified.Hint);
+        Assert.Contains("当前库请去掉库名前缀", qualified.Hint);
+        Assert.Contains("database", qualified.Hint);
+        Assert.NotNull(qualified.ErrorDetails);
+
+        var batchQualified = Assert.Throws<SqlMcpException>(() => guard.ValidateReadonlyBatch("SELECT * FROM SampleDb.dbo.Items;"));
+        Assert.Contains("当前库请去掉库名前缀", batchQualified.Hint);
+        Assert.Contains("database", batchQualified.Hint);
+
+        var cleanup = Assert.Throws<SqlMcpException>(() => guard.ValidateReadonlyBatch("SELECT 1 AS id INTO #items; SELECT * FROM #items; DROP TABLE #items;"));
+        Assert.Contains("Omit DROP", cleanup.Hint);
+    }
+
     [Theory]
     [InlineData("SELECT TOP 10 A.id FROM dbo.TableA A LEFT JOIN dbo.TableB B ON B.id=A.id ORDER BY A.id DESC;")]
     [InlineData("WITH x AS (SELECT TOP 100 A.id FROM dbo.TableA A) SELECT A.id FROM x A;")]
@@ -203,6 +221,48 @@ public sealed class ReadonlySqlGuardTests
 
         var ex = Assert.Throws<SqlMcpException>(() => guard.ValidateReadonlyBatch(sql));
 
+        Assert.Equal(ErrorCodes.SqlGuardRejected, ex.ErrorCode);
+    }
+
+    [Fact]
+    public void ValidateReadonlyBatch_AllowsTempIndexAndTableVariablesAndUpTo150Statements()
+    {
+        var guard = new ReadonlySqlGuard(CreateOptions());
+
+        guard.ValidateReadonlyBatch(
+            """
+            DECLARE @items TABLE (id INT NOT NULL PRIMARY KEY, label NVARCHAR(50) NULL);
+            INSERT INTO @items (id, label) VALUES (1, N'one'), (2, N'two');
+            UPDATE @items SET label = N'updated' WHERE id = 1;
+            UPDATE t SET label = N'aliased' FROM @items AS t WHERE t.id = 2;
+            DELETE FROM @items WHERE id = 99;
+            DELETE t FROM @items AS t WHERE t.id = 98;
+            CREATE TABLE #work (id INT NOT NULL, label NVARCHAR(50) NULL);
+            CREATE NONCLUSTERED INDEX IX_work_id ON #work (id) INCLUDE (label);
+            INSERT INTO #work (id, label) OUTPUT inserted.id, inserted.label INTO @items SELECT id, label FROM @items;
+            SELECT id, label FROM @items ORDER BY id;
+            """);
+
+        var stmts150 = string.Join("\n", Enumerable.Range(1, 149).Select(i => $"DECLARE @v{i} INT = {i};")) + "\nSELECT 1 AS ok;";
+        guard.ValidateReadonlyBatch(stmts150);
+
+        var stmts151 = string.Join("\n", Enumerable.Range(1, 150).Select(i => $"DECLARE @v{i} INT = {i};")) + "\nSELECT 1 AS ok;";
+        var tooMany = Assert.Throws<SqlMcpException>(() => guard.ValidateReadonlyBatch(stmts151));
+        Assert.Equal(ErrorCodes.SqlGuardRejected, tooMany.ErrorCode);
+        Assert.Contains("1..150", tooMany.Detail);
+    }
+
+    [Theory]
+    [InlineData("CREATE INDEX IX_real ON dbo.TableA (id); SELECT 1;")]
+    [InlineData("CREATE INDEX IX_global ON ##items (id); SELECT 1;")]
+    [InlineData("DECLARE @t TABLE (id INT); UPDATE dbo.TableA SET id = 2 FROM dbo.TableA JOIN @t AS t ON dbo.TableA.id = t.id; SELECT 1;")]
+    [InlineData("DECLARE @t TABLE (id INT); DELETE r FROM dbo.TableA AS r JOIN @t AS t ON r.id = t.id; SELECT 1;")]
+    [InlineData("DECLARE @t TABLE (id INT); IF EXISTS(SELECT 1 FROM @t) SELECT 1; ELSE SELECT 2;")]
+    public void ValidateReadonlyBatch_RejectsRealTableIndexesAndUnsafeTableVariableMutations(string sql)
+    {
+        var guard = new ReadonlySqlGuard(CreateOptions());
+
+        var ex = Assert.Throws<SqlMcpException>(() => guard.ValidateReadonlyBatch(sql));
         Assert.Equal(ErrorCodes.SqlGuardRejected, ex.ErrorCode);
     }
 

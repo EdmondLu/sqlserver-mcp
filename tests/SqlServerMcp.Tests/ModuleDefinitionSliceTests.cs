@@ -1,3 +1,4 @@
+using SqlServerMcp.Configuration;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 
@@ -6,7 +7,7 @@ namespace SqlServerMcp.Tests;
 public sealed class ModuleDefinitionSliceTests
 {
     [Fact]
-    public void BuildModuleDefinitionSlice_ReturnsKeywordContextWithLineNumbers()
+    public void BuildModuleDefinitionSlice_ReturnsKeywordContextWithoutLineArrayWhenFlagIsFalse()
     {
         const string definition = """
                                   CREATE PROC dbo.Sample
@@ -32,7 +33,47 @@ public sealed class ModuleDefinitionSliceTests
         Assert.Equal(4, slice.StartLine);
         Assert.Equal(6, slice.EndLine);
         Assert.Contains("FROM dbo.Customer", slice.Definition);
-        Assert.All(slice.Lines, line => Assert.InRange(line.LineNumber, 4, 6));
+        Assert.DoesNotContain("5: ", slice.Definition);
+        var segment = Assert.Single(slice.Slices);
+        Assert.Equal(4, segment.StartLine);
+        Assert.Equal(6, segment.EndLine);
+        Assert.Equal(3, segment.LineCount);
+    }
+
+    [Fact]
+    public void BuildModuleDefinitionSlice_ReturnsCompactNumberedTextWhenIncludeLineNumbersIsTrue()
+    {
+        const string definition = "CREATE PROC dbo.Sample\nAS\nBEGIN\n    SELECT Id\n    FROM dbo.Customer\nEND";
+
+        var fullNumbered = SqlMetadataService.BuildModuleDefinitionSlice(
+            definition,
+            null,
+            null,
+            null,
+            null,
+            500,
+            includeLineNumbers: true);
+
+        Assert.False(fullNumbered.IsPartial);
+        Assert.Empty(fullNumbered.Slices);
+        Assert.Contains("1: CREATE PROC dbo.Sample", fullNumbered.Definition);
+        Assert.Contains("5:     FROM dbo.Customer", fullNumbered.Definition);
+
+        var partialNumbered = SqlMetadataService.BuildModuleDefinitionSlice(
+            definition,
+            "Customer",
+            null,
+            null,
+            0,
+            500,
+            includeLineNumbers: true);
+
+        Assert.True(partialNumbered.IsPartial);
+        Assert.Equal("5:     FROM dbo.Customer", partialNumbered.Definition);
+        var seg = Assert.Single(partialNumbered.Slices);
+        Assert.Equal(5, seg.StartLine);
+        Assert.Equal(5, seg.EndLine);
+        Assert.Equal(1, seg.LineCount);
     }
 
     [Fact]
@@ -69,6 +110,7 @@ public sealed class ModuleDefinitionSliceTests
 
         Assert.False(slice.IsPartial);
         Assert.False(slice.Truncated);
+        Assert.Empty(slice.Slices);
         Assert.Equal(10, slice.SelectedLineCount);
         Assert.Contains("line 10", slice.Definition);
     }
@@ -119,7 +161,7 @@ public sealed class ModuleDefinitionSliceTests
     }
 
     [Fact]
-    public void BuildModuleDefinitionSlice_PreservesDiscontinuousSliceBoundaries()
+    public void BuildModuleDefinitionSlice_PreservesDiscontinuousSliceBoundariesWithRangeMetadataOnly()
     {
         var definition = string.Join('\n', Enumerable.Range(1, 12).Select(line => $"line {line}"));
 
@@ -144,16 +186,43 @@ public sealed class ModuleDefinitionSliceTests
             {
                 Assert.Equal(2, first.StartLine);
                 Assert.Equal(2, first.EndLine);
-                Assert.Equal("line 2", first.Definition);
+                Assert.Equal(1, first.LineCount);
             },
             second =>
             {
                 Assert.Equal(10, second.StartLine);
                 Assert.Equal(10, second.EndLine);
-                Assert.Equal("line 10", second.Definition);
+                Assert.Equal(1, second.LineCount);
             });
         Assert.Contains("-- ... omitted lines 3-9 ...", slice.Definition);
         Assert.Contains("line 2", slice.Definition);
         Assert.Contains("line 10", slice.Definition);
+    }
+
+    [Fact]
+    public void EnsureQueryResultBudget_AppliesMaxResultMbToLargeModulePayloads()
+    {
+        var options = new SqlServerMcpOptions
+        {
+            Server = "localhost",
+            Database = "SampleDb",
+            CredentialTarget = "fake",
+            Limits = new LimitOptions { MaxResultMb = 1 }
+        };
+        var factory = new SqlConnectionFactory(options, new StubCredentialReader());
+        var service = new SqlMetadataService(options, factory, new ReadonlySqlGuard(options));
+
+        var largePayload = new { definition = new string('A', 1_100_000) };
+        var ex = Assert.Throws<SqlMcpException>(() => service.EnsureQueryResultBudget(
+            largePayload,
+            "Use keyword/keywords or startLine/endLine to slice large module definitions within maxResultMb."));
+
+        Assert.Equal(ErrorCodes.ResultTooLarge, ex.ErrorCode);
+        Assert.Contains("keyword/keywords", ex.Hint);
+    }
+
+    private sealed class StubCredentialReader : IWindowsCredentialReader
+    {
+        public WindowsCredential ReadGenericCredential(string target) => new("user", "pass");
     }
 }

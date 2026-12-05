@@ -7,20 +7,62 @@ namespace SqlServerMcp.Tools;
 [McpServerToolType]
 public static class SqlServerMcpTools
 {
+    [McpServerTool(ReadOnly = true), Description("Compare two deployed SQL module definitions in the current database without local files. Returns hashes, token/text matches and bounded original line diffs. Can ignore only the declared module name, preserving every body reference and literal. Does not prove behavioral equivalence or deployment history.")]
+    public static Task<CallToolResult> CompareModules(
+        SqlServerToolService service,
+        [Description("Left module name.")] string name,
+        [Description("Right module name.")] string otherName,
+        [Description("Left schema in the current database.")] string schema = "dbo",
+        [Description("Right schema in the current database.")] string otherSchema = "dbo",
+        [Description("Ignore only the AST declaration name for match flags; original diff lines retain both names.")] bool ignoreDeclaredName = true,
+        [Description("summary, compact (default), or full.")] string? diffMode = null,
+        [Description("Maximum returned diff hunks, up to 50.")] int? maxHunks = null,
+        [Description("Maximum returned diff lines per side, up to 1000.")] int? maxDiffLinesPerSide = null,
+        [Description("Optional target database from allowedDatabases for the left module (or use three-part name).")] string? database = null,
+        [Description("Optional target database from allowedDatabases for the right module; defaults to the left module database.")] string? otherDatabase = null,
+        CancellationToken cancellationToken = default)
+        => service.CompareModulesAsync(schema, name, otherSchema, otherName, ignoreDeclaredName, diffMode, maxHunks, maxDiffLinesPerSide, cancellationToken, database, otherDatabase);
+
+    [McpServerTool(ReadOnly = true), Description("Bounded Query Store performance history for one object in the current database. Returns execution-weighted statement/plan metrics by execution type, without loading plan XML. Prefer this over hand-written Query Store joins. Not a live blocking monitor; no data is not proof of no executions.")]
+    public static Task<CallToolResult> GetQueryStoreSummary(
+        SqlServerToolService service,
+        [Description("Exact object name; use find_objects if uncertain.")] string name,
+        [Description("Object schema in the current database.")] string schema = "dbo",
+        [Description("Window start, ISO 8601 with Z or UTC offset. Defaults to 24 hours before until.")] string? since = null,
+        [Description("Window end, ISO 8601 with Z or UTC offset. Defaults to now. Window must be <=31 days; boundary intervals may include executions outside it.")] string? until = null,
+        [Description("Number of statement/plan/execution-type groups, 1..50; default 10.")] int? limit = null,
+        [Description("total_duration (default), avg_duration, cpu, logical_reads, memory, or executions.")] string? sortBy = null,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
+        CancellationToken cancellationToken = default)
+        => service.GetQueryStoreSummaryAsync(schema, name, since, until, limit, sortBy, cancellationToken, database);
+
+    [McpServerTool(ReadOnly = true), Description("Read one bounded stored Query Store plan belonging to the specified object and summarize XML locally. Does not execute the statement or perform XML analysis on SQL Server. Returns a compiled plan, not an actual execution plan.")]
+    public static Task<CallToolResult> GetQueryStorePlan(
+        SqlServerToolService service,
+        [Description("Exact object name from get_query_store_summary.")] string name,
+        [Description("Positive Query Store plan_id as a decimal string, preserving bigint precision.")] string planId,
+        [Description("Object schema in the current database.")] string schema = "dbo",
+        [Description("Include complete raw XML; default false. Plans over the byte limit are rejected without partial parsing.")] bool includeXml = false,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
+        CancellationToken cancellationToken = default)
+        => service.GetQueryStorePlanAsync(schema, name, planId, includeXml, cancellationToken, database);
+
     [McpServerTool(ReadOnly = true), Description("Test the SQL Server connection and return server, database, login, and database user.")]
     public static Task<CallToolResult> TestConnection(
         SqlServerToolService service,
-        CancellationToken cancellationToken)
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
+        CancellationToken cancellationToken = default)
     {
-        return service.TestConnectionAsync(cancellationToken);
+        return service.TestConnectionAsync(cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Return distinct mcpServerVersion and SQL Server product version/edition, config/runtime health, database permissions, server-level DMV SQL permissions, MCP policy, final blockers, and safely quoted administrator SQL suggestions that are never executed.")]
     public static Task<CallToolResult> HealthCheck(
         SqlServerToolService service,
-        CancellationToken cancellationToken)
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
+        CancellationToken cancellationToken = default)
     {
-        return service.HealthCheckAsync(cancellationToken);
+        return service.HealthCheckAsync(cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("First-step discovery for tables, views, procedures, and functions by object name, schema, columns, or MS_Description. Use before overview/definition tools when the exact object is unknown.")]
@@ -30,9 +72,10 @@ public static class SqlServerMcpTools
         [Description("Object types to include: table, view, procedure, function.")] string[]? objectTypes = null,
         [Description("Maximum objects to return.")] int? limit = null,
         [Description("Opaque pagination cursor returned by a previous find_objects call.")] string? cursor = null,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.FindObjectsAsync(keyword, objectTypes, limit, cursor, cancellationToken);
+        return service.FindObjectsAsync(keyword, objectTypes, limit, cursor, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Resolve an object name, report whether it exists, and rank similar tables, views, procedures, and functions including vwp_/vwt_/vwpr_/vwtr_ physical-name mappings.")]
@@ -42,16 +85,17 @@ public static class SqlServerMcpTools
         [Description("Optional schema when name is not schema-qualified.")] string? schema = null,
         [Description("Object types to include: table, view, procedure, function, trigger.")] string[]? objectTypes = null,
         [Description("Maximum candidates to return.")] int? limit = null,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.ResolveObjectAsync(name, schema, objectTypes, limit, cancellationToken);
+        return service.ResolveObjectAsync(name, schema, objectTypes, limit, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Describe a SQL Server table or view with compact shape, write_contract, keys, performance, or full presets and explicit include overrides. Unknown requested column names do not fail the call; inspect columnSelection.missing and the returned matches.")]
     public static Task<CallToolResult> DescribeTable(
         SqlServerToolService service,
-        [Description("Schema name, usually dbo.")] string schema,
-        [Description("Table or view name.")] string name,
+        [Description("Table or view name (optionally schema-qualified, e.g. dbo.TableName).")] string name,
+        [Description("Schema name, defaults to dbo.")] string schema = "dbo",
         [Description("Preset: shape (default), write_contract, keys, performance, or full.")] string? mode = null,
         [Description("Optional column names to return. Existing names are returned even when other requested names are missing; see columnSelection in the response.")] string[]? columns = null,
         [Description("Override whether index metadata is included.")] bool? includeIndexes = null,
@@ -59,6 +103,7 @@ public static class SqlServerMcpTools
         [Description("Override whether outgoing and incoming foreign keys are included.")] bool? includeForeignKeys = null,
         [Description("Override whether per-column default metadata is included.")] bool? includeDefaults = null,
         [Description("Override whether object and column descriptions are included.")] bool? includeDescriptions = null,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
         return service.DescribeTableAsync(
@@ -71,20 +116,22 @@ public static class SqlServerMcpTools
             includeForeignKeys,
             includeDefaults,
             includeDescriptions,
-            cancellationToken);
+            cancellationToken,
+            database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Object card for a known table, view, procedure, function, or trigger: metadata, dates, storage estimate, columns, indexes, constraints, foreign keys, triggers, and optional dependencies.")]
     public static Task<CallToolResult> GetObjectOverview(
         SqlServerToolService service,
-        [Description("Schema name, usually dbo.")] string schema,
-        [Description("Object name.")] string name,
+        [Description("Object name (optionally schema-qualified, e.g. dbo.ObjName).")] string name,
+        [Description("Schema name, defaults to dbo.")] string schema = "dbo",
         [Description("Include table/view column metadata.")] bool includeColumns = true,
         [Description("Include table/view index metadata.")] bool includeIndexes = true,
         [Description("Include incoming/outgoing dependency metadata.")] bool includeDependencies = true,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.GetObjectOverviewAsync(schema, name, includeColumns, includeIndexes, includeDependencies, cancellationToken);
+        return service.GetObjectOverviewAsync(schema, name, includeColumns, includeIndexes, includeDependencies, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Find tables and views that contain a column name.")]
@@ -94,52 +141,57 @@ public static class SqlServerMcpTools
         [Description("When true, match the exact column name; otherwise use LIKE.")] bool exact = true,
         [Description("Maximum rows to return.")] int? limit = null,
         [Description("Opaque pagination cursor returned by a previous find_column call.")] string? cursor = null,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.FindColumnAsync(column, exact, limit, cursor, cancellationToken);
+        return service.FindColumnAsync(column, exact, limit, cursor, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Profile one column with NULL/empty counts, length statistics and distribution, values at the declared limit, optional format checks, and bounded samples.")]
     public static Task<CallToolResult> ProfileColumn(
         SqlServerToolService service,
-        [Description("Schema name.")] string schema,
-        [Description("Table or view name.")] string name,
+        [Description("Table or view name (optionally schema-qualified, e.g. dbo.TableName).")] string name,
         [Description("Column name.")] string column,
+        [Description("Schema name, defaults to dbo.")] string schema = "dbo",
         [Description("Optional format check: json, numeric, or csv.")] string? expectedFormat = null,
         [Description("Maximum sample values to return, from 0 to 20.")] int sampleLimit = 5,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.ProfileColumnAsync(schema, name, column, expectedFormat, sampleLimit, cancellationToken);
+        return service.ProfileColumnAsync(schema, name, column, expectedFormat, sampleLimit, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Return index metadata for a table or view.")]
     public static Task<CallToolResult> GetIndexes(
         SqlServerToolService service,
-        [Description("Schema name, usually dbo.")] string schema,
-        [Description("Table or view name.")] string name,
+        [Description("Table or view name (optionally schema-qualified, e.g. dbo.TableName).")] string name,
+        [Description("Schema name, defaults to dbo.")] string schema = "dbo",
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.GetIndexesAsync(schema, name, cancellationToken);
+        return service.GetIndexesAsync(schema, name, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Return primary key, unique, default, and check constraints for a table or view.")]
     public static Task<CallToolResult> GetConstraints(
         SqlServerToolService service,
-        [Description("Schema name, usually dbo.")] string schema,
-        [Description("Table or view name.")] string name,
+        [Description("Table or view name (optionally schema-qualified, e.g. dbo.TableName).")] string name,
+        [Description("Schema name, defaults to dbo.")] string schema = "dbo",
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.GetConstraintsAsync(schema, name, cancellationToken);
+        return service.GetConstraintsAsync(schema, name, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Return outgoing and incoming foreign keys for a table.")]
     public static Task<CallToolResult> GetForeignKeys(
         SqlServerToolService service,
-        [Description("Schema name, usually dbo.")] string schema,
-        [Description("Table name.")] string name,
+        [Description("Table name (optionally schema-qualified, e.g. dbo.TableName).")] string name,
+        [Description("Schema name, defaults to dbo.")] string schema = "dbo",
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.GetForeignKeysAsync(schema, name, cancellationToken);
+        return service.GetForeignKeysAsync(schema, name, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Search SQL module definitions by keyword and return snippets. Use get_module_definition with keyword/startLine for deeper inspection, or compare_module_to_file/compare_module_to_repo to confirm whether a local SQL file matches the database object.")]
@@ -149,16 +201,17 @@ public static class SqlServerMcpTools
         [Description("Object types to include: view, procedure, function, trigger.")] string[]? objectTypes = null,
         [Description("Maximum modules to return.")] int? limit = null,
         [Description("Opaque pagination cursor returned by a previous search_sql_modules call.")] string? cursor = null,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.SearchSqlModulesAsync(keyword, objectTypes, limit, cursor, cancellationToken);
+        return service.SearchSqlModulesAsync(keyword, objectTypes, limit, cursor, cancellationToken, database);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Return a known view, procedure, function, or trigger definition. Optionally return a line range or keyword-centered slices with line numbers. Use find_objects first when existence or the exact name is uncertain; response includes compare hints for local SQL file vs database object checks.")]
+    [McpServerTool(ReadOnly = true), Description("Return a known view, procedure, function, or trigger definition. Returns raw SQL by default (includeLineNumbers=false), or line-numbered text / selected slices when requested; definitionSha256 and definitionLength always reflect the complete raw stored SQL definition. Use find_objects first when existence or the exact name is uncertain.")]
     public static Task<CallToolResult> GetModuleDefinition(
         SqlServerToolService service,
-        [Description("Schema name, usually dbo.")] string schema,
-        [Description("Module name.")] string name,
+        [Description("Module name (optionally schema-qualified, e.g. dbo.ProcName).")] string name,
+        [Description("Schema name, defaults to dbo.")] string schema = "dbo",
         [Description("Optional keyword. When no line range is supplied, only matching lines plus context are returned.")] string? keyword = null,
         [Description("Optional additional keywords. A line matching any keyword is selected.")] string[]? keywords = null,
         [Description("Optional 1-based start line. Use with endLine to return a slice.")] int? startLine = null,
@@ -169,7 +222,8 @@ public static class SqlServerMcpTools
         [Description("Maximum keyword matches to select before applying the line cap.")] int? maxMatches = null,
         [Description("Optional 1-based keyword-match occurrence to select.")] int? occurrence = null,
         [Description("Merge overlapping keyword windows. Defaults to true.")] bool collapseOverlaps = true,
-        [Description("Include a structured lines array with lineNumber and text. Returned automatically for partial selections.")] bool includeLineNumbers = false,
+        [Description("Format returned definition lines as compact 'lineNumber: text' lines without duplicating raw text or line object arrays.")] bool includeLineNumbers = false,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
         return service.GetModuleDefinitionAsync(
@@ -186,7 +240,8 @@ public static class SqlServerMcpTools
             occurrence,
             collapseOverlaps,
             includeLineNumbers,
-            cancellationToken);
+            cancellationToken,
+            database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Statically validate a T-SQL module script without execution or writes. Defaults to summary output. Legacy readyToDeploy remains an alias of staticValidationPassed; conservative deploymentReady stays false until the target is compared (or confirmed missing).")]
@@ -195,9 +250,10 @@ public static class SqlServerMcpTools
         [Description("T-SQL script text to validate. The script is never executed.")] string script,
         [Description("Optional source label used in the response.")] string? sourceName = null,
         [Description("Output detail: summary (default) or full. Full preserves resolved references, temp tables, table variables, and target parameters.")] string? detailLevel = null,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.ValidateTsqlScriptAsync(script, sourceName, detailLevel, cancellationToken);
+        return service.ValidateTsqlScriptAsync(script, sourceName, detailLevel, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Read and statically validate one local .sql file without execution or writes. Defaults to summary output. For multiple module files prefer compare_modules_to_files; for mixed tables/modules/config patches prefer verify_deployment_set. Legacy readyToDeploy remains static-only; use deploymentReady or validate_deployment for a target-aware safety decision.")]
@@ -205,9 +261,10 @@ public static class SqlServerMcpTools
         SqlServerToolService service,
         [Description("Absolute local .sql file path.")] string filePath,
         [Description("Output detail: summary (default) or full. Full preserves the prior resolved-reference and temporary-object details.")] string? detailLevel = null,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.ValidateTsqlFileAsync(filePath, detailLevel, cancellationToken);
+        return service.ValidateTsqlFileAsync(filePath, detailLevel, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Combined deployment safety check for one local SQL module file. Preserves static validation and returns targetComparison=inconclusive for recognized metadata-permission failures; otherwise reports target drift, complete diff risk metadata, and conservative deploymentReady without executing SQL or writing to the database.")]
@@ -217,6 +274,7 @@ public static class SqlServerMcpTools
         [Description("Static-validation output detail: summary (default) or full.")] string? detailLevel = null,
         [Description("Diff output mode: summary (default), compact, or full.")] string? diffMode = null,
         [Description("Include returned diff hunk line text and the full nested comparison object. Defaults to false.")] bool includeDiff = false,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
         return service.ValidateDeploymentAsync(
@@ -224,19 +282,21 @@ public static class SqlServerMcpTools
             detailLevel,
             diffMode,
             includeDiff,
-            cancellationToken);
+            cancellationToken,
+            database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Compare a CREATE TABLE deployment script with the target table's effective columns, indexes, key/default/check constraints, and outgoing foreign keys. The script is parsed but never executed.")]
     public static Task<CallToolResult> CompareTableToFile(
         SqlServerToolService service,
-        [Description("Schema name, usually dbo.")] string schema,
-        [Description("Target table name.")] string name,
+        [Description("Target table name (optionally schema-qualified, e.g. dbo.TableName).")] string name,
         [Description("Absolute local .sql file containing CREATE TABLE and optional subsequent ALTER/CREATE INDEX statements.")] string filePath,
+        [Description("Schema name, defaults to dbo.")] string schema = "dbo",
         [Description("Include full local/target models, differences, and diagnostics. Defaults to false.")] bool includeDetails = false,
         [Description("Also compare table and column MS_Description values declared through sp_addextendedproperty/sp_updateextendedproperty. Defaults to false.")] bool includeDescriptions = false,
         [Description("Approximate total response token budget. Defaults to 4000 and is capped.")] int? maxTotalTokens = null,
         [Description("Optional detail fields to return; identifiers, states, counts, summaries, and truncation metadata remain available.")] string[]? fields = null,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
         return service.CompareTableToFileAsync(
@@ -247,19 +307,21 @@ public static class SqlServerMcpTools
             includeDescriptions,
             maxTotalTokens,
             fields,
-            cancellationToken);
+            cancellationToken,
+            database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Compare one SQL Server module definition with a known local .sql file path. Use compare_modules_to_files for multiple modules. Reports current definition equivalence and local-vs-target differences; matching text does not prove execution history.")]
     public static Task<CallToolResult> CompareModuleToFile(
         SqlServerToolService service,
-        [Description("Schema name, usually dbo.")] string schema,
-        [Description("Module name.")] string name,
+        [Description("Module name (optionally schema-qualified, e.g. dbo.ProcName).")] string name,
         [Description("Absolute local file path to compare with the database module definition.")] string filePath,
+        [Description("Schema name, defaults to dbo.")] string schema = "dbo",
         [Description("Context lines around the changed block. Defaults to 5 and is capped.")] int? contextLines = null,
         [Description("Diff output mode: summary, compact, or full. Defaults to compact.")] string? diffMode = null,
         [Description("Maximum diff hunks to include. Defaults depend on diffMode and are capped.")] int? maxHunks = null,
         [Description("Maximum returned diff lines per side per hunk. Defaults depend on diffMode and are capped.")] int? maxDiffLinesPerSide = null,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
         return service.CompareModuleToFileAsync(
@@ -270,14 +332,15 @@ public static class SqlServerMcpTools
             diffMode,
             maxHunks,
             maxDiffLinesPerSide,
-            cancellationToken);
+            cancellationToken,
+            database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Auto-discover matching .sql files under a local repository/folder, then compare the best unambiguous candidate with a SQL Server module definition. Use when checking whether a repo SQL script has already been deployed to the target database.")]
     public static Task<CallToolResult> CompareModuleToRepo(
         SqlServerToolService service,
-        [Description("Schema name, usually dbo.")] string schema,
-        [Description("Module name.")] string name,
+        [Description("Module name (optionally schema-qualified, e.g. dbo.ProcName).")] string name,
+        [Description("Schema name, defaults to dbo.")] string schema = "dbo",
         [Description("Optional repository/folder root. Defaults to the MCP process current directory.")] string? root = null,
         [Description("Optional path glob patterns such as **/*.sql, procedures/*.sql, or *proc*.sql. Defaults to **/*.sql.")] string[]? patterns = null,
         [Description("Optional path glob patterns to exclude from candidate discovery, such as backup/** or domain2/**. Merged with compare.repoExcludePatterns from config.")] string[]? excludePatterns = null,
@@ -286,6 +349,7 @@ public static class SqlServerMcpTools
         [Description("Diff output mode: summary, compact, or full. Defaults to compact.")] string? diffMode = null,
         [Description("Maximum diff hunks to include. Defaults depend on diffMode and are capped.")] int? maxHunks = null,
         [Description("Maximum returned diff lines per side per hunk. Defaults depend on diffMode and are capped.")] int? maxDiffLinesPerSide = null,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
         return service.CompareModuleToRepoAsync(
@@ -299,18 +363,20 @@ public static class SqlServerMcpTools
             diffMode,
             maxHunks,
             maxDiffLinesPerSide,
-            cancellationToken);
+            cancellationToken,
+            database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Validate and compare an ordered deployment set of local SQL module files, returning exact/wrapper/format/comment/body changes plus target_missing and local_missing states independently per item.")]
     public static Task<CallToolResult> CompareModulesToFiles(
         SqlServerToolService service,
-        [Description("Modules in deployment order, each with schema, name, and absolute filePath.")] DeploymentModuleInput[] modules,
+        [Description("Modules in deployment order, each with name, absolute filePath, and optional schema (defaults to dbo).")] DeploymentModuleInput[] modules,
         [Description("Diff output mode: summary, compact, or full. Defaults to summary for batch use.")] string? diffMode = null,
         [Description("Return only body mismatches, missing targets/files, and errors. Equivalent wrapper/format/comment variants are omitted.")] bool onlyMismatches = false,
         [Description("Include nested comparison/diff details. Defaults to false for summary mode and true otherwise.")] bool? includeDiff = null,
         [Description("Approximate total response token budget. Matching rows are omitted before mismatches when the budget is reached.")] int? maxTotalTokens = null,
         [Description("Optional item fields to return. Supported values include deploymentOrder, schema, name, filePath, status, deploymentState, matched, staticValidationState, warnings, localSyntaxValid, referencedObjectsValid, staticValidationPassed, deploymentReady, readyToDeploy, readyToDeploySemantics, readyToDeployDeprecated, targetDriftDetected, deploymentRisk, comparison, and diff.")] string[]? fields = null,
+        [Description("Optional default target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
         return service.CompareModulesToFilesAsync(
@@ -320,19 +386,21 @@ public static class SqlServerMcpTools
             includeDiff,
             maxTotalTokens,
             fields,
-            cancellationToken);
+            cancellationToken,
+            database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Verify tables, SQL modules, and allow-listed configuration patch files as one deployment set. Returns deployed, not_deployed, partially_deployed, or definition_mismatch and defaults to differences only.")]
     public static Task<CallToolResult> VerifyDeploymentSet(
         SqlServerToolService service,
-        [Description("Optional tables, each with schema, name, and absolute CREATE TABLE script filePath.")] DeploymentTableInput[]? tables = null,
-        [Description("Optional SQL modules, each with schema, name, and absolute filePath.")] DeploymentModuleInput[]? modules = null,
+        [Description("Optional tables, each with name, absolute CREATE TABLE script filePath, and optional schema (defaults to dbo).")] DeploymentTableInput[]? tables = null,
+        [Description("Optional SQL modules, each with name, absolute filePath, and optional schema (defaults to dbo).")] DeploymentModuleInput[]? modules = null,
         [Description("Optional allow-listed configuration patch SQL files.")] DeploymentConfigPatchInput[]? configPatches = null,
         [Description("Return only items that are not fully deployed/equivalent. Defaults to true.")] bool onlyMismatches = true,
         [Description("Include module diff and table/config details. Defaults to false.")] bool includeDiff = false,
         [Description("Approximate total response token budget. Defaults to 4000 and is capped.")] int? maxTotalTokens = null,
         [Description("Optional per-item fields to return; identifiers, kind, deploymentState, staticValidationState, warnings, and summary remain available by default.")] string[]? fields = null,
+        [Description("Optional default target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
         return service.VerifyDeploymentSetAsync(
@@ -343,64 +411,70 @@ public static class SqlServerMcpTools
             includeDiff,
             maxTotalTokens,
             fields,
-            cancellationToken);
+            cancellationToken,
+            database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Analyze local temp table usage inside a stored procedure, function, trigger, or view definition, including CREATE TABLE, SELECT INTO, writes, reads, joins, and line numbers.")]
     public static Task<CallToolResult> AnalyzeModuleTempTables(
         SqlServerToolService service,
-        [Description("Schema name, usually dbo.")] string schema,
-        [Description("Module name.")] string name,
+        [Description("Module name (optionally schema-qualified, e.g. dbo.ProcName).")] string name,
+        [Description("Schema name, defaults to dbo.")] string schema = "dbo",
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.AnalyzeModuleTempTablesAsync(schema, name, cancellationToken);
+        return service.AnalyzeModuleTempTablesAsync(schema, name, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Return incoming and/or outgoing SQL Server dependencies for an object using sys.sql_expression_dependencies plus text-search fallback for incoming module references.")]
     public static Task<CallToolResult> GetDependencies(
         SqlServerToolService service,
-        [Description("Schema name, usually dbo.")] string schema,
-        [Description("Object name.")] string name,
+        [Description("Object name (optionally schema-qualified, e.g. dbo.ObjName).")] string name,
+        [Description("Schema name, defaults to dbo.")] string schema = "dbo",
         [Description("Dependency direction: incoming, outgoing, or both.")] string? direction = "both",
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.GetDependenciesAsync(schema, name, direction, cancellationToken);
+        return service.GetDependenciesAsync(schema, name, direction, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Find modules that call or reference a target object, separating confirmed sys.sql_expression_dependencies edges from static module matches and reporting caller transaction signals.")]
     public static Task<CallToolResult> GetCallers(
         SqlServerToolService service,
-        [Description("Target schema name.")] string schema,
-        [Description("Target object name.")] string name,
+        [Description("Target object name (optionally schema-qualified, e.g. dbo.ObjName).")] string name,
+        [Description("Target schema name, defaults to dbo.")] string schema = "dbo",
         [Description("Caller module types to include: view, procedure, function, trigger.")] string[]? objectTypes = null,
         [Description("Maximum caller matches to return.")] int? limit = null,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.GetCallersAsync(schema, name, objectTypes, limit, cancellationToken);
+        return service.GetCallersAsync(schema, name, objectTypes, limit, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Find objects called or referenced by a SQL module, separating confirmed dependencies, static procedure calls, and dynamic-SQL warnings.")]
     public static Task<CallToolResult> GetCallees(
         SqlServerToolService service,
-        [Description("Caller schema name.")] string schema,
-        [Description("Caller module name.")] string name,
+        [Description("Caller object name (optionally schema-qualified, e.g. dbo.ObjName).")] string name,
+        [Description("Caller schema name, defaults to dbo.")] string schema = "dbo",
         [Description("Maximum callee matches to return.")] int? limit = null,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.GetCalleesAsync(schema, name, limit, cancellationToken);
+        return service.GetCalleesAsync(schema, name, limit, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Build a bounded SQL dependency graph from confirmed sys.sql_expression_dependencies edges.")]
     public static Task<CallToolResult> GetDependencyGraph(
         SqlServerToolService service,
-        [Description("Root object schema.")] string schema,
-        [Description("Root object name.")] string name,
+        [Description("Root object name (optionally schema-qualified, e.g. dbo.ObjName).")] string name,
+        [Description("Root object schema, defaults to dbo.")] string schema = "dbo",
         [Description("Traversal direction: callers, callees, or both.")] string direction = "both",
         [Description("Maximum graph depth, from 1 to 8.")] int maxDepth = 3,
         [Description("Maximum graph edges to return.")] int? limit = null,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.GetDependencyGraphAsync(schema, name, direction, maxDepth, limit, cancellationToken);
+        return service.GetDependencyGraphAsync(schema, name, direction, maxDepth, limit, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Literal usage discovery for a table, column, procedure, function, or token. Returns confirmed dependencies and ranked identifier, dynamic-SQL, text, comment, or regex matches with source locations, context, confidence, and stable pagination.")]
@@ -412,9 +486,10 @@ public static class SqlServerMcpTools
         [Description("Match mode: exact_identifier, exact_text, contains, or regex. Omit for ranked matching that prioritizes confirmed dependencies and identifier matches.")] string? matchMode = null,
         [Description("Maximum matches to return on this page.")] int? limit = null,
         [Description("Opaque pagination cursor returned by a previous find_usage call.")] string? cursor = null,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.FindUsageAsync(name, schema, objectTypes, matchMode, limit, cursor, cancellationToken);
+        return service.FindUsageAsync(name, schema, objectTypes, matchMode, limit, cursor, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Search configured application/configuration text plus key/name/label metadata by keyword, prioritizing usable/enabled rows when available. Targets are allow-listed in sqlserver_mcp.json textSearch.targets.")]
@@ -426,9 +501,10 @@ public static class SqlServerMcpTools
         [Description("Include full configured search target metadata in the response. Defaults to false to keep results compact.")] bool includeTargets = false,
         [Description("When true, only return rows whose usable/enabled/active-style column is true. Targets without such a column ignore this filter.")] bool usableOnly = false,
         [Description("Opaque pagination cursor returned by a previous search_config_text call.")] string? cursor = null,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.SearchConfigTextAsync(keyword, profile, limit, includeTargets, usableOnly, cursor, cancellationToken);
+        return service.SearchConfigTextAsync(keyword, profile, limit, includeTargets, usableOnly, cursor, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Parse a local UI/configuration UPDATE patch and verify its current database state using only allow-listed textSearch targets and parameterized read-only lookups.")]
@@ -437,9 +513,10 @@ public static class SqlServerMcpTools
         [Description("Absolute local .sql patch file path.")] string filePath,
         [Description("Optional textSearch profile used to restrict allowed targets.")] string? profile = null,
         [Description("Include bounded current and expected text values. Defaults to hashes and lengths only.")] bool includeValues = false,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.VerifyConfigPatchFileAsync(filePath, profile, includeValues, cancellationToken);
+        return service.VerifyConfigPatchFileAsync(filePath, profile, includeValues, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Locate database and configured application consumers of a field, combining exact column discovery, module usage, and allow-listed page/low-code text search.")]
@@ -449,9 +526,10 @@ public static class SqlServerMcpTools
         [Description("Optional schema for module matching.")] string? schema = null,
         [Description("Optional configured text-search profile.")] string? profile = null,
         [Description("Maximum results per source.")] int? limit = null,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.FindFieldConsumersAsync(column, schema, profile, limit, cancellationToken);
+        return service.FindFieldConsumersAsync(column, schema, profile, limit, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Find configured pages or low-code entries that reference a table or view through allow-listed text-search targets.")]
@@ -460,9 +538,10 @@ public static class SqlServerMcpTools
         [Description("Table or view name, optionally schema-qualified.")] string name,
         [Description("Optional configured text-search profile.")] string? profile = null,
         [Description("Maximum configuration matches.")] int? limit = null,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.FindPageByTableAsync(name, profile, limit, cancellationToken);
+        return service.FindPageByTableAsync(name, profile, limit, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Find configured pages or low-code entries that reference a save procedure through allow-listed text-search targets.")]
@@ -471,9 +550,10 @@ public static class SqlServerMcpTools
         [Description("Save procedure name, optionally schema-qualified.")] string name,
         [Description("Optional configured text-search profile.")] string? profile = null,
         [Description("Maximum configuration matches.")] int? limit = null,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.FindPageBySaveProcedureAsync(name, profile, limit, cancellationToken);
+        return service.FindPageBySaveProcedureAsync(name, profile, limit, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Run one guarded read-only SELECT or WITH CTE query with optional named parameters. Use describe_query_result first when only result shape is needed.")]
@@ -483,9 +563,10 @@ public static class SqlServerMcpTools
         [Description("Optional named SQL parameters, for example { \"id\": 123, \"name\": \"abc\" }. Use @id and @name in SQL.")] Dictionary<string, object?>? parameters = null,
         [Description("Maximum rows to return; capped by server config.")] int? maxRows = null,
         [Description("Opaque pagination cursor returned by a previous run_readonly_query call. The query should have deterministic ORDER BY for stable pages.")] string? cursor = null,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.RunReadonlyQueryAsync(sql, parameters, maxRows, cursor, cancellationToken);
+        return service.RunReadonlyQueryAsync(sql, parameters, maxRows, cursor, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Run a guarded multi-statement diagnostic batch with local variables, local #temp INSERT/UPDATE/DELETE state, and multiple SELECT result sets. Permanent writes, uncertain statements, dynamic SQL, procedures, and explicit transactions are rejected; the enclosing transaction is always rolled back.")]
@@ -494,18 +575,20 @@ public static class SqlServerMcpTools
         [Description("Guarded diagnostic batch with at least one SELECT result set. Business-table writes, EXEC, dynamic SQL, DDL beyond local #temp creation, explicit transactions, sequence advancement, and cross-database violations are rejected.")] string sql,
         [Description("Optional named SQL parameters.")] Dictionary<string, object?>? parameters = null,
         [Description("Maximum rows from each result set.")] int? maxRows = null,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.RunReadonlyBatchAsync(sql, parameters, maxRows, cancellationToken);
+        return service.RunReadonlyBatchAsync(sql, parameters, maxRows, cancellationToken, database);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Read exactly one text or binary LOB selected by one guarded read-only query. Hashes the complete value and returns a bounded resumable chunk without MaxTextLength truncation. Optional bounded searchTerms scan the complete text value and return match contexts in one call; optional ReportString inspection validates Base64/GZip/UTF-8/XML bytes without reserialization.")]
+    [McpServerTool(ReadOnly = true), Description("Read exactly one text or binary LOB selected by one guarded read-only query. Hashes the complete value and returns a bounded resumable chunk without MaxTextLength truncation; check hasMore=false (nextCursor=null) for end-of-LOB (partial=true only indicates the returned chunk is a subset of the full value, including the final chunk when offset > 0). Optional offset jumps directly to a 0-based position; optional searchTerms scan the complete text value; optional ReportString inspection validates Base64/GZip/UTF-8/XML bytes.")]
     public static Task<CallToolResult> ReadLob(
         SqlServerToolService service,
         [Description("Single guarded SELECT that must return exactly one row and one LOB column.")] string sql,
         [Description("Optional named SQL parameters for the unique key predicate.")] Dictionary<string, object?>? parameters = null,
         [Description("Chunk size in characters for text or bytes for binary; capped by limits.maxLobChunkSize.")] int? chunkSize = null,
         [Description("Opaque cursor from the prior read_lob call. It binds SQL, parameters, kind, lengths, and an exact source identity (UTF-16LE code units for text, raw bytes for binary); source changes require restarting from the first chunk.")] string? cursor = null,
+        [Description("Optional 0-based start offset (UTF-16 characters for text LOBs, bytes for binary LOBs) for random-access slicing, e.g. jumping directly to CHARINDEX or searchTerms match positions. Mutually exclusive with cursor.")] long? offset = null,
         [Description("When true, treat the text value as Base64 + GZip + UTF-8 XML and return byte-preserving container metadata.")] bool inspectBase64GzipXml = false,
         [Description("Optional XML element local name that must occur exactly once.")] string? targetElementName = null,
         [Description("Optional attribute local name used with targetElementName.")] string? targetAttributeName = null,
@@ -513,6 +596,7 @@ public static class SqlServerMcpTools
         [Description("Optional literal terms to search across the complete text LOB using ordinal case-insensitive matching. Up to 10 distinct terms of at most 512 UTF-16 code units; whitespace is literal, null/empty entries ignored, counts non-overlapping per term. Unsupported for non-null binary LOBs; null values have no search result. Repeat on cursor calls to search the whole current value.")] string[]? searchTerms = null,
         [Description("UTF-16 context units before/after each match, default 160, clamped to 0..500. Original unredacted snippets have zero-based, end-exclusive offsets and a shared response byte budget.")] int? searchContextCharacters = null,
         [Description("Maximum returned matches per search term. Defaults to 10, clamped to 1..20; byte budget may return fewer contexts, with exact total counts and search.truncated=true.")] int? maxMatchesPerTerm = null,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
         return service.ReadLobAsync(
@@ -520,6 +604,7 @@ public static class SqlServerMcpTools
             parameters,
             chunkSize,
             cursor,
+            offset,
             inspectBase64GzipXml,
             targetElementName,
             targetAttributeName,
@@ -527,7 +612,8 @@ public static class SqlServerMcpTools
             searchTerms,
             searchContextCharacters,
             maxMatchesPerTerm,
-            cancellationToken);
+            cancellationToken,
+            database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Inspect a FastReport-style ReportString offline as Base64 + GZip + UTF-8 XML. Reports hashes, BOM, XML declaration, exact CRLF/LF/CR counts, Base64 canonical/whitespace properties, root, and optional target-node uniqueness; it does not run FastReport or claim rendering validation.")]
@@ -628,9 +714,10 @@ public static class SqlServerMcpTools
         [Description("Single read-only SELECT or WITH CTE query to describe.")] string sql,
         [Description("Optional named SQL parameters used to infer parameter definitions.")] Dictionary<string, object?>? parameters = null,
         [Description("Optional UI SQL template replacements such as { \"0\": \"1=1\" } for placeholders like {0}. Values are raw SQL fragments and the final SQL is still validated as read-only.")] Dictionary<string, object?>? templateValues = null,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.DescribeQueryResultAsync(sql, parameters, templateValues, cancellationToken);
+        return service.DescribeQueryResultAsync(sql, parameters, templateValues, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Return an actionable SQL Server estimated-plan summary without executing the target query; raw SHOWPLAN XML is optional.")]
@@ -638,27 +725,30 @@ public static class SqlServerMcpTools
         SqlServerToolService service,
         [Description("Single read-only SELECT or WITH CTE query to explain.")] string sql,
         [Description("Include raw SHOWPLAN XML. Defaults to false to keep the response compact.")] bool includeXml = false,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.ExplainQueryPlanAsync(sql, includeXml, cancellationToken);
+        return service.ExplainQueryPlanAsync(sql, includeXml, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Return only the compact estimated execution-plan summary for a guarded read-only SELECT or WITH CTE query.")]
     public static Task<CallToolResult> ExplainQueryPlanSummary(
         SqlServerToolService service,
         [Description("Single read-only SELECT or WITH CTE query to explain.")] string sql,
+        [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.ExplainQueryPlanSummaryAsync(sql, cancellationToken);
+        return service.ExplainQueryPlanSummaryAsync(sql, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Run independent metadata lookups in parallel with per-request parameters. Supported operations: resolve_object, describe_table, get_indexes, find_column, get_module_definition, compare_module_to_file, compare_table_to_file, and verify_config_patch_file.")]
     public static Task<CallToolResult> BatchMetadata(
         SqlServerToolService service,
         [Description("Independent metadata requests; each item returns its own success or error result.")] MetadataBatchRequest[] requests,
+        [Description("Optional default target database from allowedDatabases for items that do not specify database.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
-        return service.BatchMetadataAsync(requests, cancellationToken);
+        return service.BatchMetadataAsync(requests, cancellationToken, database);
     }
 
     [McpServerTool(ReadOnly = true), Description("Clear cached Credential Manager values, SQL connection pools, and metadata snapshots. The next DB request will reload them.")]
@@ -670,15 +760,20 @@ public static class SqlServerMcpTools
     }
 }
 
-public sealed record DeploymentModuleInput(string Schema, string Name, string FilePath);
-
-public sealed record DeploymentTableInput(
-    string Schema,
+public sealed record DeploymentModuleInput(
     string Name,
     string FilePath,
-    bool IncludeDescriptions = false);
+    string Schema = "dbo",
+    string? Database = null);
 
-public sealed record DeploymentConfigPatchInput(string FilePath, string? Profile = null);
+public sealed record DeploymentTableInput(
+    string Name,
+    string FilePath,
+    string Schema = "dbo",
+    bool IncludeDescriptions = false,
+    string? Database = null);
+
+public sealed record DeploymentConfigPatchInput(string FilePath, string? Profile = null, string? Database = null);
 
 public sealed record GuardedReportPatchTarget(
     string Schema,
@@ -724,4 +819,5 @@ public sealed record MetadataBatchRequest(
     int? MaxDiffLinesPerSide = null,
     bool? IncludeDetails = null,
     int? MaxTotalTokens = null,
-    string[]? Fields = null);
+    string[]? Fields = null,
+    string? Database = null);

@@ -1,4 +1,5 @@
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Infrastructure;
 
 namespace SqlServerMcp.Tests;
 
@@ -58,5 +59,54 @@ public sealed class OptionsDefaultsTests
 
         Assert.Equal(512, options.MaxLobMb);
         Assert.Equal(1_048_576, options.MaxLobChunkSize);
+    }
+
+    [Fact]
+    public void DeploymentOptions_AreDisabledByDefaultAndEnforceDatabaseWhitelist()
+    {
+        var defaults = new DeploymentOptions();
+        Assert.False(defaults.AllowModuleDeployment);
+        Assert.False(defaults.AllowAdditiveTableDdl);
+        Assert.Empty(defaults.WritableDatabases);
+        Assert.False(defaults.IsEnabled);
+
+        var options = new SqlServerMcpOptions
+        {
+            Server = "localhost,1433",
+            Database = "AppDb_Dev",
+            AllowedDatabases = ["AppDb_Dev", "AppDb_Archive", "AppDb_Test"],
+            CredentialTarget = "sqlserver-mcp/AppDb_Dev",
+            Deployment = new DeploymentOptions
+            {
+                AllowModuleDeployment = true,
+                WritableDatabases = ["[AppDb_Dev]", "AppDb_Test"]
+            }
+        };
+        options.Deployment.NormalizeAndValidate(Path.GetTempPath(), options.GetEffectiveAllowedDatabases(), false);
+
+        Assert.Equal("AppDb_Dev", options.ResolveWritableDatabase("AppDb_Dev"));
+        Assert.Equal("AppDb_Test", options.ResolveWritableDatabase("[appdb_test]"));
+        var exSnap = Assert.Throws<SqlMcpException>(() => options.ResolveWritableDatabase("AppDb_Archive"));
+        Assert.Equal(ErrorCodes.DeploymentNotAllowed, exSnap.ErrorCode);
+        Assert.Throws<SqlMcpException>(() => options.ResolveWritableDatabase(null));
+    }
+
+    [Fact]
+    public void ResponseOptions_DefaultToContentJsonAndRejectUnknownFormats()
+    {
+        var defaults = new ResponseOptions();
+        Assert.Equal(ResponseOptions.ContentJson, defaults.Format);
+
+        var dual = new ResponseOptions { Format = " DUAL " };
+        dual.Normalize();
+        Assert.Equal(ResponseOptions.Dual, dual.Format);
+
+        var structured = new ResponseOptions { Format = "Structured_Only" };
+        structured.Normalize();
+        Assert.Equal(ResponseOptions.StructuredOnly, structured.Format);
+
+        var invalid = new ResponseOptions { Format = "xml" };
+        var ex = Assert.Throws<SqlMcpException>(() => invalid.Normalize());
+        Assert.Equal(ErrorCodes.ConfigInvalid, ex.ErrorCode);
     }
 }

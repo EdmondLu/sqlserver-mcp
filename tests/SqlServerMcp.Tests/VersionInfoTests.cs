@@ -11,7 +11,7 @@ public sealed class VersionInfoTests
 
         Assert.NotNull(expected);
         Assert.Equal(expected, SqlMetadataService.GetServerVersion());
-        Assert.Equal("2.5.0.0", expected);
+        Assert.Equal("2.6.0.0", expected);
         Assert.Matches(@"^\d+\.\d+\.\d+\.\d+$", SqlMetadataService.GetServerVersion());
     }
 }

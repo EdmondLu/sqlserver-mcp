@@ -1,6 +1,7 @@
 {
   "server": "localhost,1433",
   "database": "SampleDb",
+  "allowedDatabases": ["SampleDb"],
   "credentialTarget": "sqlserver-mcp/SampleDb",
   "limits": {
     "defaultLimit": 50,
@@ -54,5 +55,15 @@
     "encrypt": true,
     "trustServerCertificate": false,
     "applicationIntent": "ReadOnly"
+  },
+  "response": {
+    "format": "content_json"
+  },
+  "deployment": {
+    "allowModuleDeployment": false,
+    "allowAdditiveTableDdl": false,
+    "writableDatabases": [],
+    "allowedSchemas": ["dbo"],
+    "backupDirectory": "logs/module-backups"
   }
 }
