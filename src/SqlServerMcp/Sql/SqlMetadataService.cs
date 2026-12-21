@@ -6,6 +6,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using Microsoft.Data.SqlClient;
@@ -553,86 +554,147 @@ public sealed partial class SqlMetadataService
         }
     }
 
-    public async Task<object> FindObjectsAsync(
-        string keyword,
-        string[]? objectTypes,
-        int? limit,
-        string? cursor,
-        CancellationToken cancellationToken)
+    private const int FindObjectsScanLimit = 20_000;
+
+    internal sealed record FindObjectsQuery(
+        string Sql, List<SqlParameter> Parameters, string? Keyword, string[]? ObjectTypes,
+        string? ModifiedSince, string SortBy, string Fingerprint);
+
+    internal static FindObjectsQuery BuildFindObjectsQuery(
+        string? keyword, string[]? objectTypes, string? modifiedSince, string? sortBy)
     {
-        var terms = SplitKeyword(keyword);
-        if (terms.Count == 0)
+        keyword = string.IsNullOrWhiteSpace(keyword) ? null : keyword.Trim();
+        modifiedSince = string.IsNullOrWhiteSpace(modifiedSince) ? null : modifiedSince.Trim();
+        if (keyword is null && modifiedSince is null)
         {
-            throw new SqlMcpException(ErrorCodes.ConfigInvalid, "keyword is required.");
+            throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Either 'keyword' or 'modifiedSince' is required.");
         }
 
-        var objectTypeCodes = ObjectTypeMapper.MapObjectTypes(objectTypes);
-        var effectiveLimit = _options.Limits.ClampRows(limit);
-        var fingerprint = ComputeSha256Hex($"find_objects\n{keyword}\n{string.Join(",", objectTypeCodes)}");
-        var offset = DecodeCursor(cursor, fingerprint);
-        var rowLimit = Math.Min((offset + effectiveLimit + 1) * 20, 20_000);
-        var parameters = new List<SqlParameter>
+        sortBy = sortBy?.Trim().ToLowerInvariant() switch
         {
-            new("@rowLimit", SqlDbType.Int) { Value = rowLimit }
+            null or "relevance" => keyword is null ? "modify_date" : "relevance",
+            "modify_date" => "modify_date",
+            "name" => "name",
+            _ => throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Invalid sortBy.", sortBy,
+                "Use relevance, modify_date, or name.")
+        };
+        var orderBy = sortBy switch
+        {
+            "modify_date" => "modify_date DESC, schema_name, object_name",
+            "name" => "schema_name, object_name",
+            _ => "matched_object_name DESC, matched_schema_name DESC, matched_description DESC, object_name, schema_name"
         };
 
-        var typePredicates = BuildInPredicate("O.type", "type", objectTypeCodes, parameters);
-        var termPredicates = new List<string>();
-
-        for (var i = 0; i < terms.Count; i++)
+        var objectTypeCodes = ObjectTypeMapper.MapObjectTypes(objectTypes);
+        var fingerprint = ComputeSha256Hex(JsonSerializer.Serialize(new
         {
-            var parameterName = $"@term{i}";
-            parameters.Add(new SqlParameter(parameterName, SqlDbType.NVarChar, 4000) { Value = $"%{terms[i]}%" });
-            termPredicates.Add($"""
-                                O.name LIKE {parameterName}
-                                OR S.name LIKE {parameterName}
-                                OR CONVERT(NVARCHAR(4000), OEP.value) LIKE {parameterName}
-                                OR C.name LIKE {parameterName}
-                                OR CONVERT(NVARCHAR(4000), CEP.value) LIKE {parameterName}
-                                """);
+            tool = "find_objects",
+            keyword,
+            objectTypeCodes,
+            modifiedSince,
+            sortBy
+        }));
+        var parameters = new List<SqlParameter>();
+        var typePredicates = BuildInPredicate("O.type", "type", objectTypeCodes, parameters);
+        var dateFilter = string.Empty;
+        if (modifiedSince is not null)
+        {
+            string[] formats = ["yyyy-MM-dd", "yyyy-MM-dd'T'HH:mmK", "yyyy-MM-dd'T'HH:mm:ssK", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFK"];
+            if (!DateTimeOffset.TryParseExact(modifiedSince, formats, CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal, out var since))
+            {
+                throw new SqlMcpException(ErrorCodes.ConfigInvalid, "modifiedSince must be an ISO 8601 date or timestamp.");
+            }
+
+            // sys.objects stores server-local time. Only convert inputs that specify an offset.
+            if (modifiedSince.EndsWith('Z') || modifiedSince.AsSpan(10).ContainsAny('+', '-'))
+            {
+                parameters.Add(new("@modifiedSince", SqlDbType.DateTimeOffset) { Value = since });
+                dateFilter = "AND O.modify_date >= CONVERT(datetime2, SWITCHOFFSET(@modifiedSince, DATEPART(TZOFFSET, SYSDATETIMEOFFSET())))";
+            }
+            else
+            {
+                parameters.Add(new("@modifiedSince", SqlDbType.DateTime2) { Value = since.DateTime });
+                dateFilter = "AND O.modify_date >= @modifiedSince";
+            }
         }
 
-        var sql = $"""
-                   SELECT TOP (@rowLimit)
-                       object_id=O.object_id,
-                       schema_name=S.name,
-                       object_name=O.name,
-                       object_type=O.type,
-                       object_type_desc=O.type_desc,
-                       description=CONVERT(NVARCHAR(4000), OEP.value),
-                       column_name=C.name,
-                       column_description=CONVERT(NVARCHAR(4000), CEP.value),
-                       matched_object_name=CASE WHEN ({BuildLikeAny("O.name", terms.Count)}) THEN 1 ELSE 0 END,
-                       matched_schema_name=CASE WHEN ({BuildLikeAny("S.name", terms.Count)}) THEN 1 ELSE 0 END,
-                       matched_description=CASE WHEN ({BuildLikeAny("CONVERT(NVARCHAR(4000), OEP.value)", terms.Count)}) THEN 1 ELSE 0 END,
-                       matched_column_name=CASE WHEN ({BuildLikeAny("C.name", terms.Count)}) THEN 1 ELSE 0 END,
-                       matched_column_description=CASE WHEN ({BuildLikeAny("CONVERT(NVARCHAR(4000), CEP.value)", terms.Count)}) THEN 1 ELSE 0 END
-                   FROM sys.objects O
-                   INNER JOIN sys.schemas S ON S.schema_id=O.schema_id
-                   LEFT JOIN sys.extended_properties OEP ON OEP.class=1
-                       AND OEP.major_id=O.object_id
-                       AND OEP.minor_id=0
-                       AND OEP.name=N'MS_Description'
-                   LEFT JOIN sys.columns C ON C.object_id=O.object_id
-                   LEFT JOIN sys.extended_properties CEP ON CEP.class=1
-                       AND CEP.major_id=C.object_id
-                       AND CEP.minor_id=C.column_id
-                       AND CEP.name=N'MS_Description'
-                   WHERE O.is_ms_shipped=0
-                       AND {typePredicates}
-                       AND ({string.Join(" OR ", termPredicates.Select(p => $"({p})"))})
-                   ORDER BY O.name, C.column_id;
-                   """;
+        var terms = SplitKeyword(keyword ?? string.Empty);
+        for (var i = 0; i < terms.Count; i++)
+        {
+            parameters.Add(new($"@term{i}", SqlDbType.NVarChar, 4000) { Value = $"%{terms[i]}%" });
+        }
 
-        var rows = await QueryAsync(sql, parameters, reader => new ObjectMatchRow(
+        string Match(string expression) => terms.Count == 0 ? "1=0" : BuildLikeAny(expression, terms.Count);
+        var matches = terms.Count == 0 ? "1=1"
+            : "matched_object_name=1 OR matched_schema_name=1 OR matched_description=1 OR column_name IS NOT NULL";
+
+        // Rank objects, not joined column rows. Only matching columns need to travel with each object.
+        var sql = $"""
+                   WITH candidates AS (
+                       SELECT O.object_id, schema_name=S.name, object_name=O.name,
+                           object_type=O.type, object_type_desc=O.type_desc,
+                           parent_object=CASE WHEN O.type=N'TR' THEN OBJECT_NAME(O.parent_object_id) END,
+                           O.create_date, O.modify_date,
+                           description=CONVERT(NVARCHAR(4000), OEP.value),
+                           matched_object_name=CASE WHEN ({Match("O.name")}) THEN 1 ELSE 0 END,
+                           matched_schema_name=CASE WHEN ({Match("S.name")}) THEN 1 ELSE 0 END,
+                           matched_description=CASE WHEN ({Match("CONVERT(NVARCHAR(4000), OEP.value)")}) THEN 1 ELSE 0 END,
+                           M.column_id, M.column_name,
+                           matched_column_name=ISNULL(M.matched_column_name, 0),
+                           matched_column_description=ISNULL(M.matched_column_description, 0)
+                       FROM sys.objects O
+                       INNER JOIN sys.schemas S ON S.schema_id=O.schema_id
+                       LEFT JOIN sys.extended_properties OEP ON OEP.class=1
+                           AND OEP.major_id=O.object_id AND OEP.minor_id=0 AND OEP.name=N'MS_Description'
+                       OUTER APPLY (
+                           SELECT C.column_id, column_name=C.name,
+                               matched_column_name=CASE WHEN ({Match("C.name")}) THEN 1 ELSE 0 END,
+                               matched_column_description=CASE WHEN ({Match("CONVERT(NVARCHAR(4000), CEP.value)")}) THEN 1 ELSE 0 END
+                           FROM sys.columns C
+                           LEFT JOIN sys.extended_properties CEP ON CEP.class=1
+                               AND CEP.major_id=C.object_id AND CEP.minor_id=C.column_id AND CEP.name=N'MS_Description'
+                           WHERE C.object_id=O.object_id
+                               AND ({Match("C.name")} OR {Match("CONVERT(NVARCHAR(4000), CEP.value)")})
+                       ) M
+                       WHERE O.is_ms_shipped=0 AND {typePredicates} {dateFilter}
+                   ), ranked AS (
+                       SELECT *, object_rank=DENSE_RANK() OVER (ORDER BY {orderBy}, object_id)
+                       FROM candidates WHERE {matches}
+                   )
+                   SELECT TOP ({FindObjectsScanLimit + 1}) * FROM ranked
+                   WHERE object_rank > @offset AND object_rank <= @lastRank
+                   ORDER BY object_rank, column_id;
+                   """;
+        return new(sql, parameters, keyword, objectTypes, modifiedSince, sortBy, fingerprint);
+    }
+
+    public async Task<object> FindObjectsAsync(
+        string? keyword = null,
+        string[]? objectTypes = null,
+        int? limit = null,
+        string? cursor = null,
+        CancellationToken cancellationToken = default,
+        string? modifiedSince = null,
+        string? sortBy = null)
+    {
+        var query = BuildFindObjectsQuery(keyword, objectTypes, modifiedSince, sortBy);
+        var effectiveLimit = _options.Limits.ClampRows(limit);
+        var offset = DecodeCursor(cursor, query.Fingerprint);
+        query.Parameters.Add(new("@offset", SqlDbType.Int) { Value = offset });
+        query.Parameters.Add(new("@lastRank", SqlDbType.BigInt) { Value = (long)offset + effectiveLimit + 1 });
+
+        var rows = await QueryAsync(query.Sql, query.Parameters, reader => new ObjectMatchRow(
             reader.GetInt32("object_id"),
             reader.GetString("schema_name"),
             reader.GetString("object_name"),
             reader.GetString("object_type"),
             reader.GetString("object_type_desc"),
             reader.GetNullableString("description"),
+            reader.GetNullableString("parent_object"),
+            reader.GetDateTime("create_date"),
+            reader.GetDateTime("modify_date"),
             reader.GetNullableString("column_name"),
-            reader.GetNullableString("column_description"),
             reader.GetBooleanFromInt("matched_object_name"),
             reader.GetBooleanFromInt("matched_schema_name"),
             reader.GetBooleanFromInt("matched_description"),
@@ -640,7 +702,14 @@ public sealed partial class SqlMetadataService
             reader.GetBooleanFromInt("matched_column_description")),
             cancellationToken);
 
-        var groupedItems = rows
+        return BuildFindObjectsPage(rows, query, effectiveLimit, cursor, offset);
+    }
+
+    internal object BuildFindObjectsPage(
+        IReadOnlyList<ObjectMatchRow> rows, FindObjectsQuery query, int effectiveLimit, string? cursor, int offset)
+    {
+        var scanTruncated = rows.Count > FindObjectsScanLimit;
+        var groupedItems = rows.Take(FindObjectsScanLimit)
             .GroupBy(row => row.ObjectId)
             .Select(group =>
             {
@@ -668,21 +737,25 @@ public sealed partial class SqlMetadataService
                     type = ObjectTypeMapper.ToPublicType(first.ObjectType),
                     typeDesc = first.ObjectTypeDesc,
                     description = first.Description,
+                    parentObject = first.ParentObject,
+                    createDate = first.CreateDate,
+                    modifyDate = first.ModifyDate,
                     matchedBy = matchedBy.ToArray(),
                     matchedColumns = matchedColumns.ToArray()
                 };
             })
             .ToArray();
-        var items = groupedItems.Skip(offset).Take(effectiveLimit).ToArray();
-        var nextOffset = offset + items.Length;
-        var scanTruncated = rows.Count >= rowLimit && rowLimit >= 20_000;
-        var hasMore = nextOffset < groupedItems.Length
-                      || (items.Length > 0 && rows.Count >= rowLimit && rowLimit < 20_000);
-        var nextCursor = hasMore ? EncodeCursor(nextOffset, fingerprint) : null;
 
-        var hint = hasMore
-            ? "Use nextRequest.cursor for the next page, or narrow keyword/objectTypes."
-            : null;
+        // Defer a potentially incomplete group, except when one very wide object fills the entire scan.
+        var completeGroups = scanTruncated ? Math.Max(1, groupedItems.Length - 1) : groupedItems.Length;
+        var items = groupedItems.Take(Math.Min(effectiveLimit, completeGroups)).ToArray();
+        var nextOffset = offset + items.Length;
+        var hasMore = scanTruncated || items.Length < groupedItems.Length;
+        var nextCursor = hasMore ? EncodeCursor(nextOffset, query.Fingerprint) : null;
+
+        var hint = scanTruncated && groupedItems.Length == 1
+            ? "Column matches exceeded the scan limit. Narrow keyword or use nextRequest.cursor for subsequent objects."
+            : hasMore ? "Use nextRequest.cursor for the next page, or narrow keyword/objectTypes." : null;
 
         return new
         {
@@ -696,7 +769,7 @@ public sealed partial class SqlMetadataService
             truncated = hasMore,
             resultInfo = BuildResultInfo(items.Length, effectiveLimit, hasMore, hint, hasMore ? "page" : null),
             nextRequest = hasMore
-                ? new { keyword, objectTypes, limit = effectiveLimit, cursor = nextCursor }
+                ? new { query.Keyword, query.ObjectTypes, query.ModifiedSince, query.SortBy, limit = effectiveLimit, cursor = nextCursor }
                 : null,
             hint
         };
@@ -1639,7 +1712,9 @@ public sealed partial class SqlMetadataService
         bool? includeForeignKeys,
         bool? includeDefaults,
         bool? includeDescriptions,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? columnPattern = null,
+        bool? includeTriggers = null)
     {
         var preset = BuildDescribeTablePreset(mode);
         var effectiveIncludeIndexes = includeIndexes ?? preset.IncludeIndexes;
@@ -1647,15 +1722,13 @@ public sealed partial class SqlMetadataService
         var effectiveIncludeForeignKeys = includeForeignKeys ?? preset.IncludeForeignKeys;
         var effectiveIncludeDefaults = includeDefaults ?? preset.IncludeDefaults;
         var effectiveIncludeDescriptions = includeDescriptions ?? preset.IncludeDescriptions;
+        var effectiveIncludeTriggers = includeTriggers ?? preset.IncludeTriggers;
         var resolution = await GetStructureObjectAsync(schema, name, cancellationToken);
         var dbObject = resolution.Object;
-        var columns = await GetColumnsAsync(
-            dbObject.ObjectId,
-            effectiveIncludeDefaults,
-            effectiveIncludeDescriptions,
-            selectedColumns,
-            cancellationToken);
-        var columnSelection = BuildDescribeColumnSelection(selectedColumns, columns);
+        var rows = await LoadColumnsAsync(dbObject.ObjectId, cancellationToken);
+        var (columns, columnSelection) = FormatDescribeColumns(
+            rows, preset.Mode == "compact", effectiveIncludeDefaults, effectiveIncludeDescriptions,
+            selectedColumns, columnPattern);
 
         return new
         {
@@ -1672,13 +1745,17 @@ public sealed partial class SqlMetadataService
                 constraints = effectiveIncludeConstraints,
                 foreignKeys = effectiveIncludeForeignKeys,
                 defaults = effectiveIncludeDefaults,
-                descriptions = effectiveIncludeDescriptions
+                descriptions = effectiveIncludeDescriptions,
+                triggers = effectiveIncludeTriggers
             },
+            columnCount = columns.Length,
+            totalColumnCount = columnSelection is null ? (int?)null : rows.Count,
             columnSelection,
             columns,
             indexes = effectiveIncludeIndexes ? await GetIndexesCoreAsync(dbObject.ObjectId, cancellationToken) : null,
             constraints = effectiveIncludeConstraints ? await GetConstraintsCoreAsync(dbObject.ObjectId, cancellationToken) : null,
-            foreignKeys = effectiveIncludeForeignKeys ? await GetForeignKeysCoreAsync(dbObject.ObjectId, cancellationToken) : null
+            foreignKeys = effectiveIncludeForeignKeys ? await GetForeignKeysCoreAsync(dbObject.ObjectId, cancellationToken) : null,
+            triggers = effectiveIncludeTriggers ? await GetTriggersCoreAsync(dbObject.ObjectId, cancellationToken) : null
         };
     }
 
@@ -2143,10 +2220,24 @@ public sealed partial class SqlMetadataService
         int? occurrence,
         bool collapseOverlaps,
         bool includeLineNumbers,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool outline = false)
     {
+        if (outline && (keyword is not null || keywords is not null || startLine.HasValue || endLine.HasValue))
+        {
+            throw new SqlMcpException(ErrorCodes.ConfigInvalid,
+                "outline=true cannot be combined with keyword/keywords/startLine/endLine.");
+        }
+
         var module = await GetModuleDefinitionCoreAsync(schema, name, cancellationToken);
         var definition = module.Definition;
+        if (outline)
+        {
+            var summary = BuildModuleOutline(module);
+            EnsureQueryResultBudget(summary, "Use startLine/endLine to retrieve a smaller section.");
+            return summary;
+        }
+
         var slice = BuildModuleDefinitionSlice(
             definition,
             keyword,
@@ -2225,6 +2316,126 @@ public sealed partial class SqlMetadataService
             result,
             "Use keyword/keywords or startLine/endLine to slice large module definitions within maxResultMb.");
         return result;
+    }
+
+    internal static object BuildModuleOutline(ModuleDefinitionInfo module)
+    {
+        var definition = module.Definition;
+        var lines = SplitDefinitionLines(definition);
+        var lineCount = lines.Length;
+        var visitor = new ModuleOutlineVisitor(definition);
+        var parser = new TSql160Parser(initialQuotedIdentifiers: true);
+        var tokens = parser.GetTokenStream(new StringReader(definition), out var lexicalErrors);
+        if (lexicalErrors.Count == 0)
+        {
+            var fragment = parser.Parse(tokens, out var errors);
+            if (errors.Count == 0)
+            {
+                fragment.Accept(visitor);
+            }
+        }
+
+        // Scan comments independently so unsupported syntax does not hide navigation hints.
+        var commentLines = tokens.Where(t => t.TokenType == TSqlTokenType.SingleLineComment)
+            .Select(t => t.Line).ToHashSet();
+        var sectionComments = lines
+            .Select((line, index) => new { line = index + 1, text = line.Trim() })
+            .Where(item => (lexicalErrors.Count > 0 || commentLines.Contains(item.line))
+                && IsModuleSectionComment(item.text, lines[item.line - 1].StartsWith("--", StringComparison.Ordinal)))
+            .Take(40)
+            .Select(item => new { item.line, text = item.text[..Math.Min(120, item.text.Length)] })
+            .ToArray();
+
+        return new
+        {
+            module.Schema,
+            module.Name,
+            module.Type,
+            module.TypeDesc,
+            module.CreateDate,
+            module.ModifyDate,
+            definition = (string?)null,
+            slices = (object?)null,
+            lines = (object?)null,
+            definitionLength = definition.Length,
+            definitionSha256 = ComputeSha256Hex(definition),
+            lineCount,
+            selection = new { mode = "outline", lineCount, includeLineNumbers = false },
+            outline = new
+            {
+                parameters = visitor.Parameters,
+                tempTables = visitor.TempTables.OrderBy(t => t.Line)
+                    .DistinctBy(t => t.Name, StringComparer.OrdinalIgnoreCase).Take(50).ToArray(),
+                tableVariables = visitor.TableVariables.Take(50).ToArray(),
+                ctes = visitor.Ctes.Take(50).ToArray(),
+                calledProcedures = visitor.CalledProcedures.Take(60).ToArray(),
+                sectionComments
+            }
+        };
+    }
+
+    private static bool IsModuleSectionComment(string text, bool topLevel)
+    {
+        if (!text.StartsWith("--", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return (topLevel && text.Count(char.IsLetterOrDigit) >= 6)
+            || Regex.IsMatch(text, @"===|---|###|\d+\.|[一二三四五六七八九十]+、|\bStep",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+    }
+
+    private sealed record OutlineReference(string Name, int Line);
+    private sealed record OutlineTempTable(string Name, string Kind, int Line);
+
+    private sealed class ModuleOutlineVisitor(string definition) : TSqlFragmentVisitor
+    {
+        public List<object> Parameters { get; } = [];
+        public List<OutlineTempTable> TempTables { get; } = [];
+        public List<OutlineReference> TableVariables { get; } = [];
+        public List<OutlineReference> Ctes { get; } = [];
+        public List<OutlineReference> CalledProcedures { get; } = [];
+
+        public override void Visit(ProcedureParameter node)
+        {
+            Parameters.Add(new
+            {
+                name = node.VariableName.Value,
+                dataType = definition.Substring(node.DataType.StartOffset, node.DataType.FragmentLength),
+                hasDefault = node.Value is not null,
+                isOutput = node.Modifier == Microsoft.SqlServer.TransactSql.ScriptDom.ParameterModifier.Output,
+                line = node.StartLine
+            });
+        }
+
+        public override void Visit(CreateTableStatement node) =>
+            AddTempTable(node.SchemaObjectName, "create_table");
+
+        public override void Visit(SelectStatement node) =>
+            AddTempTable(node.Into, "select_into");
+
+        private void AddTempTable(SchemaObjectName? target, string kind)
+        {
+            if (target?.BaseIdentifier.Value is { } name && name.StartsWith('#'))
+            {
+                TempTables.Add(new(name, kind, target.StartLine));
+            }
+        }
+
+        public override void Visit(DeclareTableVariableStatement node) =>
+            TableVariables.Add(new(node.Body.VariableName.Value, node.StartLine));
+
+        public override void Visit(CommonTableExpression node) =>
+            Ctes.Add(new(node.ExpressionName.Value, node.StartLine));
+
+        public override void Visit(ExecutableProcedureReference node)
+        {
+            if (node.ProcedureReference?.ProcedureReference?.Name is { } name)
+            {
+                CalledProcedures.Add(new(string.Join(".", name.Identifiers.Select(id => id.Value)), node.StartLine));
+            }
+        }
     }
 
     public async Task<object> ValidateTsqlFileAsync(
@@ -5831,7 +6042,9 @@ public sealed partial class SqlMetadataService
                     request.IncludeForeignKeys,
                     request.IncludeDefaults,
                     request.IncludeDescriptions,
-                    cancellationToken),
+                    cancellationToken,
+                    request.ColumnPattern,
+                    request.IncludeTriggers),
                 "get_indexes" => await GetIndexesAsync(
                     resolvedSchema ?? "dbo",
                     RequireBatchValue(resolvedName, "name", operation),
@@ -5856,7 +6069,8 @@ public sealed partial class SqlMetadataService
                     request.Occurrence,
                     request.CollapseOverlaps ?? true,
                     request.IncludeLineNumbers ?? false,
-                    cancellationToken),
+                    cancellationToken,
+                    request.Outline),
                 "compare_module_to_file" => await CompareModuleToFileAsync(
                     resolvedSchema ?? "dbo",
                     RequireBatchValue(resolvedName, "name", operation),
@@ -7357,17 +7571,13 @@ public sealed partial class SqlMetadataService
             dbObject.Description);
     }
 
-    private Task<object[]> GetColumnsAsync(int objectId, CancellationToken cancellationToken)
+    private async Task<object[]> GetColumnsAsync(int objectId, CancellationToken cancellationToken)
     {
-        return GetColumnsAsync(objectId, true, true, null, cancellationToken);
+        var rows = await LoadColumnsAsync(objectId, cancellationToken);
+        return FormatStructuredColumns(rows, true, true);
     }
 
-    private async Task<object[]> GetColumnsAsync(
-        int objectId,
-        bool includeDefaults,
-        bool includeDescriptions,
-        string[]? selectedColumns,
-        CancellationToken cancellationToken)
+    private async Task<List<ColumnInfo>> LoadColumnsAsync(int objectId, CancellationToken cancellationToken)
     {
         const string sql = """
                            SELECT
@@ -7400,7 +7610,7 @@ public sealed partial class SqlMetadataService
                            ORDER BY C.column_id;
                            """;
 
-        var rows = await QueryAsync(
+        return await QueryAsync(
             sql,
             [new("@objectId", SqlDbType.Int) { Value = objectId }],
             reader => new ColumnInfo(
@@ -7419,13 +7629,90 @@ public sealed partial class SqlMetadataService
                 reader.GetNullableString("default_definition"),
                 reader.GetNullableString("description")),
             cancellationToken);
+    }
 
-        var filter = selectedColumns?
-            .Where(column => !string.IsNullOrWhiteSpace(column))
-            .Select(column => column.Trim())
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+    internal static (object[] Columns, DescribeColumnSelection? Selection) FormatDescribeColumns(
+        IReadOnlyList<ColumnInfo> rows,
+        bool compact,
+        bool includeDefaults,
+        bool includeDescriptions,
+        string[]? selectedColumns,
+        string? columnPattern)
+    {
+        var filter = NormalizeSelectedColumns(selectedColumns).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var pattern = string.IsNullOrWhiteSpace(columnPattern) ? null : columnPattern.Trim();
+        var parts = pattern?.Split(['*', '%']);
+        var matches = rows
+            .Where(row => (filter.Count == 0 || filter.Contains(row.Name))
+                && (parts is null || MatchesColumnPattern(row.Name, parts)))
+            .ToArray();
+        var selection = BuildDescribeColumnSelection(selectedColumns, matches, pattern);
+        object[] columns = compact
+            ? matches.Select(row => FormatCompactColumn(row, includeDefaults, includeDescriptions)).ToArray()
+            : FormatStructuredColumns(matches, includeDefaults, includeDescriptions);
+        return (columns, selection);
+    }
+
+    private static bool MatchesColumnPattern(string name, string[] parts)
+    {
+        const StringComparison comparison = StringComparison.OrdinalIgnoreCase;
+        if (parts.Length == 1)
+        {
+            return name.Contains(parts[0], comparison);
+        }
+
+        // Only * and % are wildcards. Anchor the two ends and match literal segments in order.
+        if (!name.StartsWith(parts[0], comparison) || !name.EndsWith(parts[^1], comparison))
+        {
+            return false;
+        }
+
+        var position = parts[0].Length;
+        for (var i = 1; i < parts.Length - 1; i++)
+        {
+            var index = name.IndexOf(parts[i], position, comparison);
+            if (index < 0)
+            {
+                return false;
+            }
+
+            position = index + parts[i].Length;
+        }
+
+        return position <= name.Length - parts[^1].Length;
+    }
+
+    internal static string FormatCompactColumn(ColumnInfo row, bool includeDefaults, bool includeDescriptions)
+    {
+        var type = row.DataType.ToLowerInvariant() switch
+        {
+            "nvarchar" or "varchar" or "nchar" or "char" =>
+                $"{row.DataType}({(row.MaxLengthCharacters == -1 ? "max" : row.MaxLengthCharacters)})",
+            "varbinary" or "binary" => $"{row.DataType}({(row.MaxLengthBytes == -1 ? "max" : row.MaxLengthBytes)})",
+            "decimal" or "numeric" => $"{row.DataType}({row.Precision},{row.Scale})",
+            "time" or "datetime2" or "datetimeoffset" => $"{row.DataType}({row.Scale})",
+            "float" when row.Precision != 53 => $"float({row.Precision})",
+            _ => row.DataType
+        };
+        var text = $"{row.Name}: {type} {(row.Nullable ? "NULL" : "NOT NULL")}";
+        if (row.Identity) text += " IDENTITY";
+        if (row.Computed) text += " COMPUTED";
+        if (includeDefaults && !string.IsNullOrWhiteSpace(row.DefaultDefinition))
+        {
+            text += $" DEFAULT {row.DefaultDefinition.Trim()}";
+        }
+
+        if (includeDescriptions && !string.IsNullOrWhiteSpace(row.Description))
+        {
+            text += $" -- {row.Description.Trim()}";
+        }
+
+        return text;
+    }
+
+    private static object[] FormatStructuredColumns(IEnumerable<ColumnInfo> rows, bool includeDefaults, bool includeDescriptions)
+    {
         return rows
-            .Where(row => filter is null || filter.Count == 0 || filter.Contains(row.Name))
             .Select(row =>
             {
                 var item = new Dictionary<string, object?>
@@ -7458,25 +7745,29 @@ public sealed partial class SqlMetadataService
             .ToArray();
     }
 
+    private static string[] NormalizeSelectedColumns(string[]? selectedColumns) => selectedColumns?
+        .Where(column => !string.IsNullOrWhiteSpace(column))
+        .Select(column => column.Trim())
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .ToArray() ?? [];
+
     internal static DescribeColumnSelection? BuildDescribeColumnSelection(
         string[]? selectedColumns,
-        IReadOnlyCollection<object> returnedColumns)
+        IReadOnlyCollection<object> returnedColumns,
+        string? pattern = null)
     {
-        var requested = selectedColumns?
-            .Where(column => !string.IsNullOrWhiteSpace(column))
-            .Select(column => column.Trim())
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray() ?? [];
-        if (requested.Length == 0)
+        var requested = NormalizeSelectedColumns(selectedColumns);
+        if (requested.Length == 0 && pattern is null)
         {
             return null;
         }
 
-        var matchedNames = returnedColumns
-            .OfType<IReadOnlyDictionary<string, object?>>()
-            .Select(column => column.TryGetValue("name", out var value) ? value?.ToString() : null)
-            .OfType<string>()
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var matchedNames = returnedColumns.Select(column => column switch
+        {
+            ColumnInfo row => row.Name,
+            IReadOnlyDictionary<string, object?> item when item.TryGetValue("name", out var name) => name?.ToString(),
+            _ => null
+        }).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var matched = requested.Where(matchedNames.Contains).ToArray();
         var missing = requested.Where(column => !matchedNames.Contains(column)).ToArray();
         return new DescribeColumnSelection(
@@ -7484,10 +7775,13 @@ public sealed partial class SqlMetadataService
             matched,
             missing,
             missing.Length == 0,
-            matched.Length,
+            returnedColumns.Count,
             missing.Length == 0
                 ? null
-                : "Some requested columns were not found. Use describe_table without columns or find_column to inspect current names.");
+                : pattern is null
+                    ? "Some requested columns were not found. Use describe_table without columns or find_column to inspect current names."
+                    : "Some requested columns were missing or excluded by columnPattern.",
+            pattern);
     }
 
     private async Task<object[]> GetIndexesCoreAsync(int objectId, CancellationToken cancellationToken)
@@ -7689,31 +7983,55 @@ public sealed partial class SqlMetadataService
     {
         const string sql = """
                            SELECT
+                               trigger_id=T.object_id,
                                trigger_name=T.name,
+                               event_name=E.type_desc,
                                is_disabled=T.is_disabled,
                                is_instead_of_trigger=T.is_instead_of_trigger,
                                create_date=T.create_date,
                                modify_date=T.modify_date
                            FROM sys.triggers T
+                           LEFT JOIN sys.trigger_events E ON E.object_id=T.object_id
                            WHERE T.parent_id=@objectId
                                AND T.is_ms_shipped=0
-                           ORDER BY T.name;
+                           ORDER BY T.name, E.type_desc;
                            """;
 
         var rows = await QueryAsync(
             sql,
             [new("@objectId", SqlDbType.Int) { Value = objectId }],
-            reader => new
-            {
-                name = reader.GetString("trigger_name"),
-                isDisabled = reader.GetBoolean("is_disabled"),
-                isInsteadOfTrigger = reader.GetBoolean("is_instead_of_trigger"),
-                createDate = reader.GetDateTime("create_date"),
-                modifyDate = reader.GetDateTime("modify_date")
-            },
+            reader => new TriggerEventRow(
+                reader.GetInt32("trigger_id"),
+                reader.GetString("trigger_name"),
+                reader.GetNullableString("event_name"),
+                reader.GetBoolean("is_disabled"),
+                reader.GetBoolean("is_instead_of_trigger"),
+                reader.GetDateTime("create_date"),
+                reader.GetDateTime("modify_date")),
             cancellationToken);
 
-        return rows.Cast<object>().ToArray();
+        return GroupTriggerEvents(rows);
+    }
+
+    internal sealed record TriggerEventRow(
+        int Id, string Name, string? EventName, bool IsDisabled, bool IsInsteadOf, DateTime CreateDate, DateTime ModifyDate);
+
+    internal static object[] GroupTriggerEvents(IEnumerable<TriggerEventRow> rows)
+    {
+        return rows.GroupBy(row => row.Id).Select(group =>
+        {
+            var trigger = group.First();
+            return new
+            {
+                trigger.Name,
+                trigger.IsDisabled,
+                isInsteadOfTrigger = trigger.IsInsteadOf,
+                trigger.IsInsteadOf,
+                events = group.Select(row => row.EventName).OfType<string>().Distinct().ToArray(),
+                trigger.CreateDate,
+                trigger.ModifyDate
+            };
+        }).ToArray();
     }
 
     private async Task<object[]> GetForeignKeysCoreAsync(int objectId, CancellationToken cancellationToken)
@@ -10467,16 +10785,17 @@ public sealed partial class SqlMetadataService
             : mode.Trim().ToLowerInvariant();
         return normalized switch
         {
+            "compact" or "summary" => new DescribeTablePreset("compact", false, false, false, false, false),
             "shape" => new DescribeTablePreset(normalized, false, false, false, false, false),
             "write_contract" => new DescribeTablePreset(normalized, false, true, true, true, false),
             "keys" => new DescribeTablePreset(normalized, true, true, true, false, false),
             "performance" => new DescribeTablePreset(normalized, true, false, false, false, false),
-            "full" => new DescribeTablePreset(normalized, true, true, true, true, true),
+            "full" => new DescribeTablePreset(normalized, true, true, true, true, true, true),
             _ => throw new SqlMcpException(
                 ErrorCodes.ConfigInvalid,
                 "Invalid describe_table mode.",
                 mode,
-                "Use shape, write_contract, keys, performance, or full.")
+                "Use compact, shape, write_contract, keys, performance, or full.")
         };
     }
 
@@ -11870,7 +12189,7 @@ public sealed partial class SqlMetadataService
         int EndLine,
         int LineCount);
 
-    private sealed record ModuleDefinitionInfo(
+    internal sealed record ModuleDefinitionInfo(
         string Schema,
         string Name,
         string Type,
@@ -12241,15 +12560,17 @@ public sealed partial class SqlMetadataService
         int Length,
         string Value);
 
-    private sealed record ObjectMatchRow(
+    internal sealed record ObjectMatchRow(
         int ObjectId,
         string SchemaName,
         string ObjectName,
         string ObjectType,
         string ObjectTypeDesc,
         string? Description,
+        string? ParentObject,
+        DateTime CreateDate,
+        DateTime ModifyDate,
         string? ColumnName,
-        string? ColumnDescription,
         bool MatchedObjectName,
         bool MatchedSchemaName,
         bool MatchedDescription,
@@ -12262,9 +12583,10 @@ public sealed partial class SqlMetadataService
         bool IncludeConstraints,
         bool IncludeForeignKeys,
         bool IncludeDefaults,
-        bool IncludeDescriptions);
+        bool IncludeDescriptions,
+        bool IncludeTriggers = false);
 
-    private sealed record ColumnInfo(
+    internal sealed record ColumnInfo(
         int Ordinal,
         string Name,
         string DataType,
@@ -12355,7 +12677,9 @@ internal sealed record DescribeColumnSelection(
     string[] Missing,
     bool AllMatched,
     int ReturnedCount,
-    string? Hint);
+    string? Hint,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? ColumnPattern = null);
 
 internal static class SqlDataReaderExtensions
 {
@@ -12420,7 +12744,7 @@ internal static class ObjectTypeMapper
 
     public static string[] MapObjectTypes(string[]? objectTypes)
     {
-        return MapTypes(objectTypes, includeTriggers: false);
+        return MapTypes(objectTypes, includeTriggers: true);
     }
 
     public static string[] MapModuleTypes(string[]? objectTypes)

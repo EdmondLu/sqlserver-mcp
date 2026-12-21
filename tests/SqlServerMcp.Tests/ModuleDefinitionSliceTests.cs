@@ -7,6 +7,21 @@ namespace SqlServerMcp.Tests;
 public sealed class ModuleDefinitionSliceTests
 {
     [Fact]
+    public void Outline_LineNumbersCanBeUsedDirectlyForSlicesAfterLexicalErrors()
+    {
+        const string definition = "CREATE PROC dbo.Sample AS\r\n-- 1. Header\r\nSELECT 'unterminated\r\n-- 二、处理\r\n";
+        var summary = SqlMetadataService.BuildModuleOutline(
+            new("dbo", "Sample", "procedure", "SQL_STORED_PROCEDURE", default, default, true, false, definition));
+        using var json = System.Text.Json.JsonDocument.Parse(JsonResponse.Success(summary));
+        var comments = json.RootElement.GetProperty("outline").GetProperty("sectionComments");
+        var line = comments[1].GetProperty("line").GetInt32();
+        var slice = SqlMetadataService.BuildModuleDefinitionSlice(definition, null, line, line, null, 500);
+        Assert.Equal(4, line);
+        Assert.Equal("-- 二、处理", slice.Definition);
+        Assert.Equal(slice.TotalLines, json.RootElement.GetProperty("lineCount").GetInt32());
+    }
+
+    [Fact]
     public void BuildModuleDefinitionSlice_ReturnsKeywordContextWithoutLineArrayWhenFlagIsFalse()
     {
         const string definition = """

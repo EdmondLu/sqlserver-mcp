@@ -130,6 +130,118 @@ public sealed class McpToolCallFilterTests
         }
     }
 
+    [Theory]
+    [InlineData("run_readonly_query", "query", "sql")]
+    [InlineData("run_readonly_query", "sqlText", "sql")]
+    [InlineData("run_readonly_query", "statement", "sql")]
+    [InlineData("run_readonly_query", "COMMAND", "sql")]
+    [InlineData("find_objects", "query", "keyword")]
+    [InlineData("find_objects", "pattern", "keyword")]
+    [InlineData("find_objects", "term", "keyword")]
+    [InlineData("find_objects", "text", "keyword")]
+    [InlineData("find_column", "search", "column")]
+    [InlineData("describe_table", "objectName", "name")]
+    [InlineData("describe_table", "tableName", "name")]
+    [InlineData("describe_table", "table", "name")]
+    [InlineData("get_module_definition", "procName", "name")]
+    [InlineData("get_module_definition", "moduleName", "name")]
+    [InlineData("validate_tsql_file", "path", "filePath")]
+    [InlineData("validate_tsql_file", "file", "filePath")]
+    [InlineData("describe_table", "query", null)]
+    [InlineData("find_objects", "statement", null)]
+    public async Task Filter_RejectsSynonymsAndOnlyHintsDeclaredFields(string tool, string key, string? suggestion)
+    {
+        var (provider, tools) = BuildServerServices();
+        using (provider)
+        {
+            var invoked = false;
+            var handler = McpToolCallFilter.Apply((_, _) =>
+            {
+                invoked = true;
+                return ValueTask.FromResult(new CallToolResult());
+            });
+            var arguments = JsonSerializer.Serialize(new Dictionary<string, string> { [key] = "value" });
+            var result = await handler(CreateContext(provider, tools[tool], tool, arguments), CancellationToken.None);
+            Assert.False(invoked);
+            Assert.True(result.IsError);
+            using var json = ParseContent(result);
+            Assert.Equal(ErrorCodes.ConfigInvalid, json.RootElement.GetProperty("errorCode").GetString());
+            var detail = json.RootElement.GetProperty("detail").GetString();
+            if (suggestion is null)
+            {
+                Assert.DoesNotContain("did you mean", detail);
+            }
+            else
+            {
+                Assert.Contains($"'{key}' (did you mean '{suggestion}'?)", detail);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("find_objects", """{"modifiedSince":"2026-12-21","sortBy":"name","objectTypes":["trigger"]}""")]
+    [InlineData("describe_table", """{"name":"Orders","mode":"summary","columnPattern":"*_id","includeTriggers":true}""")]
+    [InlineData("get_module_definition", """{"name":"Sample","outline":true}""")]
+    public async Task Filter_BindsNewInputsBeforeStubbedConnection(string tool, string arguments)
+    {
+        var (provider, tools) = BuildServerServices();
+        using (provider)
+        {
+            var handler = McpToolCallFilter.Apply((ctx, ct) => tools[tool].InvokeAsync(ctx, ct));
+            var result = await handler(CreateContext(provider, tools[tool], tool, arguments), CancellationToken.None);
+            using var json = ParseContent(result);
+            Assert.Equal(ErrorCodes.CredentialNotFound, json.RootElement.GetProperty("errorCode").GetString());
+        }
+    }
+
+    [Theory]
+    [InlineData("""{"name":"p","outline":true,"keyword":"x"}""")]
+    [InlineData("""{"name":"p","outline":true,"keywords":[]}""")]
+    [InlineData("""{"name":"p","outline":true,"startLine":1}""")]
+    [InlineData("""{"name":"p","outline":true,"endLine":2}""")]
+    public async Task Outline_RejectsSlicesBeforeOpeningConnection(string arguments)
+    {
+        var (provider, tools) = BuildServerServices();
+        using (provider)
+        {
+            const string tool = "get_module_definition";
+            var handler = McpToolCallFilter.Apply((ctx, ct) => tools[tool].InvokeAsync(ctx, ct));
+            var result = await handler(CreateContext(provider, tools[tool], tool, arguments), CancellationToken.None);
+            using var json = ParseContent(result);
+            Assert.Equal(ErrorCodes.ConfigInvalid, json.RootElement.GetProperty("errorCode").GetString());
+            Assert.Equal("outline=true cannot be combined with keyword/keywords/startLine/endLine.",
+                json.RootElement.GetProperty("message").GetString());
+        }
+    }
+
+    [Fact]
+    public async Task Filter_BatchForwardsDiscoveryOptionsAndReportsNestedSynonyms()
+    {
+        var (provider, tools) = BuildServerServices();
+        using (provider)
+        {
+            const string tool = "batch_metadata";
+            var handler = McpToolCallFilter.Apply((ctx, ct) => tools[tool].InvokeAsync(ctx, ct));
+            var result = await handler(CreateContext(provider, tools[tool], tool, """
+                {"requests":[
+                    {"operation":"describe_table","name":"t","mode":"compact","columnPattern":"sql","includeTriggers":true},
+                    {"operation":"get_module_definition","name":"p","outline":true,"keyword":"test"}
+                ]}
+                """), CancellationToken.None);
+            Assert.False(result.IsError);
+            using var json = ParseContent(result);
+            var items = json.RootElement.GetProperty("items");
+            Assert.Equal(ErrorCodes.CredentialNotFound, items[0].GetProperty("error").GetProperty("errorCode").GetString());
+            Assert.Equal(ErrorCodes.ConfigInvalid, items[1].GetProperty("error").GetProperty("errorCode").GetString());
+
+            var rejected = await handler(CreateContext(provider, tools[tool], tool,
+                """{"requests":[{"operation":"describe_table","tableName":"t"}]}"""), CancellationToken.None);
+            Assert.True(rejected.IsError);
+            using var error = ParseContent(rejected);
+            Assert.Contains("'requests[0].tableName' (did you mean 'name'?)", error.RootElement.GetProperty("detail").GetString());
+        }
+    }
+
     private static (ServiceProvider Provider, Dictionary<string, McpServerTool> Tools) BuildServerServices()
     {
         var options = new SqlServerMcpOptions

@@ -59,14 +59,19 @@ public sealed class SqlServerToolService
             (s, n) => _metadataService.GetQueryStorePlanAsync(s, n, planId, includeXml, cancellationToken));
 
     public Task<CallToolResult> FindObjectsAsync(
-        string keyword,
-        string[]? objectTypes,
-        int? limit,
-        string? cursor,
-        CancellationToken cancellationToken,
-        string? database = null)
+        string? keyword = null,
+        string[]? objectTypes = null,
+        int? limit = null,
+        string? cursor = null,
+        CancellationToken cancellationToken = default,
+        string? database = null,
+        string? modifiedSince = null,
+        string? sortBy = null)
     {
-        return ExecuteAsync("find_objects", () => _metadataService.FindObjectsAsync(keyword, objectTypes, limit, cursor, cancellationToken), database: database);
+        return ExecuteAsync(
+            "find_objects",
+            () => _metadataService.FindObjectsAsync(keyword, objectTypes, limit, cursor, cancellationToken, modifiedSince, sortBy),
+            database: database);
     }
 
     public Task<CallToolResult> ResolveObjectAsync(
@@ -96,7 +101,9 @@ public sealed class SqlServerToolService
         bool? includeDefaults,
         bool? includeDescriptions,
         CancellationToken cancellationToken,
-        string? database = null)
+        string? database = null,
+        string? columnPattern = null,
+        bool? includeTriggers = null)
     {
         return ExecuteObjectAsync(
             "describe_table",
@@ -113,7 +120,9 @@ public sealed class SqlServerToolService
                 includeForeignKeys,
                 includeDefaults,
                 includeDescriptions,
-                cancellationToken));
+                cancellationToken,
+                columnPattern,
+                includeTriggers));
     }
 
     public Task<CallToolResult> GetObjectOverviewAsync(
@@ -208,7 +217,8 @@ public sealed class SqlServerToolService
         bool collapseOverlaps,
         bool includeLineNumbers,
         CancellationToken cancellationToken,
-        string? database = null)
+        string? database = null,
+        bool outline = false)
     {
         return ExecuteObjectAsync(
             "get_module_definition",
@@ -229,7 +239,8 @@ public sealed class SqlServerToolService
                 occurrence,
                 collapseOverlaps,
                 includeLineNumbers,
-                cancellationToken));
+                cancellationToken,
+                outline));
     }
 
     public Task<CallToolResult> ValidateTsqlScriptAsync(
