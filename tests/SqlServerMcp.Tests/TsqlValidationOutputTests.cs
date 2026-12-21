@@ -1,4 +1,5 @@
 using System.Text.Json;
+using SqlServerMcp.Configuration;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 
@@ -6,6 +7,89 @@ namespace SqlServerMcp.Tests;
 
 public sealed class TsqlValidationOutputTests
 {
+    [Theory]
+    [InlineData(2, "summary")]
+    [InlineData(20, "full")]
+    public async Task ValidateTsql_UsesEachModulesOwnContract(int count, string detail)
+    {
+        var script = string.Join("\nGO\n", Enumerable.Range(1, count).Select(i =>
+            $"CREATE OR ALTER PROCEDURE dbo.P{i} @iCompanyId int, @iBillId bigint, @local{i} int AS SELECT @iBillId;"));
+        var calls = new List<string>();
+        var service = CreateService();
+        var result = await service.ValidateTsqlScriptCoreAsync(script, null, null, detail, CancellationToken.None,
+            (module, _) =>
+            {
+                calls.Add(module.Name);
+                var i = calls.Count;
+                return Task.FromResult(new SqlMetadataService.ValidationTarget(
+                    module.Schema, module.Name, module.Type, true,
+                    [new("@iCompanyId", "int"), new("@iBillId", "bigint"), new($"@local{i}", i == count ? "smallint" : "int")]));
+            });
+
+        var json = JsonSerializer.SerializeToElement(result, JsonResponse.Options);
+        Assert.Equal(Enumerable.Range(1, count).Select(i => $"P{i}"), calls);
+        Assert.True(json.GetProperty("readyToDeploy").GetBoolean());
+        Assert.True(json.GetProperty("staticValidationPassed").GetBoolean());
+        Assert.False(json.GetProperty("deploymentReady").GetBoolean());
+        var target = json.GetProperty("target");
+        Assert.Equal("P1", target.GetProperty("name").GetString());
+        Assert.Equal(detail == "full", target.TryGetProperty("parameters", out _));
+        var modules = json.GetProperty("modules").EnumerateArray().ToArray();
+        Assert.Equal(calls, modules.Select(item => item.GetProperty("name").GetString()));
+        Assert.All(modules, module => Assert.Equal(3, module.GetProperty("localParameterCount").GetInt32()));
+        var warning = Assert.Single(json.GetProperty("diagnostics").EnumerateArray());
+        Assert.Equal("type_warning", warning.GetProperty("category").GetString());
+        Assert.Equal($"@local{count}", warning.GetProperty("reference").GetString());
+    }
+
+    [Fact]
+    public async Task ValidateTsql_DuplicateParametersFailWithoutThrowingAndKeepSingleModuleOutput()
+    {
+        var result = await CreateService().ValidateTsqlScriptCoreAsync(
+            "CREATE OR ALTER PROCEDURE dbo.Test @p int, @P int AS SELECT @p;", null, null, "full", CancellationToken.None,
+            (module, _) => Task.FromResult(new SqlMetadataService.ValidationTarget(
+                module.Schema, module.Name, module.Type, true, [new("@p", "int"), new("@P", "int")])));
+
+        var json = JsonSerializer.SerializeToElement(result, JsonResponse.Options);
+        Assert.False(json.TryGetProperty("modules", out _));
+        Assert.False(json.GetProperty("readyToDeploy").GetBoolean());
+        Assert.False(json.GetProperty("staticValidationPassed").GetBoolean());
+        Assert.Equal("duplicate_parameter", Assert.Single(json.GetProperty("diagnostics").EnumerateArray()).GetProperty("category").GetString());
+    }
+
+    [Theory]
+    [InlineData(true, true, false)]
+    [InlineData(false, true, true)]
+    [InlineData(false, false, false)]
+    public async Task ValidateTsql_AggregatesReadinessAcrossAllTargets(bool secondExists, bool idempotent, bool ready)
+    {
+        var script = $"""
+            CREATE OR ALTER PROCEDURE dbo.FirstProc AS EXEC dbo.SecondProc;
+            GO
+            CREATE {(idempotent ? "OR ALTER " : "")}PROCEDURE dbo.SecondProc AS SELECT 1;
+            """;
+        var result = await CreateService().ValidateTsqlScriptCoreAsync(script, null, null, "summary", CancellationToken.None,
+            (module, _) => Task.FromResult(new SqlMetadataService.ValidationTarget(
+                module.Schema, module.Name, module.Type, secondExists && module.Name == "SecondProc", [])));
+
+        var json = JsonSerializer.SerializeToElement(result, JsonResponse.Options);
+        Assert.Equal(idempotent, json.GetProperty("staticValidationPassed").GetBoolean());
+        Assert.Equal(ready, json.GetProperty("deploymentReady").GetBoolean());
+        Assert.False(json.GetProperty("target").GetProperty("exists").GetBoolean());
+        Assert.Equal(secondExists, json.GetProperty("modules")[1].GetProperty("exists").GetBoolean());
+    }
+
+    private static SqlMetadataService CreateService()
+    {
+        var options = new SqlServerMcpOptions { Server = "localhost", Database = "SampleDb", CredentialTarget = "fake" };
+        return new SqlMetadataService(options, new SqlConnectionFactory(options, new RejectCredentials()), new ReadonlySqlGuard(options));
+    }
+
+    private sealed class RejectCredentials : IWindowsCredentialReader
+    {
+        public WindowsCredential ReadGenericCredential(string target) => throw new InvalidOperationException("Unexpected credential access.");
+    }
+
     [Fact]
     public void EvaluateDeploymentReadiness_TargetDriftIsNeverReady()
     {

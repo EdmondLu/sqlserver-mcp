@@ -73,7 +73,7 @@ internal static class TableScriptAnalyzer
                     builder.DropElements(drop, diagnostics);
                     break;
                 case CreateIndexStatement createIndex:
-                    builder.AddIndex(createIndex, script);
+                    builder.AddIndex(createIndex, script, diagnostics);
                     break;
                 case DropIndexClause dropIndex:
                     builder.DropIndex(dropIndex.Index.Value);
@@ -148,7 +148,15 @@ internal static class TableScriptAnalyzer
         TableColumnSpec[] actual,
         ICollection<TableStructureDifference> differences)
     {
-        var actualByName = actual.ToDictionary(column => column.Name, StringComparer.OrdinalIgnoreCase);
+        var actualByName = new Dictionary<string, TableColumnSpec>(StringComparer.OrdinalIgnoreCase);
+        foreach (var column in actual)
+        {
+            if (!actualByName.TryAdd(column.Name, column))
+            {
+                differences.Add(new("column", column.Name, "duplicate", null, column));
+            }
+        }
+
         foreach (var expectedColumn in expected)
         {
             if (!actualByName.Remove(expectedColumn.Name, out var actualColumn))
@@ -205,10 +213,10 @@ internal static class TableScriptAnalyzer
                 actual.Description));
         }
 
-        var actualColumns = actual.Columns.ToDictionary(column => column.Name, StringComparer.OrdinalIgnoreCase);
+        var actualColumns = actual.Columns.ToLookup(column => column.Name, StringComparer.OrdinalIgnoreCase);
         foreach (var expectedColumn in expected.Columns)
         {
-            if (!actualColumns.TryGetValue(expectedColumn.Name, out var actualColumn))
+            if (actualColumns[expectedColumn.Name].FirstOrDefault() is not { } actualColumn)
             {
                 continue;
             }
@@ -466,12 +474,12 @@ internal static class TableScriptAnalyzer
 
             foreach (var constraint in definition.TableConstraints)
             {
-                AddConstraint(constraint, null, script);
+                AddConstraint(constraint, null, script, diagnostics);
             }
 
             foreach (var index in definition.Indexes)
             {
-                AddIndex(index, script);
+                AddIndex(index, script, diagnostics);
             }
         }
 
@@ -531,8 +539,9 @@ internal static class TableScriptAnalyzer
             }
         }
 
-        public void AddIndex(CreateIndexStatement statement, string script)
+        public void AddIndex(CreateIndexStatement statement, string script, ICollection<TableScriptDiagnostic> diagnostics)
         {
+            CheckName(statement.Name, _indexes, "index", diagnostics);
             _indexes.Add(new TableIndexSpec(
                 statement.Name?.Value,
                 statement.Clustered == true ? "CLUSTERED" : "NONCLUSTERED",
@@ -560,12 +569,21 @@ internal static class TableScriptAnalyzer
                 return;
             }
 
-            var parameters = executable.Parameters
-                .Where(parameter => parameter.Variable is not null)
-                .ToDictionary(
-                    parameter => parameter.Variable.Name.TrimStart('@'),
-                    parameter => parameter.ParameterValue,
-                    StringComparer.OrdinalIgnoreCase);
+            var parameters = new Dictionary<string, ScalarExpression>(StringComparer.OrdinalIgnoreCase);
+            foreach (var parameter in executable.Parameters.Where(parameter => parameter.Variable is not null))
+            {
+                if (!parameters.TryAdd(parameter.Variable.Name.TrimStart('@'), parameter.ParameterValue))
+                {
+                    diagnostics.Add(new TableScriptDiagnostic(
+                        "duplicate_parameter",
+                        "error",
+                        $"Extended property parameter '{parameter.Variable.Name}' is specified more than once.",
+                        parameter.StartLine,
+                        parameter.StartColumn));
+                    return;
+                }
+            }
+
             if (!TryReadLiteralValue(parameters, "name", out var propertyName)
                 || !string.Equals(propertyName, "MS_Description", StringComparison.OrdinalIgnoreCase)
                 || !TryReadLiteralValue(parameters, "level0type", out var level0Type)
@@ -681,6 +699,7 @@ internal static class TableScriptAnalyzer
 
             if (defaultConstraint is not null)
             {
+                CheckName(defaultConstraint.ConstraintIdentifier, Constraints, "constraint", diagnostics);
                 _defaultConstraints.Add(new TableDefaultConstraintSpec(
                     defaultConstraint.ConstraintIdentifier?.Value,
                     spec.Name,
@@ -689,17 +708,42 @@ internal static class TableScriptAnalyzer
 
             foreach (var constraint in column.Constraints.Where(value => value is not NullableConstraintDefinition and not DefaultConstraintDefinition))
             {
-                AddConstraint(constraint, spec.Name, script);
+                AddConstraint(constraint, spec.Name, script, diagnostics);
             }
 
             if (column.Index is not null)
             {
-                AddIndex(column.Index, script);
+                AddIndex(column.Index, script, diagnostics);
             }
         }
 
-        private void AddConstraint(ConstraintDefinition constraint, string? columnName, string script)
+        private IEnumerable<INamedTableElement> Constraints =>
+            _keyConstraints.Cast<INamedTableElement>().Concat(_defaultConstraints).Concat(_checkConstraints).Concat(_foreignKeys);
+
+        private static void CheckName(
+            Identifier? name,
+            IEnumerable<INamedTableElement> elements,
+            string kind,
+            ICollection<TableScriptDiagnostic> diagnostics)
         {
+            if (name is not null && elements.Any(item => name.Value.Equals(item.Name, StringComparison.OrdinalIgnoreCase)))
+            {
+                diagnostics.Add(new TableScriptDiagnostic(
+                    $"duplicate_{kind}",
+                    "error",
+                    $"The {kind} name '{name.Value}' is declared more than once.",
+                    name.StartLine,
+                    name.StartColumn));
+            }
+        }
+
+        private void AddConstraint(
+            ConstraintDefinition constraint,
+            string? columnName,
+            string script,
+            ICollection<TableScriptDiagnostic> diagnostics)
+        {
+            CheckName(constraint.ConstraintIdentifier, Constraints, "constraint", diagnostics);
             switch (constraint)
             {
                 case UniqueConstraintDefinition unique:
@@ -709,6 +753,7 @@ internal static class TableScriptAnalyzer
                             : columnName is null ? [] : [new TableKeyColumnSpec(columnName, false)];
                         var type = unique.IsPrimaryKey ? "PRIMARY_KEY" : "UNIQUE";
                         var name = unique.ConstraintIdentifier?.Value;
+                        CheckName(unique.ConstraintIdentifier, _indexes, "index", diagnostics);
                         if (unique.IsPrimaryKey)
                         {
                             foreach (var keyColumn in columns)
@@ -772,8 +817,9 @@ internal static class TableScriptAnalyzer
             }
         }
 
-        private void AddIndex(IndexDefinition index, string script)
+        private void AddIndex(IndexDefinition index, string script, ICollection<TableScriptDiagnostic> diagnostics)
         {
+            CheckName(index.Name, _indexes, "index", diagnostics);
             var kind = index.IndexType?.IndexTypeKind?.ToString() ?? "NonClustered";
             _indexes.Add(new TableIndexSpec(
                 index.Name?.Value,

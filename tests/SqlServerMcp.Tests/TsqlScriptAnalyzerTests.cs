@@ -5,6 +5,98 @@ namespace SqlServerMcp.Tests;
 public sealed class TsqlScriptAnalyzerTests
 {
     [Fact]
+    public void Analyze_IsolatesModuleParametersAndBatchLocalVariables()
+    {
+        var analysis = TsqlScriptAnalyzer.Analyze("""
+            DECLARE @before int = 0;
+            GO
+            CREATE OR ALTER PROCEDURE dbo.FirstProc @iCompanyId int, @iBillId bigint AS
+            DECLARE @items TABLE (a int);
+            SELECT i.a, @iCompanyId, @iBillId FROM @items i;
+            GO
+            CREATE OR ALTER FUNCTION sales.NextId(@iCompanyId bigint) RETURNS bigint AS
+            BEGIN
+                DECLARE @items TABLE (b int);
+                SELECT @iCompanyId = i.b FROM @items i;
+                RETURN @iCompanyId + @iBillId + @before;
+            END
+            """);
+
+        Assert.True(analysis.SyntaxValid);
+        Assert.True(analysis.HasCreateOrAlter);
+        Assert.Equal(2, analysis.Modules.Length);
+        Assert.Same(analysis.Modules[0].Target, analysis.Module);
+        Assert.Same(analysis.Modules[0].Parameters, analysis.Parameters);
+        Assert.Equal(new TsqlModuleTarget("dbo", "FirstProc", "procedure", 3, 1), analysis.Module);
+        Assert.Equal(["@iCompanyId", "@iBillId"], analysis.Parameters.Select(parameter => parameter.Name));
+        Assert.Equal(new TsqlModuleTarget("sales", "NextId", "function", 7, 1), analysis.Modules[1].Target);
+        Assert.Equal("@iCompanyId", Assert.Single(analysis.Modules[1].Parameters).Name);
+        Assert.Equal(2, analysis.TableVariables.Length);
+        Assert.All(analysis.Diagnostics, diagnostic => Assert.Equal("undeclared_variable", diagnostic.Category));
+        Assert.Equal(["@iBillId", "@before"], analysis.Diagnostics.Select(diagnostic => diagnostic.Reference));
+    }
+
+    [Fact]
+    public void Analyze_SessionTempTableSurvivesGoButVariablesDoNot()
+    {
+        var analysis = TsqlScriptAnalyzer.Analyze("""
+            DECLARE @x int;
+            CREATE TABLE #input(id int);
+            GO
+            SELECT i.id, @x FROM #input i;
+            """);
+
+        Assert.Empty(analysis.Modules);
+        Assert.Null(analysis.Module);
+        Assert.Empty(analysis.ExternalTempTables);
+        Assert.Single(analysis.TempTables);
+        Assert.Equal("undeclared_variable", Assert.Single(analysis.Diagnostics).Category);
+    }
+
+    [Fact]
+    public void Analyze_DuplicateParameterReportsSecondDeclarationWithinModule()
+    {
+        var analysis = TsqlScriptAnalyzer.Analyze("""
+            CREATE OR ALTER PROCEDURE dbo.Test @p int,
+                @P int AS SELECT @p;
+            GO
+            CREATE OR ALTER PROCEDURE dbo.Other @p int AS SELECT @p;
+            """);
+
+        var diagnostic = Assert.Single(analysis.Diagnostics);
+        Assert.Equal("duplicate_parameter", diagnostic.Category);
+        Assert.Equal("error", diagnostic.Severity);
+        Assert.Equal("@P", diagnostic.Reference);
+        Assert.Equal(2, diagnostic.Line);
+        Assert.Equal(5, diagnostic.Column);
+    }
+
+    [Fact]
+    public void Analyze_ReportsDuplicateTableElementsAndDescriptionParameters()
+    {
+        var analysis = TableScriptAnalyzer.Analyze("""
+            CREATE TABLE dbo.T (
+                id int CONSTRAINT DF_T DEFAULT 0,
+                ID int,
+                CONSTRAINT df_t CHECK (id > 0),
+                INDEX ix_id (id),
+                INDEX IX_ID (id)
+            );
+            EXEC sys.sp_addextendedproperty @name=N'MS_Description', @Name=N'other';
+            """, "dbo", "T");
+
+        Assert.True(analysis.SyntaxValid);
+        Assert.Equal(["duplicate_column", "duplicate_constraint", "duplicate_index", "duplicate_parameter"],
+            analysis.Diagnostics.Select(diagnostic => diagnostic.Category));
+        Assert.All(analysis.Diagnostics, diagnostic => Assert.Equal("error", diagnostic.Severity));
+        var table = Assert.IsType<TableSchemaModel>(analysis.Table);
+        var actual = table with { Columns = [table.Columns[0], table.Columns[0] with { Name = "ID" }] };
+        var comparison = TableScriptAnalyzer.Compare(table, actual, includeDescriptions: true);
+        Assert.False(comparison.Equivalent);
+        Assert.Contains(comparison.Differences, difference => difference.Kind == "duplicate");
+    }
+
+    [Fact]
     public void Analyze_ReportsUndeclaredVariableInsertMismatchAndTempColumn()
     {
         const string script = """
