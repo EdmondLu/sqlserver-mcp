@@ -5205,8 +5205,9 @@ public sealed partial class SqlMetadataService
 
         var type = dataType.ToLowerInvariant();
         var maxLength = schema.ColumnSize;
-        var precision = schema.NumericPrecision;
-        var scale = schema.NumericScale;
+        // SqlClient uses 255 (byte.MaxValue) as a sentinel when precision or scale does not apply.
+        var precision = schema.NumericPrecision == byte.MaxValue ? null : schema.NumericPrecision;
+        var scale = schema.NumericScale == byte.MaxValue ? null : schema.NumericScale;
         // SqlClient reports (max) as the provider's largest character or byte count.
         if ((type == "nvarchar" && maxLength > 4000) || (type is ("varchar" or "varbinary") && maxLength > 8000))
         {
