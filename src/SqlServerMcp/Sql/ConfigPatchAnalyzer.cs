@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 
 namespace SqlServerMcp.Sql;
@@ -80,6 +81,10 @@ internal static class ConfigPatchAnalyzer
 
     private sealed class PatchVisitor : TSqlFragmentVisitor
     {
+        private const int MaxFoldedLength = 2 * 1024 * 1024;
+        private const int MaxDepth = 64;
+        // Also bound cumulative work across repeated SETs and variable reuse.
+        private int _remainingChars = 64 * 1024 * 1024;
         private readonly ICollection<ConfigPatchDiagnostic> _diagnostics;
         private readonly Dictionary<string, ConfigScalarValue> _variables = new(StringComparer.OrdinalIgnoreCase);
 
@@ -90,27 +95,48 @@ internal static class ConfigPatchAnalyzer
 
         public List<ConfigPatchExpectation> Patches { get; } = [];
 
+        public override void ExplicitVisit(TSqlBatch node)
+        {
+            _variables.Clear();
+            base.ExplicitVisit(node);
+        }
+
         public override void ExplicitVisit(DeclareVariableStatement node)
         {
             foreach (var declaration in node.Declarations)
             {
-                if (TryReadConstant(declaration.Value, out var value))
-                {
-                    _variables[declaration.VariableName.Value] = value;
-                }
+                Assign(declaration.VariableName.Value, declaration.Value, AssignmentKind.Equals);
             }
-
-            base.ExplicitVisit(node);
         }
 
         public override void ExplicitVisit(SetVariableStatement node)
         {
-            if (node.Variable is not null && TryReadConstant(node.Expression, out var value))
+            if (node.Variable is not null)
             {
-                _variables[node.Variable.Name] = value;
+                Assign(node.Variable.Name, node.Expression, node.AssignmentKind);
             }
+        }
 
-            base.ExplicitVisit(node);
+        public override void ExplicitVisit(SelectSetVariable node)
+        {
+            _variables.Remove(node.Variable.Name);
+        }
+
+        private void Assign(string name, ScalarExpression? expression, AssignmentKind kind)
+        {
+            if (TryReadConstant(expression, out var value)
+                && (kind == AssignmentKind.Equals
+                    || (kind == AssignmentKind.AddEquals
+                        && _variables.TryGetValue(name, out var previous)
+                        && TryAdd(previous, value, out value))))
+            {
+                _variables[name] = value;
+            }
+            else
+            {
+                // An unsupported reassignment invalidates any earlier constant.
+                _variables.Remove(name);
+            }
         }
 
         public override void ExplicitVisit(UpdateStatement node)
@@ -132,13 +158,18 @@ internal static class ConfigPatchAnalyzer
             var predicates = ReadPredicates(specification.WhereClause?.SearchCondition).ToArray();
             foreach (var assignment in specification.SetClauses.OfType<AssignmentSetClause>())
             {
+                if (assignment.Variable is not null)
+                {
+                    _variables.Remove(assignment.Variable.Name);
+                }
+
                 var column = ReadColumnName(assignment.Column);
                 if (string.IsNullOrWhiteSpace(column))
                 {
                     continue;
                 }
 
-                if (TryReadConstant(assignment.NewValue, out var literal))
+                if (assignment.AssignmentKind == AssignmentKind.Equals && TryReadConstant(assignment.NewValue, out var literal))
                 {
                     Patches.Add(new ConfigPatchExpectation(
                         target.Value.Schema,
@@ -154,7 +185,8 @@ internal static class ConfigPatchAnalyzer
                     continue;
                 }
 
-                if (TryReadReplace(assignment.NewValue, column, out var oldValue, out var newValue))
+                if (assignment.AssignmentKind == AssignmentKind.Equals
+                    && TryReadReplace(assignment.NewValue, column, out var oldValue, out var newValue))
                 {
                     Patches.Add(new ConfigPatchExpectation(
                         target.Value.Schema,
@@ -173,12 +205,10 @@ internal static class ConfigPatchAnalyzer
                 _diagnostics.Add(new ConfigPatchDiagnostic(
                     "assignment_expression_unsupported",
                     "warning",
-                    $"Assignment to '{column}' is not a literal or REPLACE(column, old, new) expression.",
+                    $"Assignment to '{column}' could not be resolved to a constant or REPLACE(column, old, new) expression.",
                     assignment.StartLine,
                     assignment.StartColumn));
             }
-
-            base.ExplicitVisit(node);
         }
 
         private (string Schema, string Table)? ResolveTarget(UpdateSpecification specification)
@@ -286,7 +316,7 @@ internal static class ConfigPatchAnalyzer
         {
             oldValue = null;
             newValue = null;
-            if (expression is not FunctionCall function
+            if (expression is not FunctionCall { CallTarget: null } function
                 || !function.FunctionName.Value.Equals("REPLACE", StringComparison.OrdinalIgnoreCase)
                 || function.Parameters.Count != 3
                 || function.Parameters[0] is not ColumnReferenceExpression sourceColumn
@@ -302,40 +332,183 @@ internal static class ConfigPatchAnalyzer
             return true;
         }
 
-        private bool TryReadConstant(ScalarExpression? expression, out ConfigScalarValue value)
+        private bool TryReadConstant(ScalarExpression? expression, out ConfigScalarValue value, int depth = 0)
         {
+            value = default;
+            if (depth >= MaxDepth)
+            {
+                return false;
+            }
+
             switch (expression)
             {
                 case NullLiteral:
-                    value = new ConfigScalarValue(null);
                     return true;
-                case Literal literal:
-                    value = new ConfigScalarValue(literal.Value);
+                case Literal literal when literal.Value is { Length: <= MaxFoldedLength }:
+                    value = new ConfigScalarValue(literal.Value, literal is StringLiteral);
                     return true;
                 case VariableReference variable:
-                    if (_variables.TryGetValue(variable.Name, out var variableValue))
+                    return _variables.TryGetValue(variable.Name, out value);
+                case ParenthesisExpression parenthesis:
+                    return TryReadConstant(parenthesis.Expression, out value, depth + 1);
+                case UnaryExpression { Expression: Literal number } unary
+                    when unary.UnaryExpressionType is UnaryExpressionType.Positive or UnaryExpressionType.Negative
+                         && number is IntegerLiteral or NumericLiteral && number.Value.Length < MaxFoldedLength:
+                    var sign = unary.UnaryExpressionType == UnaryExpressionType.Negative ? "-" : "";
+                    value = new ConfigScalarValue(sign + number.Value, false);
+                    return true;
+                case BinaryExpression { BinaryExpressionType: BinaryExpressionType.Add } add:
+                    return TryReadConstant(add.FirstExpression, out var left, depth + 1)
+                           && TryReadConstant(add.SecondExpression, out var right, depth + 1)
+                           && TryAdd(left, right, out value);
+                case CastCall cast:
+                    return TryCast(cast.DataType, cast.Parameter, depth + 1, out value);
+                case ConvertCall { Style: null } convert:
+                    return TryCast(convert.DataType, convert.Parameter, depth + 1, out value);
+                case FunctionCall { CallTarget: null } function:
+                    var args = function.Parameters;
+                    var name = function.FunctionName.Value;
+                    var unicode = name.Equals("NCHAR", StringComparison.OrdinalIgnoreCase);
+                    if ((unicode || name.Equals("CHAR", StringComparison.OrdinalIgnoreCase))
+                        && args.Count == 1 && TryReadConstant(args[0], out var code, depth + 1)
+                        && !code.IsString && decimal.TryParse(code.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var point))
                     {
-                        value = variableValue;
+                        value = new ConfigScalarValue(point >= 0 && point <= (unicode ? 65535 : 255)
+                            ? ((char)(int)point).ToString()
+                            : null);
                         return true;
                     }
 
-                    break;
-                case ParenthesisExpression parenthesis:
-                    return TryReadConstant(parenthesis.Expression, out value);
+                    return name.Equals("REPLACE", StringComparison.OrdinalIgnoreCase)
+                           && args.Count == 3
+                           && TryReadConstant(args[0], out var source, depth + 1)
+                           && TryReadConstant(args[1], out var oldValue, depth + 1)
+                           && TryReadConstant(args[2], out var newValue, depth + 1)
+                           && TryReplace(source.Value, oldValue.Value, newValue.Value, out value);
                 default:
-                    break;
+                    return false;
+            }
+        }
+
+        private bool TryCast(DataTypeReference type, ScalarExpression expression, int depth, out ConfigScalarValue value)
+        {
+            value = default;
+            if (type is not SqlDataTypeReference text
+                || text.SqlDataTypeOption is not (SqlDataTypeOption.NVarChar or SqlDataTypeOption.VarChar
+                    or SqlDataTypeOption.NChar or SqlDataTypeOption.Char)
+                || !TryReadConstant(expression, out var inner, depth))
+            {
+                return false;
             }
 
-            value = default!;
-            return false;
+            if (inner.Value is null || text.Parameters.FirstOrDefault() is MaxLiteral)
+            {
+                value = new ConfigScalarValue(inner.Value);
+                return true;
+            }
+
+            // CAST and CONVERT default to length 30 when no length is specified.
+            var length = 30;
+            if (text.Parameters.Count > 0
+                && (!int.TryParse(text.Parameters[0].Value, out length) || length is < 1 or > 8000))
+            {
+                return false;
+            }
+
+            if (!Reserve(length))
+            {
+                return false;
+            }
+
+            var result = inner.Value;
+            if (result.Length > length)
+            {
+                result = result[..length];
+            }
+            else if (text.SqlDataTypeOption is SqlDataTypeOption.Char or SqlDataTypeOption.NChar)
+            {
+                result = result.PadRight(length);
+            }
+
+            value = new ConfigScalarValue(result);
+            return true;
+        }
+
+        private bool TryAdd(ConfigScalarValue left, ConfigScalarValue right, out ConfigScalarValue value)
+        {
+            value = default;
+            if (left.Value is null || right.Value is null)
+            {
+                return true;
+            }
+
+            if (!left.IsString || !right.IsString || !Reserve(left.Value.Length + right.Value.Length))
+            {
+                return false;
+            }
+
+            value = new ConfigScalarValue(left.Value + right.Value);
+            return true;
+        }
+
+        private bool TryReplace(string? source, string? oldValue, string? newValue, out ConfigScalarValue value)
+        {
+            value = default;
+            if (source is null || oldValue is null || newValue is null)
+            {
+                return true;
+            }
+
+            if (!Reserve(source.Length))
+            {
+                return false;
+            }
+
+            if (oldValue.Length == 0)
+            {
+                value = new ConfigScalarValue(source);
+                return true;
+            }
+
+            // Check growth before allocating the replacement, counting non-overlapping matches.
+            var growth = newValue.Length - oldValue.Length;
+            if (growth > 0)
+            {
+                var length = source.Length;
+                var offset = 0;
+                while ((offset = source.IndexOf(oldValue, offset, StringComparison.Ordinal)) >= 0)
+                {
+                    length += growth;
+                    if (length > MaxFoldedLength || !Reserve(growth))
+                    {
+                        return false;
+                    }
+
+                    offset += oldValue.Length;
+                }
+            }
+
+            value = new ConfigScalarValue(source.Replace(oldValue, newValue, StringComparison.Ordinal));
+            return true;
+        }
+
+        private bool Reserve(int length)
+        {
+            if (length > MaxFoldedLength || length > _remainingChars)
+            {
+                return false;
+            }
+
+            _remainingChars -= length;
+            return true;
         }
 
         private static (string Schema, string Table) ReadTarget(SchemaObjectName objectName) => (
             objectName.SchemaIdentifier?.Value ?? "dbo",
             objectName.BaseIdentifier?.Value ?? string.Empty);
 
-        private static string ReadColumnName(ColumnReferenceExpression expression) =>
-            expression.MultiPartIdentifier?.Identifiers.LastOrDefault()?.Value ?? string.Empty;
+        private static string ReadColumnName(ColumnReferenceExpression? expression) =>
+            expression?.MultiPartIdentifier?.Identifiers.LastOrDefault()?.Value ?? string.Empty;
     }
 
     private sealed class NamedTableCollector : TSqlFragmentVisitor
@@ -349,7 +522,7 @@ internal static class ConfigPatchAnalyzer
         }
     }
 
-    private sealed record ConfigScalarValue(string? Value);
+    private readonly record struct ConfigScalarValue(string? Value, bool IsString = true);
 }
 
 internal sealed record ConfigPatchAnalysis(

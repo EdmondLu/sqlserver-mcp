@@ -21,10 +21,24 @@ internal static class TsqlScriptAnalyzer
     {
         var parser = new TSql160Parser(initialQuotedIdentifiers: true);
         var fragment = parser.Parse(new StringReader(script), out var parseErrors);
-        var visitor = new ValidationVisitor();
-        fragment?.Accept(visitor);
-        var columnReferences = visitor.ResolveColumnReferences();
+        // Module definitions occupy their own batch. Only session temp tables survive GO.
+        var batches = new List<ValidationVisitor>();
+        var sessionTempTables = new Dictionary<string, TsqlTempTable>(StringComparer.OrdinalIgnoreCase);
+        if (fragment is TSqlScript parsed)
+        {
+            foreach (var batch in parsed.Batches)
+            {
+                var visitor = new ValidationVisitor(sessionTempTables);
+                batch.Accept(visitor);
+                batches.Add(visitor);
+            }
+        }
 
+        var modules = batches
+            .Where(batch => batch.Module is not null)
+            .Select(batch => new TsqlModuleAnalysis(batch.Module!, batch.Parameters.ToArray()))
+            .ToArray();
+        var columnReferences = batches.SelectMany(batch => batch.ResolveColumnReferences()).ToArray();
         var diagnostics = parseErrors
             .Select(error => new TsqlValidationDiagnostic(
                 "syntax_error",
@@ -36,14 +50,35 @@ internal static class TsqlScriptAnalyzer
                 null))
             .ToList();
 
-        diagnostics.AddRange(FindUndeclaredVariables(visitor));
-        diagnostics.AddRange(FindInsertShapeMismatches(visitor));
+        foreach (var module in modules)
+        {
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var parameter in module.Parameters)
+            {
+                if (names.Add(parameter.Name))
+                {
+                    continue;
+                }
+
+                diagnostics.Add(new TsqlValidationDiagnostic(
+                    "duplicate_parameter",
+                    "error",
+                    $"Parameter '{parameter.Name}' is declared more than once in '{module.Target.Schema}.{module.Target.Name}'.",
+                    parameter.Line,
+                    parameter.Column,
+                    parameter.Name,
+                    "Use a unique name for each module parameter."));
+            }
+        }
+
+        diagnostics.AddRange(batches.SelectMany(FindUndeclaredVariables));
+        diagnostics.AddRange(batches.SelectMany(FindInsertShapeMismatches));
         diagnostics.AddRange(FindLocalTableColumnErrors(columnReferences));
         diagnostics.AddRange(FindInconclusiveColumnWarnings(columnReferences));
         diagnostics.AddRange(FindDoomedTransactionCatchWrites(fragment));
 
-        var externalTempTables = visitor.TempTableReferences
-            .Where(reference => !visitor.TempTables.ContainsKey(reference.Name))
+        var externalTempTables = batches
+            .SelectMany(batch => batch.TempTableReferences.Where(reference => !batch.TempTables.ContainsKey(reference.Name)))
             .GroupBy(reference => reference.Name, StringComparer.OrdinalIgnoreCase)
             .Select(group => group.OrderBy(reference => reference.Line).ThenBy(reference => reference.Column).First())
             .OrderBy(reference => reference.Name, StringComparer.OrdinalIgnoreCase)
@@ -57,7 +92,9 @@ internal static class TsqlScriptAnalyzer
             reference.Name,
             "Verify that every caller creates the temporary table with the required columns before invoking this module.")));
 
-        var hasCreateOrAlter = CreateOrAlterModuleRegex.IsMatch(script);
+        var hasCreateOrAlter = modules.Length > 1
+            ? batches.Where(batch => batch.Module is not null).All(batch => batch.HasCreateOrAlter)
+            : CreateOrAlterModuleRegex.IsMatch(script);
         var hasCreateModule = CreateModuleRegex.IsMatch(script);
         if (hasCreateModule && !hasCreateOrAlter)
         {
@@ -71,14 +108,14 @@ internal static class TsqlScriptAnalyzer
                 "Use CREATE OR ALTER for idempotent deployment."));
         }
 
-        if (visitor.HasDynamicSql)
+        if (batches.FirstOrDefault(batch => batch.HasDynamicSql) is { } dynamicBatch)
         {
             diagnostics.Add(new TsqlValidationDiagnostic(
                 "dynamic_sql_unverified",
                 "warning",
                 "Dynamic SQL was detected and cannot be fully resolved by static validation.",
-                visitor.DynamicSqlLine,
-                visitor.DynamicSqlColumn,
+                dynamicBatch.DynamicSqlLine,
+                dynamicBatch.DynamicSqlColumn,
                 null,
                 "Review generated SQL separately or validate a concrete expanded statement."));
         }
@@ -86,8 +123,8 @@ internal static class TsqlScriptAnalyzer
         return new TsqlScriptAnalysis(
             parseErrors.Count == 0,
             hasCreateOrAlter,
-            visitor.Module,
-            visitor.ObjectReferences
+            modules,
+            batches.SelectMany(batch => batch.ObjectReferences)
                 .GroupBy(reference => new
                 {
                     reference.Schema,
@@ -99,19 +136,21 @@ internal static class TsqlScriptAnalyzer
                 .Select(group => group.First())
                 .ToArray(),
             columnReferences,
-            visitor.UserTypes
+            batches.SelectMany(batch => batch.UserTypes)
                 .GroupBy(type => new { type.Schema, type.Name, type.Line, type.Column })
                 .Select(group => group.First())
                 .ToArray(),
-            visitor.Parameters.ToArray(),
-            visitor.TempTables.Values
+            batches.Select(batch => batch.TempTables).Distinct().SelectMany(tables => tables.Values)
                 .OrderBy(table => table.Name, StringComparer.OrdinalIgnoreCase)
                 .ToArray(),
             externalTempTables,
-            visitor.TableVariables.Values
+            batches.SelectMany(batch => batch.TableVariables.Values)
                 .OrderBy(table => table.Name, StringComparer.OrdinalIgnoreCase)
                 .ToArray(),
-            visitor.CteNames.OrderBy(value => value, StringComparer.OrdinalIgnoreCase).ToArray(),
+            batches.SelectMany(batch => batch.CteNames)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(value => value, StringComparer.OrdinalIgnoreCase)
+                .ToArray(),
             diagnostics
                 .OrderBy(diagnostic => diagnostic.Line ?? int.MaxValue)
                 .ThenBy(diagnostic => diagnostic.Column ?? int.MaxValue)
@@ -435,8 +474,12 @@ internal static class TsqlScriptAnalyzer
         }
     }
 
-    private sealed class ValidationVisitor : TSqlFragmentVisitor
+    private sealed class ValidationVisitor(Dictionary<string, TsqlTempTable> sessionTempTables) : TSqlFragmentVisitor
     {
+        private readonly Dictionary<string, TsqlTempTable> _moduleTempTables = new(StringComparer.OrdinalIgnoreCase);
+
+        public bool HasCreateOrAlter { get; private set; }
+
         public HashSet<string> DeclaredVariables { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public List<TsqlVariableReference> VariableReferences { get; } = [];
@@ -451,7 +494,7 @@ internal static class TsqlScriptAnalyzer
 
         public List<TsqlParameterDefinition> Parameters { get; } = [];
 
-        public Dictionary<string, TsqlTempTable> TempTables { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, TsqlTempTable> TempTables => Module is null ? sessionTempTables : _moduleTempTables;
 
         public List<TsqlTempTableReference> TempTableReferences { get; } = [];
 
@@ -751,6 +794,7 @@ internal static class TsqlScriptAnalyzer
 
         public override void ExplicitVisit(CreateOrAlterProcedureStatement node)
         {
+            HasCreateOrAlter = true;
             Module = ReadModuleTarget(node.ProcedureReference?.Name, "procedure", node);
             base.ExplicitVisit(node);
         }
@@ -763,6 +807,7 @@ internal static class TsqlScriptAnalyzer
 
         public override void ExplicitVisit(CreateOrAlterFunctionStatement node)
         {
+            HasCreateOrAlter = true;
             Module = ReadModuleTarget(node.Name, "function", node);
             base.ExplicitVisit(node);
         }
@@ -775,6 +820,7 @@ internal static class TsqlScriptAnalyzer
 
         public override void ExplicitVisit(CreateOrAlterViewStatement node)
         {
+            HasCreateOrAlter = true;
             Module = ReadModuleTarget(node.SchemaObjectName, "view", node);
             base.ExplicitVisit(node);
         }
@@ -787,6 +833,7 @@ internal static class TsqlScriptAnalyzer
 
         public override void ExplicitVisit(CreateOrAlterTriggerStatement node)
         {
+            HasCreateOrAlter = true;
             Module = ReadModuleTarget(node.Name, "trigger", node);
             base.ExplicitVisit(node);
         }
@@ -1138,16 +1185,22 @@ internal static class TsqlScriptAnalyzer
 internal sealed record TsqlScriptAnalysis(
     bool SyntaxValid,
     bool HasCreateOrAlter,
-    TsqlModuleTarget? Module,
+    TsqlModuleAnalysis[] Modules,
     TsqlObjectReference[] ObjectReferences,
     TsqlColumnReference[] ColumnReferences,
     TsqlUserTypeReference[] UserTypes,
-    TsqlParameterDefinition[] Parameters,
     TsqlTempTable[] TempTables,
     TsqlTempTableReference[] ExternalTempTables,
     TsqlTableVariable[] TableVariables,
     string[] CteNames,
-    TsqlValidationDiagnostic[] Diagnostics);
+    TsqlValidationDiagnostic[] Diagnostics)
+{
+    public TsqlModuleTarget? Module => Modules.FirstOrDefault()?.Target;
+
+    public TsqlParameterDefinition[] Parameters => Modules.FirstOrDefault()?.Parameters ?? [];
+}
+
+internal sealed record TsqlModuleAnalysis(TsqlModuleTarget Target, TsqlParameterDefinition[] Parameters);
 
 internal sealed record TsqlValidationDiagnostic(
     string Category,

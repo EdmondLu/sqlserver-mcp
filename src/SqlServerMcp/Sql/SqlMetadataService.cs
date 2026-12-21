@@ -2403,12 +2403,13 @@ public sealed partial class SqlMetadataService
         }
     }
 
-    private async Task<object> ValidateTsqlScriptCoreAsync(
+    internal async Task<object> ValidateTsqlScriptCoreAsync(
         string script,
         string? sourceName,
         IReadOnlySet<string>? plannedModules,
         string? detailLevel,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<TsqlModuleTarget, CancellationToken, Task<ValidationTarget>>? loadTarget = null)
     {
         var normalizedDetailLevel = NormalizeValidationDetailLevel(detailLevel);
         if (string.IsNullOrWhiteSpace(script))
@@ -2432,13 +2433,24 @@ public sealed partial class SqlMetadataService
             diagnostics,
             plannedModules,
             cancellationToken);
-        var target = analysis.Module is null
-            ? null
-            : await GetValidationTargetAsync(analysis.Module, cancellationToken);
-        if (target is { Exists: true })
+        loadTarget ??= GetValidationTargetAsync;
+        var targets = new List<ValidationTarget>(analysis.Modules.Length);
+        foreach (var module in analysis.Modules)
         {
-            AddTargetParameterContractDiagnostics(analysis.Parameters, target.Parameters, diagnostics);
+            cancellationToken.ThrowIfCancellationRequested();
+            var moduleTarget = await loadTarget(module.Target, cancellationToken);
+            targets.Add(moduleTarget);
+            if (moduleTarget.Exists)
+            {
+                AddTargetParameterContractDiagnostics(
+                    module.Parameters,
+                    moduleTarget.Parameters,
+                    diagnostics,
+                    analysis.Modules.Length > 1 ? module.Target : null);
+            }
         }
+
+        var target = targets.FirstOrDefault();
         var errorCount = diagnostics.Count(diagnostic => diagnostic.Severity == "error");
         var warningCount = diagnostics.Count(diagnostic => diagnostic.Severity == "warning");
         var warningCategories = diagnostics
@@ -2454,7 +2466,7 @@ public sealed partial class SqlMetadataService
                                      && (analysis.Module is null || analysis.HasCreateOrAlter);
         var targetComparisonState = analysis.Module is null
             ? "not_applicable"
-            : target is { Exists: false } ? "target_missing" : "not_compared";
+            : targets.Any(item => item.Exists) ? "not_compared" : "target_missing";
         var deploymentAssessment = EvaluateDeploymentReadiness(staticValidationPassed, targetComparisonState);
         var readyToDeployContract = BuildReadyToDeployContract(
             staticValidationPassed,
@@ -2533,6 +2545,22 @@ public sealed partial class SqlMetadataService
             ["tableVariables"] = analysis.TableVariables,
             ["elapsedMs"] = stopwatch.ElapsedMilliseconds
         };
+
+        if (analysis.Modules.Length > 1)
+        {
+            result["modules"] = analysis.Modules.Select((module, index) => new
+            {
+                module.Target.Schema,
+                module.Target.Name,
+                module.Target.Type,
+                module.Target.Line,
+                module.Target.Column,
+                targets[index].Exists,
+                status = targets[index].Exists ? "target_exists" : "target_missing",
+                parameterCount = targets[index].Parameters.Length,
+                localParameterCount = module.Parameters.Length
+            }).ToArray();
+        }
 
         return FinalizeTsqlValidationResult(result, normalizedDetailLevel);
     }
@@ -2762,9 +2790,9 @@ public sealed partial class SqlMetadataService
             .Where(reference => !reference.Name.Equals("inserted", StringComparison.OrdinalIgnoreCase))
             .Where(reference => !reference.Name.Equals("deleted", StringComparison.OrdinalIgnoreCase))
             .Where(reference => !analysis.CteNames.Contains(reference.Name, StringComparer.OrdinalIgnoreCase))
-            .Where(reference => analysis.Module is null
-                                || !reference.Schema.Equals(analysis.Module.Schema, StringComparison.OrdinalIgnoreCase)
-                                || !reference.Name.Equals(analysis.Module.Name, StringComparison.OrdinalIgnoreCase))
+            .Where(reference => !analysis.Modules.Any(module =>
+                reference.Schema.Equals(module.Target.Schema, StringComparison.OrdinalIgnoreCase)
+                && reference.Name.Equals(module.Target.Name, StringComparison.OrdinalIgnoreCase)))
             .Where(reference => string.IsNullOrWhiteSpace(reference.Server))
             .Where(reference => string.IsNullOrWhiteSpace(reference.Database)
                                 || reference.Database.Equals(_connectionFactory.CurrentDatabase, StringComparison.OrdinalIgnoreCase))
@@ -3059,15 +3087,16 @@ public sealed partial class SqlMetadataService
     private static void AddTargetParameterContractDiagnostics(
         IReadOnlyList<TsqlParameterDefinition> localParameters,
         IReadOnlyList<ValidationParameter> targetParameters,
-        List<TsqlValidationDiagnostic> diagnostics)
+        List<TsqlValidationDiagnostic> diagnostics,
+        TsqlModuleTarget? module)
     {
-        var localLookup = localParameters.ToDictionary(
-            parameter => parameter.Name,
-            StringComparer.OrdinalIgnoreCase);
-        var targetLookup = targetParameters.ToDictionary(
-            parameter => parameter.Name,
-            StringComparer.OrdinalIgnoreCase);
-        foreach (var local in localParameters)
+        var localLookup = localParameters
+            .GroupBy(parameter => parameter.Name, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
+        var targetLookup = targetParameters
+            .GroupBy(parameter => parameter.Name, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
+        foreach (var local in localLookup.Values)
         {
             if (!targetLookup.TryGetValue(local.Name, out var target))
             {
@@ -3097,14 +3126,16 @@ public sealed partial class SqlMetadataService
             }
         }
 
-        foreach (var target in targetParameters.Where(target => !localLookup.ContainsKey(target.Name)))
+        foreach (var target in targetLookup.Values.Where(target => !localLookup.ContainsKey(target.Name)))
         {
             diagnostics.Add(new TsqlValidationDiagnostic(
                 "type_warning",
                 "warning",
-                $"Target parameter '{target.Name}' is removed by the local script.",
-                null,
-                null,
+                module is null
+                    ? $"Target parameter '{target.Name}' is removed by the local script."
+                    : $"Target parameter '{target.Name}' is removed by the local script for '{module.Schema}.{module.Name}'.",
+                module?.Line,
+                module?.Column,
                 target.Name,
                 "Review existing callers before deployment."));
         }
@@ -4372,6 +4403,18 @@ public sealed partial class SqlMetadataService
     {
         var file = GetReadableCompareFile(filePath);
         var script = (await SqlFileTextDecoder.ReadSqlFileAsync(file.FullName, cancellationToken, MaxCompareFileBytes)).Text;
+        return await VerifyConfigPatchFileAsync(file.FullName, script, profile, includeValues, cancellationToken,
+            (sql, parameters, token) => QueryAsync(sql, parameters, reader => reader.GetNullableString("current_value"), token));
+    }
+
+    internal async Task<object> VerifyConfigPatchFileAsync(
+        string filePath,
+        string script,
+        string? profile,
+        bool includeValues,
+        CancellationToken cancellationToken,
+        Func<string, SqlParameter[], CancellationToken, Task<List<string?>>> readRows)
+    {
         var analysis = ConfigPatchAnalyzer.Analyze(script);
         var targets = _options.TextSearch.Targets
             .Where(target => target.Enabled)
@@ -4379,16 +4422,25 @@ public sealed partial class SqlMetadataService
                              || target.Profile.Equals(profile, StringComparison.OrdinalIgnoreCase))
             .ToArray();
         var items = new List<object>();
+        var verifiedTargets = new HashSet<TextSearchTargetOptions>();
+        var metadataCandidates = new List<(int Index, ConfigPatchExpectation Patch, TextSearchTargetOptions[] Targets)>();
         foreach (var patch in analysis.Patches)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var matchingTargets = targets.Where(target =>
+            var tableTargets = targets.Where(target =>
                     target.Schema.Equals(patch.Schema, StringComparison.OrdinalIgnoreCase)
-                    && target.Table.Equals(patch.Table, StringComparison.OrdinalIgnoreCase)
-                    && target.TextColumn.Equals(patch.Column, StringComparison.OrdinalIgnoreCase))
+                    && target.Table.Equals(patch.Table, StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+            var matchingTargets = tableTargets
+                .Where(target => target.TextColumn.Equals(patch.Column, StringComparison.OrdinalIgnoreCase))
                 .ToArray();
             if (matchingTargets.Length != 1)
             {
+                if (matchingTargets.Length == 0 && tableTargets.Any(target => IsMetadataColumn(target, patch.Column)))
+                {
+                    metadataCandidates.Add((items.Count, patch, tableTargets));
+                }
+
                 items.Add(new
                 {
                     patch.Schema,
@@ -4444,11 +4496,7 @@ public sealed partial class SqlMetadataService
                        FROM {QuoteIdentifier(target.Schema)}.{QuoteIdentifier(target.Table)}
                        WHERE {string.Join(" AND ", predicates)};
                        """;
-            var currentRows = await QueryAsync(
-                sql,
-                parameters,
-                reader => reader.GetNullableString("current_value"),
-                cancellationToken);
+            var currentRows = await readRows(sql, parameters, cancellationToken);
             if (currentRows.Count != 1)
             {
                 items.Add(new
@@ -4468,6 +4516,7 @@ public sealed partial class SqlMetadataService
             }
 
             var currentValue = currentRows[0];
+            verifiedTargets.Add(target);
             var state = ConfigPatchAnalyzer.EvaluateState(patch, currentValue);
             items.Add(new
             {
@@ -4496,25 +4545,55 @@ public sealed partial class SqlMetadataService
             });
         }
 
-        var itemElements = items.Select(item => JsonSerializer.SerializeToElement(item, JsonResponse.Options)).ToArray();
-        var states = itemElements.Select(item => item.GetProperty("deploymentState").GetString() ?? "inconclusive").ToArray();
+        // Metadata may precede the text assignment. Only skip it after a unique row was read on this table.
+        foreach (var (index, patch, tableTargets) in metadataCandidates)
+        {
+            if (tableTargets.Any(verifiedTargets.Contains))
+            {
+                items[index] = new
+                {
+                    patch.Schema,
+                    patch.Table,
+                    patch.Column,
+                    patch.Line,
+                    patch.Operation,
+                    deploymentState = "skipped",
+                    status = "metadata_column_skipped"
+                };
+            }
+        }
+
+        var states = items.Select(item => JsonSerializer.SerializeToElement(item, JsonResponse.Options))
+            .Select(item => item.GetProperty("deploymentState").GetString() ?? "inconclusive")
+            .Where(state => state != "skipped")
+            .ToArray();
         var deploymentState = AggregateDeploymentState(states);
         return new
         {
-            filePath = file.FullName,
+            filePath,
             profile,
             validationMode = "static_parse_and_allowlisted_readonly_lookup",
             executed = false,
             databaseWritten = false,
             syntaxValid = analysis.SyntaxValid,
             patchCount = analysis.Patches.Length,
-            verifiedCount = items.Count,
+            verifiedCount = states.Length,
             deploymentState,
             statusCounts = states.GroupBy(state => state, StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(group => group.Key, group => group.Count(), StringComparer.OrdinalIgnoreCase),
             diagnostics = analysis.Diagnostics,
             items
         };
+
+        static bool IsMetadataColumn(TextSearchTargetOptions target, string column) =>
+            column.Equals(target.UpdatedByColumn, StringComparison.OrdinalIgnoreCase)
+            || column.Equals(target.CreatedByColumn, StringComparison.OrdinalIgnoreCase)
+            || column.Equals(target.UpdatedAtColumn, StringComparison.OrdinalIgnoreCase)
+            || column.Equals(target.CreatedAtColumn, StringComparison.OrdinalIgnoreCase)
+            || target.LabelColumns.Contains(column, StringComparer.OrdinalIgnoreCase)
+            || column.ToLowerInvariant() is "version_number" or "version_no" or "version"
+                or "update_user" or "update_time" or "create_user" or "create_time"
+                or "updated_by" or "updated_at" or "created_by" or "created_at";
     }
 
     public async Task<object> FindFieldConsumersAsync(
@@ -11887,14 +11966,14 @@ public sealed partial class SqlMetadataService
         string Type,
         IReadOnlySet<string> Columns);
 
-    private sealed record ValidationTarget(
+    internal sealed record ValidationTarget(
         string Schema,
         string Name,
         string Type,
         bool Exists,
         ValidationParameter[] Parameters);
 
-    private sealed record ValidationParameter(string Name, string DataType);
+    internal sealed record ValidationParameter(string Name, string DataType);
 
     private sealed record TsqlObjectValidation(
         string Schema,
