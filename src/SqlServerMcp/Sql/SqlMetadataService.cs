@@ -803,7 +803,8 @@ public sealed partial class SqlMetadataService
         int sqlErrorNumber,
         string message,
         string? sql,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int? lineNumber = null)
     {
         if (sqlErrorNumber == 208)
         {
@@ -833,42 +834,25 @@ public sealed partial class SqlMetadataService
             return [];
         }
 
-        var referencedObjects = ExtractReferencedObjectNames(sql);
         var currentDatabase = _connectionFactory.CurrentDatabase;
-        if (referencedObjects.Count > 0)
-        {
-            var scope = ResolveReferencedObjectScope(referencedObjects, currentDatabase, _options);
-            var scopedRows = new List<(string? Database, string Schema, string ObjectName, string ColumnName)>();
-
-            foreach (var batch in scope.AllowedBatches)
+        var suggestions = await GetReferencedColumnSuggestionsAsync(invalidColumns, sql, lineNumber, currentDatabase,
+            _options, async batch =>
             {
                 var (scopedSql, scopedParameters) = BuildReferencedObjectColumnsQuery(batch.Objects);
-                try
-                {
-                    using var _ = _connectionFactory.UseDatabase(batch.Database);
-                    var batchRows = await QueryAsync(
-                        scopedSql,
-                        scopedParameters,
-                        reader => (
-                            Database: (string?)batch.Database,
-                            Schema: reader.GetString("schema_name"),
-                            ObjectName: reader.GetString("object_name"),
-                            ColumnName: reader.GetString("column_name")),
-                        cancellationToken);
-                    scopedRows.AddRange(batchRows);
-                }
-                catch (Exception) when (!cancellationToken.IsCancellationRequested && scope.AllowedBatches.Count > 1)
-                {
-                    // Preserve suggestions from remaining accessible databases if one cross-database query fails.
-                }
-            }
-
-            return RankColumnSuggestions(
-                invalidColumns,
-                scopedRows,
-                scope.AllowedReferences,
-                currentDatabase,
-                scope.SkippedNotes);
+                using var _ = _connectionFactory.UseDatabase(batch.Database);
+                return await QueryAsync(
+                    scopedSql,
+                    scopedParameters,
+                    reader => (
+                        Database: (string?)batch.Database,
+                        Schema: reader.GetString("schema_name"),
+                        ObjectName: reader.GetString("object_name"),
+                        ColumnName: reader.GetString("column_name")),
+                    cancellationToken);
+            }, cancellationToken);
+        if (suggestions is not null)
+        {
+            return suggestions;
         }
 
         var unscopedParameters = new List<SqlParameter>(invalidColumns.Length);
@@ -910,6 +894,41 @@ public sealed partial class SqlMetadataService
         return RankColumnSuggestions(invalidColumns, rows, currentDatabase: currentDatabase);
     }
 
+    internal static async Task<string[]?> GetReferencedColumnSuggestionsAsync(
+        IReadOnlyList<string> invalidColumns, string? sql, int? lineNumber, string currentDatabase,
+        SqlServerMcpOptions options,
+        Func<ReferencedDatabaseBatch, Task<List<(string? Database, string Schema, string ObjectName, string ColumnName)>>> lookup,
+        CancellationToken cancellationToken)
+    {
+        var references = ExtractReferencedObjectNames(sql, lineNumber, out var lineScoped);
+        while (true)
+        {
+            var scope = ResolveReferencedObjectScope(references, currentDatabase, options);
+            var rows = new List<(string? Database, string Schema, string ObjectName, string ColumnName)>();
+            foreach (var batch in scope.AllowedBatches)
+            {
+                try
+                {
+                    rows.AddRange(await lookup(batch));
+                }
+                catch (Exception) when (!cancellationToken.IsCancellationRequested && (lineScoped || scope.AllowedBatches.Count > 1))
+                {
+                    // Try other accessible databases or the full script if the statement lookup failed.
+                }
+            }
+
+            if (!lineScoped || rows.Count > 0)
+            {
+                // Only a script without any references should use the existing unscoped column search.
+                return references.Count == 0 ? null : RankColumnSuggestions(
+                    invalidColumns, rows, scope.AllowedReferences, currentDatabase, scope.SkippedNotes);
+            }
+
+            references = ExtractReferencedObjectNames(sql);
+            lineScoped = false;
+        }
+    }
+
     internal static string[] ExtractInvalidColumnNames(string? message)
     {
         if (string.IsNullOrWhiteSpace(message))
@@ -941,8 +960,14 @@ public sealed partial class SqlMetadataService
         return results.ToArray();
     }
 
-    internal static IReadOnlyList<(string? Database, string? Schema, string Name)> ExtractReferencedObjectNames(string? sql)
+    internal static IReadOnlyList<(string? Database, string? Schema, string Name)> ExtractReferencedObjectNames(
+        string? sql, int? lineNumber = null)
+        => ExtractReferencedObjectNames(sql, lineNumber, out _);
+
+    private static IReadOnlyList<(string? Database, string? Schema, string Name)> ExtractReferencedObjectNames(
+        string? sql, int? lineNumber, out bool lineScoped)
     {
+        lineScoped = false;
         if (string.IsNullOrWhiteSpace(sql))
         {
             return [];
@@ -957,6 +982,16 @@ public sealed partial class SqlMetadataService
             var parser = new TSql180Parser(initialQuotedIdentifiers: true);
             using var reader = new StringReader(sql);
             var fragment = parser.Parse(reader, out _);
+            if (lineNumber is > 0 && fragment is TSqlScript script)
+            {
+                var finder = new StatementAtLineVisitor(lineNumber.Value);
+                script.Accept(finder);
+                if (finder.Target is not null && finder.StatementCount > 1)
+                {
+                    fragment = finder.Target;
+                    lineScoped = true;
+                }
+            }
             if (fragment is not null)
             {
                 fragment.Accept(new ReferencedObjectCollector(results, seen, cteNames));
@@ -968,7 +1003,7 @@ public sealed partial class SqlMetadataService
             // Fall through to best-effort regex extraction when SQL is partially malformed.
         }
 
-        if (results.Count == 0)
+        if (!lineScoped && results.Count == 0)
         {
             foreach (Match match in FallbackReferencedTableRegex.Matches(sql))
             {
@@ -986,6 +1021,42 @@ public sealed partial class SqlMetadataService
         }
 
         return results;
+    }
+
+    private sealed class StatementAtLineVisitor(int lineNumber) : TSqlFragmentVisitor
+    {
+        private bool _ambiguous;
+        public int StatementCount { get; private set; }
+        public TSqlStatement? Target { get; private set; }
+
+        public override void Visit(TSqlStatement node)
+        {
+            StatementCount++;
+            var tokens = node.ScriptTokenStream;
+            if (tokens is null || node.FirstTokenIndex < 0 || node.LastTokenIndex < node.FirstTokenIndex
+                || node.LastTokenIndex >= tokens.Count || tokens[node.FirstTokenIndex].Line > lineNumber)
+            {
+                return;
+            }
+
+            // Token lines mark their start. The final literal or quoted identifier can span lines.
+            var last = tokens[node.LastTokenIndex];
+            var endLine = last.Line + (last.Text?.Count(c => c == '\n') ?? 0);
+            if (lineNumber > endLine || _ambiguous)
+            {
+                return;
+            }
+
+            // ScriptDom visits parents first. Prefer their nested statement, but a line shared
+            // by sibling statements has no reliable owner without an error column.
+            if (Target is not null && node.FirstTokenIndex > Target.LastTokenIndex)
+            {
+                _ambiguous = true;
+                Target = null;
+                return;
+            }
+            Target = node;
+        }
     }
 
     internal sealed record ReferencedDatabaseBatch(

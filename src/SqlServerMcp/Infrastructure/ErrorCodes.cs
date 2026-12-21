@@ -16,6 +16,12 @@ public static class ErrorCodes
     public const string SqlParseFailed = "SQL_PARSE_FAILED";
     public const string SqlInvalidObject = "SQL_INVALID_OBJECT";
     public const string SqlInvalidColumn = "SQL_INVALID_COLUMN";
+    public const string SqlRemotePrepareFailed = "SQL_REMOTE_PREPARE_FAILED";
+    public const string SqlAmbiguousColumn = "SQL_AMBIGUOUS_COLUMN";
+    public const string SqlAggregateUsageError = "SQL_AGGREGATE_USAGE_ERROR";
+    public const string SqlOrderedAggregateConflict = "SQL_ORDERED_AGGREGATE_CONFLICT";
+    public const string SqlStringAggOverflow = "SQL_STRING_AGG_OVERFLOW";
+    public const string SqlDeadlockVictim = "SQL_DEADLOCK_VICTIM";
     public const string SqlInvalidType = "SQL_INVALID_TYPE";
     public const string SqlParameterMismatch = "SQL_PARAMETER_MISMATCH";
     public const string SqlSyntaxError = "SQL_SYNTAX_ERROR";

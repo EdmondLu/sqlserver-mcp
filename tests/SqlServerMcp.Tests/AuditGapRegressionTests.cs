@@ -572,6 +572,151 @@ public sealed class AuditGapRegressionTests
         Assert.Equal(["dbo.AppForm columns (2): id, usable"], noMatchOnRefTable);
     }
 
+    [Theory]
+    [InlineData("get_query_store_summary", "{}", ErrorCodes.CredentialNotFound)]
+    [InlineData("get_query_store_summary", """{"name":""}""", ErrorCodes.CredentialNotFound)]
+    [InlineData("get_query_store_summary", """{"name":"sales.Orders"}""", ErrorCodes.CredentialNotFound)]
+    [InlineData("get_query_store_summary", """{"includeAdhoc":false,"executionType":"aborted","snippetLength":80,"includeWaitStats":true}""", ErrorCodes.CredentialNotFound)]
+    [InlineData("get_query_store_summary", """{"executionType":"bad"}""", ErrorCodes.ConfigInvalid)]
+    [InlineData("get_query_store_summary", """{"name":"OtherDb.dbo.Orders"}""", ErrorCodes.ConfigInvalid)]
+    [InlineData("get_query_store_plan", """{"planId":"123"}""", ErrorCodes.CredentialNotFound)]
+    [InlineData("get_query_store_plan", """{"planId":"123","name":"MainDb.sales.Orders"}""", ErrorCodes.CredentialNotFound)]
+    [InlineData("get_query_store_plan", """{"planId":"123","schema":"hr","name":"sales.Orders"}""", ErrorCodes.ConfigInvalid)]
+    [InlineData("get_query_store_plan", """{"planId":"123","database":"OtherDb"}""", ErrorCodes.ConfigInvalid)]
+    [InlineData("get_query_store_plan", """{"planId":"123","name":"[]"}""", ErrorCodes.ConfigInvalid)]
+    public async Task QueryStore_ToolBindingHonorsScopeAndDatabasePolicy(string toolName, string arguments, string expected)
+    {
+        var (provider, tools) = BuildServerServices();
+        using (provider)
+        {
+            var tool = tools[toolName];
+            var schema = tool.ProtocolTool.InputSchema;
+            var required = schema.TryGetProperty("required", out var fields)
+                ? fields.EnumerateArray().Select(field => field.GetString()).ToArray() : [];
+            Assert.DoesNotContain("name", required);
+            Assert.Equal(toolName == "get_query_store_plan", required.Contains("planId"));
+
+            // Valid requests reach only the fake credential reader. Invalid requests fail before it.
+            var handler = McpToolCallFilter.Apply((ctx, ct) => tool.InvokeAsync(ctx, ct));
+            var result = await handler(CreateContext(provider, tool, toolName, arguments), CancellationToken.None);
+            using var json = ParseContent(result);
+            Assert.Equal(expected, json.RootElement.GetProperty("errorCode").GetString());
+        }
+    }
+
+    [Theory]
+    [InlineData(1, "pb_web_form")]
+    [InlineData(3, "LogSource")]
+    [InlineData(4, "LogSource")]
+    [InlineData(5, "LogSource")]
+    [InlineData(6, "LogSource")]
+    [InlineData(7, "LogSource")]
+    [InlineData(8, "LogSource")]
+    [InlineData(9, "OtherTable")]
+    public void Sql207_LocatesMultilineStatementAcrossBatchesAndExcludesCteAliases(int line, string table)
+    {
+        const string sql = """
+            SELECT id FROM dbo.pb_web_form;
+            GO
+            WITH LogRows AS (
+                SELECT id FROM dbo.LogSource
+            )
+            SELECT
+                bad_column
+            FROM LogRows;
+            SELECT id FROM dbo.OtherTable;
+            """;
+        Assert.Equal([(null, "dbo", table)], SqlMetadataService.ExtractReferencedObjectNames(sql, line));
+    }
+
+    [Theory]
+    [InlineData(3, "Updated")]
+    [InlineData(4, "Inserted")]
+    [InlineData(5, "Deleted")]
+    [InlineData(8, "Selected")]
+    public void Sql207_PrefersNestedStatementInsideIfBranch(int line, string table)
+    {
+        const string sql = """
+            IF EXISTS (SELECT 1 FROM dbo.Flags)
+            BEGIN
+                UPDATE dbo.Updated SET bad = 1;
+                INSERT INTO dbo.Inserted (bad) VALUES (1);
+                DELETE FROM dbo.Deleted WHERE bad = 1;
+            END
+            ELSE
+                SELECT bad FROM dbo.Selected;
+            """;
+        Assert.Equal([(null, "dbo", table)], SqlMetadataService.ExtractReferencedObjectNames(sql, line));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(2)]
+    [InlineData(100)]
+    public void Sql207_NoMatchingStatementFallsBackToScript(int? line)
+    {
+        const string sql = "SELECT id FROM dbo.A;\n-- gap\nSELECT id FROM dbo.B;";
+        Assert.Equal([(null, "dbo", "A"), (null, "dbo", "B")], SqlMetadataService.ExtractReferencedObjectNames(sql, line));
+    }
+
+    [Fact]
+    public void Sql207_SharedLineCannotDisambiguateSiblingStatements()
+    {
+        const string sql = "SELECT id FROM dbo.A; SELECT missing_column FROM dbo.B;";
+        Assert.Equal([(null, "dbo", "A"), (null, "dbo", "B")], SqlMetadataService.ExtractReferencedObjectNames(sql, 1));
+    }
+
+    [Fact]
+    public void Sql207_IncludesFinalMultilineTokenAndKeepsCtesLocal()
+    {
+        const string sql = "WITH Logs AS (SELECT id FROM dbo.A) SELECT id FROM Logs;\n"
+            + "SELECT missing FROM Logs WHERE message = N'first\nsecond'";
+        Assert.Equal([(null, null, "Logs")], SqlMetadataService.ExtractReferencedObjectNames(sql, 3));
+    }
+
+    [Fact]
+    public async Task Sql207_StatementLookupInlinesCompactTableWithoutLookingUpUnrelatedWideTables()
+    {
+        var sql = "SELECT * FROM dbo.pb_web_form;\nSELECT * FROM dbo.WideTable;\n"
+            + new string('\n', 35) + "SELECT missing FROM dbo.smSysConfigLogs;";
+        var requested = new List<string>();
+        var suggestions = await SqlMetadataService.GetReferencedColumnSuggestionsAsync(
+            ["missing"], sql, 38, "MainDb", CreateOptions(), batch =>
+            {
+                requested.AddRange(batch.Objects.Select(o => o.Name));
+                return Task.FromResult(Enumerable.Range(1, 15)
+                    .Select(i => ((string?)batch.Database, "dbo", "smSysConfigLogs", $"col{i}")).ToList());
+            }, CancellationToken.None);
+        Assert.Equal(["smSysConfigLogs"], requested);
+        Assert.StartsWith("dbo.smSysConfigLogs columns (15):", Assert.Single(Assert.IsType<string[]>(suggestions)));
+    }
+
+    [Theory]
+    [InlineData("SELECT bad FROM dbo.NoColumns;", 2)]
+    [InlineData("SELECT bad FROM #temp;", 1)]
+    [InlineData("SELECT bad FROM BlockedDb.dbo.Secret;", 1)]
+    [InlineData("SELECT bad;", 1)]
+    public async Task Sql207_FallsBackToAllowedScriptObjectsOnlyWhenStatementHasNoVisibleColumns(string statement, int expectedLookups)
+    {
+        var calls = 0;
+        var suggestions = await SqlMetadataService.GetReferencedColumnSuggestionsAsync(
+            ["bad"], "SELECT id FROM dbo.Visible;\n" + statement, 2, "MainDb", CreateOptions(), batch =>
+            {
+                Assert.Equal("MainDb", batch.Database);
+                calls++;
+                var rows = new List<(string?, string, string, string)>();
+                if (batch.Objects.Any(o => o.Name == "Visible"))
+                {
+                    rows.Add(("MainDb", "dbo", "Visible", "id"));
+                }
+                return Task.FromResult(rows);
+            }, CancellationToken.None);
+        Assert.Equal(expectedLookups, calls);
+        Assert.Contains("dbo.Visible columns (1): id", Assert.IsType<string[]>(suggestions));
+    }
+
     [Fact]
     public void Sql207_ScopedSuggestions_FilterQueryByReferencedTables_AndNeverMixUnrelatedTables()
     {

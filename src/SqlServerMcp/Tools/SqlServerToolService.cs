@@ -48,15 +48,25 @@ public sealed class SqlServerToolService
                 ignoreDeclaredName, diffMode, maxHunks, maxDiffLinesPerSide, cancellationToken, leftDb, otherDatabase);
         }, schema, name, database: TryResolveObjectDatabase(database, schema, name));
 
-    public Task<CallToolResult> GetQueryStoreSummaryAsync(string schema, string name, string? since, string? until,
-        int? limit, string? sortBy, CancellationToken cancellationToken, string? database = null)
-        => ExecuteObjectAsync("get_query_store_summary", database, schema, name,
-            (s, n) => _metadataService.GetQueryStoreSummaryAsync(s, n, since, until, limit, sortBy, cancellationToken));
+    public Task<CallToolResult> GetQueryStoreSummaryAsync(string schema, string? name, string? since, string? until,
+        int? limit, string? sortBy, CancellationToken cancellationToken, string? database = null,
+        bool includeAdhoc = true, string? executionType = null, int? snippetLength = null, bool includeWaitStats = false)
+        => ExecuteQueryStoreAsync("get_query_store_summary", database, schema, name,
+            (s, n) => _metadataService.GetQueryStoreSummaryAsync(s, n, since, until, limit, sortBy, cancellationToken,
+                includeAdhoc, executionType, snippetLength, includeWaitStats));
 
-    public Task<CallToolResult> GetQueryStorePlanAsync(string schema, string name, string planId, bool includeXml,
+    public Task<CallToolResult> GetQueryStorePlanAsync(string schema, string? name, string planId, bool includeXml,
         CancellationToken cancellationToken, string? database = null)
-        => ExecuteObjectAsync("get_query_store_plan", database, schema, name,
+        => ExecuteQueryStoreAsync("get_query_store_plan", database, schema, name,
             (s, n) => _metadataService.GetQueryStorePlanAsync(s, n, planId, includeXml, cancellationToken));
+
+    private Task<CallToolResult> ExecuteQueryStoreAsync(string tool, string? database, string schema, string? name,
+        Func<string, string?, Task<object>> action)
+        => string.IsNullOrWhiteSpace(name)
+            ? ExecuteAsync(tool, () => action(schema, null), database: database)
+            : ExecuteObjectAsync(tool, database, schema, name, (s, n) => string.IsNullOrWhiteSpace(n)
+                ? throw new SqlMcpException(ErrorCodes.ConfigInvalid, "A qualified Query Store object name cannot be empty.")
+                : action(s, n));
 
     public Task<CallToolResult> FindObjectsAsync(
         string keyword,
@@ -955,7 +965,7 @@ public sealed class SqlServerToolService
             LogToolError(toolName, stopwatch.ElapsedMilliseconds, schema, objectName, loggedSql, ex.ErrorCode, ex.Message, effectiveDatabase);
             var suggestions = ex.Suggestions.Count > 0
                 ? ex.Suggestions
-                : await GetSqlErrorSuggestionsSafeAsync(ex.SqlErrorNumber, ex.Message, sql, effectiveDatabase);
+                : await GetSqlErrorSuggestionsSafeAsync(ex.SqlErrorNumber, ex.Message, sql, effectiveDatabase, toolName, ex.LineNumber);
             return JsonResponse.ErrorResult(
                 toolName,
                 ex.ErrorCode,
@@ -1033,7 +1043,7 @@ public sealed class SqlServerToolService
             var effectiveDatabase = effectiveDatabaseOverride ?? TryGetEffectiveDatabase(database);
             var errorCode = ClassifySqlError(ex.Number);
             LogToolError(toolName, stopwatch.ElapsedMilliseconds, schema, objectName, loggedSql, errorCode, ex.Message, effectiveDatabase);
-            var suggestions = await GetSqlErrorSuggestionsSafeAsync(ex.Number, ex.Message, sql, effectiveDatabase);
+            var suggestions = await GetSqlErrorSuggestionsSafeAsync(ex.Number, ex.Message, sql, effectiveDatabase, toolName, ex.LineNumber);
             return JsonResponse.ErrorResult(
                 toolName,
                 errorCode,
@@ -1089,8 +1099,14 @@ public sealed class SqlServerToolService
         {
             207 => ErrorCodes.SqlInvalidColumn,
             208 => ErrorCodes.SqlInvalidObject,
+            8180 => ErrorCodes.SqlRemotePrepareFailed,
+            209 => ErrorCodes.SqlAmbiguousColumn,
+            130 or 144 or 8124 => ErrorCodes.SqlAggregateUsageError,
+            8711 => ErrorCodes.SqlOrderedAggregateConflict,
+            9829 => ErrorCodes.SqlStringAggOverflow,
+            1205 => ErrorCodes.SqlDeadlockVictim,
             2715 => ErrorCodes.SqlInvalidType,
-            229 or 262 or 300 => ErrorCodes.SqlServerPermissionRequired,
+            229 or 262 or 297 or 300 or 8189 => ErrorCodes.SqlServerPermissionRequired,
             201 or 8144 => ErrorCodes.SqlParameterMismatch,
             102 or 156 => ErrorCodes.SqlSyntaxError,
             13609 => ErrorCodes.SqlInvalidJson,
@@ -1109,6 +1125,12 @@ public sealed class SqlServerToolService
             ErrorCodes.SqlConnectionFailed => SqlConnectionFactory.ConnectionFailedHint,
             ErrorCodes.SqlInvalidObject => "Use resolve_object to find the intended table, view, procedure, or function.",
             ErrorCodes.SqlInvalidColumn => "Use describe_table or find_column to inspect available columns.",
+            ErrorCodes.SqlRemotePrepareFailed => "SQL Server could not prepare a remote OPENQUERY or parameterized statement (sp_prepare). Inspect the embedded invalid column or object message and verify the remote schema and columns inside OPENQUERY. Use describe_table for local objects.",
+            ErrorCodes.SqlAmbiguousColumn => "Qualify the ambiguous column with its table alias, for example A.create_time.",
+            ErrorCodes.SqlAggregateUsageError => "SQL Server disallows nested aggregates or subqueries inside an aggregate or GROUP BY, and mixing outer and local columns inside a correlated aggregate. Pre-compute the expression in a CTE, derived table, CROSS APPLY or OUTER APPLY.",
+            ErrorCodes.SqlOrderedAggregateConflict => "STRING_AGG calls with WITHIN GROUP in the same query scope have incompatible ORDER BY clauses. Align the sort expressions and directions or split the aggregates into separate CTEs or subqueries.",
+            ErrorCodes.SqlStringAggOverflow => "STRING_AGG exceeded 8,000 bytes. Cast the input expression to NVARCHAR(MAX) inside STRING_AGG using CAST(... AS NVARCHAR(MAX)) or CONVERT(NVARCHAR(MAX), ...).",
+            ErrorCodes.SqlDeadlockVictim => "SQL Server chose this query as a deadlock victim. Retry the read-only query. Consider WITH (NOLOCK) only if dirty reads are acceptable for diagnostics.",
             ErrorCodes.SqlInvalidType => "Use validate_tsql_script to verify referenced user-defined types.",
             ErrorCodes.SqlParameterMismatch => "Inspect the target procedure parameters or validate the T-SQL script.",
             ErrorCodes.SqlSyntaxError => "Use validate_tsql_script for line-and-column syntax diagnostics.",
@@ -1117,7 +1139,7 @@ public sealed class SqlServerToolService
             ErrorCodes.SqlCollationConflict => "Apply an explicit COLLATE clause (such as COLLATE DATABASE_DEFAULT) on string comparisons, joins, or STRING_AGG inputs.",
             ErrorCodes.SqlLinkedServerError => "SQL Server's OLE DB / linked-server provider rejected the remote query or metadata request. Verify the remote catalog/schema inside OPENQUERY and check linked-server connectivity.",
             ErrorCodes.SqlFunctionExecutionRestricted => "SQL Server rejected an operation inside a referenced function. Inspect the function and its dependencies with get_module_definition/get_callees. Repeating SHOWPLAN or relaxing the MCP read-only guard will not repair the function.",
-            ErrorCodes.SqlServerPermissionRequired => "SQL Server denied the submitted query. Call health_check to inspect SQL effective permissions and MCP policy separately; SQL error 300 identifies the SQL Server permission layer as the final blocker.",
+            ErrorCodes.SqlServerPermissionRequired => "SQL Server denied the submitted query. Call health_check to inspect effective SQL permissions separately from MCP policy, including server state or trace permissions for sys.traces.",
             _ => null
         };
     }
@@ -1129,6 +1151,12 @@ public sealed class SqlServerToolService
             ErrorCodes.SqlConnectionFailed => ["Stop retrying SQL tools on SQL_CONNECTION_FAILED and immediately remind the user to check intranet/VPN connectivity."],
             ErrorCodes.SqlInvalidObject => ["Call resolve_object with the reported object name."],
             ErrorCodes.SqlInvalidColumn => ["Call describe_table for the source object.", "Call find_column with the reported column name."],
+            ErrorCodes.SqlRemotePrepareFailed => ["Check the underlying provider error and column names inside OPENQUERY.", "For local objects, compare sp_prepare parameters and columns with describe_table."],
+            ErrorCodes.SqlAmbiguousColumn => ["Use the intended table alias (for example A.create_time) in SELECT, JOIN, WHERE and ORDER BY."],
+            ErrorCodes.SqlAggregateUsageError => ["Move the inner calculation into a CTE or CROSS APPLY and aggregate its result column in the outer query."],
+            ErrorCodes.SqlOrderedAggregateConflict => ["Use identical WITHIN GROUP (ORDER BY ...) clauses or join separately aggregated CTEs."],
+            ErrorCodes.SqlStringAggOverflow => ["Use STRING_AGG(CAST(value AS NVARCHAR(MAX)), N',') so the input is widened before aggregation."],
+            ErrorCodes.SqlDeadlockVictim => ["Retry the read-only query after a short delay. If deadlocks recur, narrow the read or inspect blocking."],
             ErrorCodes.SqlInvalidType => ["Call validate_tsql_script and inspect unresolved types."],
             ErrorCodes.SqlParameterMismatch => ["Compare supplied arguments with the module parameter definition."],
             ErrorCodes.SqlSyntaxError => ["Call validate_tsql_script to get parser diagnostics."],
@@ -1144,7 +1172,9 @@ public sealed class SqlServerToolService
         int? sqlErrorNumber,
         string message,
         string? sql,
-        string? effectiveDatabase)
+        string? effectiveDatabase,
+        string toolName,
+        int? lineNumber)
     {
         if (sqlErrorNumber is not (207 or 208))
         {
@@ -1156,11 +1186,14 @@ public sealed class SqlServerToolService
             using var _ = string.IsNullOrWhiteSpace(effectiveDatabase)
                 ? null
                 : _connectionFactory.UseDatabase(effectiveDatabase);
+            // Both read-only commands prepend one SET line to the user script.
+            var scriptLine = toolName is "run_readonly_batch" or "run_readonly_query" ? lineNumber - 1 : lineNumber;
             return await _metadataService.GetSqlErrorSuggestionsAsync(
                 sqlErrorNumber.Value,
                 message,
                 sql,
-                CancellationToken.None);
+                CancellationToken.None,
+                scriptLine);
         }
         catch (Exception suggestionError)
         {
