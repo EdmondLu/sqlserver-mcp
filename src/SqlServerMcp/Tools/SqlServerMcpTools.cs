@@ -23,25 +23,30 @@ public static class SqlServerMcpTools
         CancellationToken cancellationToken = default)
         => service.CompareModulesAsync(schema, name, otherSchema, otherName, ignoreDeclaredName, diffMode, maxHunks, maxDiffLinesPerSide, cancellationToken, database, otherDatabase);
 
-    [McpServerTool(ReadOnly = true), Description("Bounded Query Store performance history for one object in the current database. Returns execution-weighted statement/plan metrics by execution type, without loading plan XML. Prefer this over hand-written Query Store joins. Not a live blocking monitor; no data is not proof of no executions.")]
+    [McpServerTool(ReadOnly = true), Description("Rank Query Store statement/plan groups across a database or for one object. Includes ad-hoc queries by default. Returns execution-weighted metrics by execution type without loading plan XML. No data does not prove no executions.")]
     public static Task<CallToolResult> GetQueryStoreSummary(
         SqlServerToolService service,
-        [Description("Exact object name; use find_objects if uncertain.")] string name,
-        [Description("Object schema in the current database.")] string schema = "dbo",
+        [Description("Optional object, schema.object or database.schema.object. Omit for database-wide Top-N.")] string? name = null,
+        [Description("Object schema when name is supplied.")] string schema = "dbo",
         [Description("Window start, ISO 8601 with Z or UTC offset. Defaults to 24 hours before until.")] string? since = null,
         [Description("Window end, ISO 8601 with Z or UTC offset. Defaults to now. Window must be <=31 days; boundary intervals may include executions outside it.")] string? until = null,
         [Description("Number of statement/plan/execution-type groups, 1..50; default 10.")] int? limit = null,
-        [Description("total_duration (default), avg_duration, cpu, logical_reads, memory, or executions.")] string? sortBy = null,
+        [Description("total_duration (default), avg_duration, max_duration, cpu, logical_reads, logical_writes, log_bytes_used (SQL Server 2017+), memory, or executions.")] string? sortBy = null,
         [Description("Optional target database from allowedDatabases.")] string? database = null,
-        CancellationToken cancellationToken = default)
-        => service.GetQueryStoreSummaryAsync(schema, name, since, until, limit, sortBy, cancellationToken, database);
+        CancellationToken cancellationToken = default,
+        [Description("Include ad-hoc queries (object_id = 0) in database-wide results.")] bool includeAdhoc = true,
+        [Description("all (default), regular, aborted, or exception.")] string? executionType = null,
+        [Description("Query text snippet length, default 240, clamped to 80..1024.")] int? snippetLength = null,
+        [Description("Also return the top 15 wait categories for the selected scope and window (SQL Server 2017+).")] bool includeWaitStats = false)
+        => service.GetQueryStoreSummaryAsync(schema, name, since, until, limit, sortBy, cancellationToken, database,
+            includeAdhoc, executionType, snippetLength, includeWaitStats);
 
-    [McpServerTool(ReadOnly = true), Description("Read one bounded stored Query Store plan belonging to the specified object and summarize XML locally. Does not execute the statement or perform XML analysis on SQL Server. Returns a compiled plan, not an actual execution plan.")]
+    [McpServerTool(ReadOnly = true), Description("Read one bounded Query Store plan by planId in the selected database. Optionally verify object ownership. Summarizes compiled plan XML locally without executing the statement.")]
     public static Task<CallToolResult> GetQueryStorePlan(
         SqlServerToolService service,
-        [Description("Exact object name from get_query_store_summary.")] string name,
         [Description("Positive Query Store plan_id as a decimal string, preserving bigint precision.")] string planId,
-        [Description("Object schema in the current database.")] string schema = "dbo",
+        [Description("Optional object, schema.object or database.schema.object for ownership verification. Omit for ad-hoc plans.")] string? name = null,
+        [Description("Object schema when name is supplied.")] string schema = "dbo",
         [Description("Include complete raw XML; default false. Plans over the byte limit are rejected without partial parsing.")] bool includeXml = false,
         [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)

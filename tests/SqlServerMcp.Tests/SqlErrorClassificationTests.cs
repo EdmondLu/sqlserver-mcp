@@ -30,6 +30,26 @@ public sealed class SqlErrorClassificationTests
         Assert.Equal(expected, SqlServerToolService.ClassifySqlError(number));
     }
 
+    [Theory]
+    [InlineData(8180, "SQL_REMOTE_PREPARE_FAILED", "OPENQUERY", "describe_table")]
+    [InlineData(209, "SQL_AMBIGUOUS_COLUMN", "alias", "A.create_time")]
+    [InlineData(130, "SQL_AGGREGATE_USAGE_ERROR", "aggregate", "CTE")]
+    [InlineData(144, "SQL_AGGREGATE_USAGE_ERROR", "GROUP BY", "CROSS APPLY")]
+    [InlineData(8124, "SQL_AGGREGATE_USAGE_ERROR", "outer", "CTE")]
+    [InlineData(8711, "SQL_ORDERED_AGGREGATE_CONFLICT", "STRING_AGG", "WITHIN GROUP (ORDER BY")]
+    [InlineData(9829, "SQL_STRING_AGG_OVERFLOW", "8,000 bytes", "NVARCHAR(MAX)")]
+    [InlineData(1205, "SQL_DEADLOCK_VICTIM", "dirty reads", "Retry")]
+    [InlineData(297, "SQL_SERVER_PERMISSION_REQUIRED", "health_check", "sqlServerEffectivePermissions")]
+    [InlineData(8189, "SQL_SERVER_PERMISSION_REQUIRED", "sys.traces", "health_check")]
+    public void FrequentErrors_ProvideSpecificRecoverySteps(int number, string expected, string hint, string action)
+    {
+        var code = SqlServerToolService.ClassifySqlError(number);
+        Assert.Equal(expected, code);
+        Assert.Contains(hint, SqlServerToolService.BuildSqlErrorHint(code), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(SqlServerToolService.BuildSqlErrorSuggestions(code),
+            suggestion => suggestion.Contains(action, StringComparison.OrdinalIgnoreCase));
+    }
+
     [Fact]
     public void KnownFailures_ReturnHintsThatAvoidRepeatingTheSameQuery()
     {
