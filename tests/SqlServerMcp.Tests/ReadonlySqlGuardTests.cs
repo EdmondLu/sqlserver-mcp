@@ -22,6 +22,7 @@ public sealed class ReadonlySqlGuardTests
 
         guard.ValidateReadonlyBatch("SELECT 1 AS id INTO #items; SELECT * FROM #items; DROP TABLE #items;");
         Assert.Contains("DROP TABLE #temp", batchQualified.Hint);
+        Assert.Contains("TRUNCATE TABLE #temp", batchQualified.Hint);
         Assert.Contains("IF/BEGIN..END", batchQualified.Hint);
         Assert.Contains("SET NOCOUNT ON", batchQualified.Hint);
     }
@@ -291,6 +292,8 @@ public sealed class ReadonlySqlGuardTests
     [Theory]
     [InlineData("SET NOCOUNT ON; SELECT 1;")]
     [InlineData("DROP TABLE #items; SELECT 1;")]
+    [InlineData("TRUNCATE TABLE #t; SELECT 1;")]
+    [InlineData("SELECT 1 AS id INTO #t; IF 1=1 TRUNCATE TABLE [#t]; SELECT * FROM #t;")]
     [InlineData("DECLARE @t TABLE (id INT); IF EXISTS(SELECT 1 FROM @t) SELECT 1; ELSE SELECT 2;")]
     [InlineData("IF 1=1 BEGIN IF 2=2 SELECT 1; END ELSE BEGIN DROP TABLE IF EXISTS #a, [#b]; END")]
     [InlineData("IF 1=0 DROP TABLE #a; ELSE BEGIN SELECT 1; END")]
@@ -354,6 +357,32 @@ public sealed class ReadonlySqlGuardTests
         var guard = new ReadonlySqlGuard(CreateOptions());
         var ex = Assert.Throws<SqlMcpException>(() => guard.ValidateReadonlyBatch($"IF 1=0 DROP TABLE IF EXISTS {targets}; SELECT 1;"));
         Assert.Contains("DROP TABLE is allowed only for local #temp tables.", ex.Detail);
+    }
+
+    [Theory]
+    [InlineData("dbo.t")]
+    [InlineData("t")]
+    [InlineData("##t")]
+    [InlineData("[##t]")]
+    [InlineData("[#]")]
+    [InlineData("dbo.#t")]
+    [InlineData("tempdb..#t")]
+    [InlineData("SampleDb.dbo.#t")]
+    public void Batch_TruncateRequiresAnUnqualifiedLocalTemp(string target)
+    {
+        var guard = new ReadonlySqlGuard(CreateOptions());
+        var ex = Assert.Throws<SqlMcpException>(() => guard.ValidateReadonlyBatch($"IF 1=0 TRUNCATE TABLE {target}; SELECT 1;"));
+        Assert.Equal(ErrorCodes.SqlGuardRejected, ex.ErrorCode);
+        Assert.Contains("TRUNCATE TABLE is allowed only for local #temp tables.", ex.Detail);
+    }
+
+    [Fact]
+    public void Batch_RejectsFourPartTruncateAtParseTime()
+    {
+        var guard = new ReadonlySqlGuard(CreateOptions());
+        var ex = Assert.Throws<SqlMcpException>(() =>
+            guard.ValidateReadonlyBatch("TRUNCATE TABLE SomeServer.SampleDb.dbo.#t; SELECT 1;"));
+        Assert.Equal(ErrorCodes.SqlParseFailed, ex.ErrorCode);
     }
 
     [Fact]

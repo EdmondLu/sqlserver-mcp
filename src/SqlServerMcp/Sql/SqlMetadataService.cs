@@ -4966,7 +4966,32 @@ public sealed partial class SqlMetadataService
     {
         internal string? Text { get; private set; }
 
-        internal async Task<(string Sql, SqlSourceFile? SourceFile)> ResolveAsync(CancellationToken cancellationToken)
+        internal SqlTemplateReplacement[] Replacements { get; private set; } = [];
+        internal string? InlineSql => sql;
+
+        internal object WithAdvice(object result)
+        {
+            if (!string.IsNullOrWhiteSpace(sqlFile) || sql is not { Length: > 4000 })
+            {
+                return result;
+            }
+
+            var payload = JsonSerializer.SerializeToNode(result, JsonResponse.Options)!.AsObject();
+            payload["advice"] = $"Inline SQL was {sql.Length} chars. For iterative tuning or repeated runs, save it to a local .sql file, edit in place, and pass sqlFile.";
+            return payload;
+        }
+
+        internal async Task<(string Sql, SqlSourceFile? SourceFile)> ResolveAsync(
+            CancellationToken cancellationToken, IReadOnlyDictionary<string, object?>? templateValues = null)
+        {
+            var (text, source) = await ReadAsync(cancellationToken);
+            var template = ApplySqlTemplateValues(text, templateValues);
+            Text = template.Sql;
+            Replacements = template.Replacements;
+            return (Text, source);
+        }
+
+        private async Task<(string Sql, SqlSourceFile? SourceFile)> ReadAsync(CancellationToken cancellationToken)
         {
             if (string.IsNullOrWhiteSpace(sqlFile))
             {
@@ -4975,8 +5000,7 @@ public sealed partial class SqlMetadataService
                     throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Either 'sql' or 'sqlFile' is required.");
                 }
 
-                Text = sql;
-                return (Text, null);
+                return (sql, null);
             }
 
             if (!string.IsNullOrWhiteSpace(sql))
@@ -4985,8 +5009,7 @@ public sealed partial class SqlMetadataService
             }
 
             var file = await SqlFileTextDecoder.ReadSqlFileAsync(sqlFile, cancellationToken);
-            Text = file.Text;
-            return (Text, new SqlSourceFile(file.FullPath, file.EncodingName, file.ByteLength));
+            return (file.Text, new SqlSourceFile(file.FullPath, file.EncodingName, file.ByteLength));
         }
     }
 
@@ -5018,53 +5041,53 @@ public sealed partial class SqlMetadataService
         bool includeXml = false,
         CancellationToken cancellationToken = default,
         string? sqlFile = null,
-        int? timeoutSeconds = null)
-        => ExplainQueryPlanCoreAsync(new SqlInput(sql, sqlFile), includeXml, cancellationToken, timeoutSeconds);
+        int? timeoutSeconds = null,
+        IReadOnlyDictionary<string, object?>? templateValues = null,
+        IReadOnlyDictionary<string, object?>? sessionContext = null)
+        => ExplainQueryPlanCoreAsync(new SqlInput(sql, sqlFile), includeXml, cancellationToken, timeoutSeconds, templateValues, sessionContext);
 
     internal async Task<object> ExplainQueryPlanCoreAsync(
         SqlInput input,
         bool includeXml,
         CancellationToken cancellationToken,
-        int? timeoutSeconds)
+        int? timeoutSeconds,
+        IReadOnlyDictionary<string, object?>? templateValues = null,
+        IReadOnlyDictionary<string, object?>? sessionContext = null)
     {
         var commandTimeout = ResolveCommandTimeoutSeconds(timeoutSeconds);
-        var (sql, sourceFile) = await input.ResolveAsync(cancellationToken);
+        var (sql, sourceFile) = await input.ResolveAsync(cancellationToken, templateValues);
+        var context = ValidateSessionContext(sessionContext);
         _sqlGuard.ValidateShowplanQuery(sql, _connectionFactory.CurrentDatabase);
 
         var stopwatch = Stopwatch.StartNew();
         await using var connection = await _connectionFactory.OpenConnectionAsync(cancellationToken);
 
-        await ExecuteNonQueryAsync(connection, "SET SHOWPLAN_XML ON;", cancellationToken, commandTimeout);
-        try
-        {
-            await using var command = CreateCommand(connection, sql, commandTimeout);
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await using var session = new ReadonlySession(connection, commandTimeout);
+        await session.StartAsync(context, cancellationToken, showplan: true);
+        await using var command = CreateCommand(connection, sql, commandTimeout);
+        command.Transaction = session.Transaction;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
 
-            var plans = new List<string>();
-            while (await reader.ReadAsync(cancellationToken))
+        var plans = new List<string>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            if (!reader.IsDBNull(0))
             {
-                if (!reader.IsDBNull(0))
-                {
-                    var plan = Convert.ToString(reader.GetValue(0), CultureInfo.InvariantCulture) ?? string.Empty;
-                    plans.Add(sourceFile is null ? plan : RemoveShowplanStatementText(plan));
-                }
+                var plan = Convert.ToString(reader.GetValue(0), CultureInfo.InvariantCulture) ?? string.Empty;
+                plans.Add(sourceFile is null ? plan : RemoveShowplanStatementText(plan));
             }
+        }
 
-            stopwatch.Stop();
-            return new
-            {
-                sourceFile,
-                statementCount = plans.Count,
-                summary = SummarizeShowplanXml(plans),
-                xmlIncluded = includeXml,
-                showplanXml = includeXml ? plans : null,
-                elapsedMs = stopwatch.ElapsedMilliseconds
-            };
-        }
-        finally
+        stopwatch.Stop();
+        return input.WithAdvice(new
         {
-            await ExecuteNonQueryAsync(connection, "SET SHOWPLAN_XML OFF;", CancellationToken.None, commandTimeout);
-        }
+            sourceFile,
+            statementCount = plans.Count,
+            summary = SummarizeShowplanXml(plans),
+            xmlIncluded = includeXml,
+            showplanXml = includeXml ? plans : null,
+            elapsedMs = stopwatch.ElapsedMilliseconds
+        });
     }
 
     internal static string RemoveShowplanStatementText(string plan)
@@ -5079,26 +5102,30 @@ public sealed partial class SqlMetadataService
         string? sql = null,
         CancellationToken cancellationToken = default,
         string? sqlFile = null,
-        int? timeoutSeconds = null)
-        => ExplainQueryPlanAsync(sql, false, cancellationToken, sqlFile, timeoutSeconds);
+        int? timeoutSeconds = null,
+        IReadOnlyDictionary<string, object?>? templateValues = null,
+        IReadOnlyDictionary<string, object?>? sessionContext = null)
+        => ExplainQueryPlanAsync(sql, false, cancellationToken, sqlFile, timeoutSeconds, templateValues, sessionContext);
 
     public Task<object> DescribeQueryResultAsync(
         string? sql = null,
         IReadOnlyDictionary<string, object?>? parameters = null,
         IReadOnlyDictionary<string, object?>? templateValues = null,
         CancellationToken cancellationToken = default,
-        string? sqlFile = null)
-        => DescribeQueryResultCoreAsync(new SqlInput(sql, sqlFile), parameters, templateValues, cancellationToken);
+        string? sqlFile = null,
+        IReadOnlyDictionary<string, object?>? sessionContext = null)
+        => DescribeQueryResultCoreAsync(new SqlInput(sql, sqlFile), parameters, templateValues, cancellationToken, sessionContext);
 
     internal async Task<object> DescribeQueryResultCoreAsync(
         SqlInput input,
         IReadOnlyDictionary<string, object?>? parameters,
         IReadOnlyDictionary<string, object?>? templateValues,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyDictionary<string, object?>? sessionContext = null)
     {
-        var (sql, sourceFile) = await input.ResolveAsync(cancellationToken);
-        var template = ApplySqlTemplateValues(sql, templateValues);
-        _sqlGuard.ValidateReadonlyQuery(template.Sql, _connectionFactory.CurrentDatabase);
+        var (sql, sourceFile) = await input.ResolveAsync(cancellationToken, templateValues);
+        var context = ValidateSessionContext(sessionContext);
+        _sqlGuard.ValidateReadonlyQuery(sql, _connectionFactory.CurrentDatabase);
 
         var parameterSpecs = BuildUserSqlParameters(parameters);
         const string metadataSql = """
@@ -5123,7 +5150,7 @@ public sealed partial class SqlMetadataService
         var rows = await QueryAsync(
             metadataSql,
             [
-                new("@tsql", SqlDbType.NVarChar, -1) { Value = template.Sql },
+                new("@tsql", SqlDbType.NVarChar, -1) { Value = sql },
                 new("@params", SqlDbType.NVarChar, -1)
                 {
                     Value = parameterSpecs.Count == 0
@@ -5145,21 +5172,21 @@ public sealed partial class SqlMetadataService
                 reader.GetNullableInt32("error_severity"),
                 reader.GetNullableInt32("error_state"),
                 reader.GetNullableString("error_message")),
-            cancellationToken);
+            cancellationToken, sessionContext: context);
 
         var error = rows.FirstOrDefault(row => row.ErrorNumber is not null);
 
-        return new
+        var result = new
         {
             ok = error is null,
             sourceFile,
             parameters = parameterSpecs.Select(ToParameterSummary).ToArray(),
-            template = template.Replacements.Length == 0
+            template = input.Replacements.Length == 0
                 ? null
                 : new
                 {
-                    applied = template.Replacements.Any(replacement => replacement.Applied),
-                    replacements = template.Replacements.Select(replacement => new
+                    applied = input.Replacements.Any(replacement => replacement.Applied),
+                    replacements = input.Replacements.Select(replacement => new
                     {
                         replacement.Placeholder,
                         replacement.Applied,
@@ -5194,6 +5221,7 @@ public sealed partial class SqlMetadataService
                     errorMessage = error.ErrorMessage
                 }
         };
+        return error is null ? input.WithAdvice(result) : result;
     }
 
     internal static object BuildResultColumn(string name, string key, int ordinal, string dataType, DbColumn? schema)
@@ -5337,8 +5365,10 @@ public sealed partial class SqlMetadataService
         string? sqlFile = null,
         int? timeoutSeconds = null,
         bool includeColumnTypes = false,
-        string? rowFormat = null)
-        => RunReadonlyQueryCoreAsync(new SqlInput(sql, sqlFile), parameters, maxRows, cursor, cancellationToken, timeoutSeconds, includeColumnTypes, rowFormat);
+        string? rowFormat = null,
+        IReadOnlyDictionary<string, object?>? templateValues = null,
+        IReadOnlyDictionary<string, object?>? sessionContext = null)
+        => RunReadonlyQueryCoreAsync(new SqlInput(sql, sqlFile), parameters, maxRows, cursor, cancellationToken, timeoutSeconds, includeColumnTypes, rowFormat, templateValues, sessionContext);
 
     internal async Task<object> RunReadonlyQueryCoreAsync(
         SqlInput input,
@@ -5348,24 +5378,35 @@ public sealed partial class SqlMetadataService
         CancellationToken cancellationToken,
         int? timeoutSeconds,
         bool includeColumnTypes,
-        string? rowFormat)
+        string? rowFormat,
+        IReadOnlyDictionary<string, object?>? templateValues = null,
+        IReadOnlyDictionary<string, object?>? sessionContext = null)
     {
         var commandTimeout = ResolveCommandTimeoutSeconds(timeoutSeconds);
         rowFormat = NormalizeRowFormat(rowFormat);
-        var (sql, sourceFile) = await input.ResolveAsync(cancellationToken);
+        var (sql, sourceFile) = await input.ResolveAsync(cancellationToken, templateValues);
+        var context = ValidateSessionContext(sessionContext);
         _sqlGuard.ValidateReadonlyQuery(sql, _connectionFactory.CurrentDatabase);
 
         var parameterSpecs = BuildUserSqlParameters(parameters);
         var effectiveMaxRows = _options.Limits.ClampRows(maxRows);
-        var fingerprint = ComputeSha256Hex(
-            $"run_readonly_query\n{sql}\n{JsonSerializer.Serialize(parameters, JsonResponse.Options)}");
+        var fingerprintText = $"run_readonly_query\n{sql}\n{JsonSerializer.Serialize(parameters, JsonResponse.Options)}";
+        if (context is not null)
+        {
+            fingerprintText += $"\n{JsonSerializer.Serialize(context.OrderBy(pair => pair.Key, StringComparer.Ordinal))}";
+        }
+
+        var fingerprint = ComputeSha256Hex(fingerprintText);
         var offset = DecodeCursor(cursor, fingerprint);
         var stopwatch = Stopwatch.StartNew();
 
         await using var connection = await _connectionFactory.OpenConnectionAsync(cancellationToken);
+        await using var session = new ReadonlySession(connection, commandTimeout);
+        await session.StartAsync(context, cancellationToken);
         await using var command = CreateCommand(
             connection,
             $"SET LOCK_TIMEOUT {_options.Limits.LockTimeoutMs};\n{sql}", commandTimeout);
+        command.Transaction = session.Transaction;
         foreach (var parameter in parameterSpecs.Select(CreateSqlParameter))
         {
             command.Parameters.Add(parameter);
@@ -5414,11 +5455,12 @@ public sealed partial class SqlMetadataService
             estimatedBytes,
             truncationReasons.Count == 0 ? null : string.Join(",", truncationReasons),
             hint,
-            sql,
+            input.InlineSql ?? sql,
             parameters,
             parameterSpecs.Select(ToParameterSummary).ToArray(),
             stopwatch.ElapsedMilliseconds,
-            sourceFile, rowFormat, includeColumnTypes, timeoutSeconds);
+            sourceFile, rowFormat, includeColumnTypes, timeoutSeconds, templateValues, sessionContext);
+        result = input.WithAdvice(result);
         EnsureQueryResultBudget(result);
         return result;
     }
@@ -5431,8 +5473,10 @@ public sealed partial class SqlMetadataService
         string? sqlFile = null,
         int? timeoutSeconds = null,
         bool includeColumnTypes = false,
-        string? rowFormat = null)
-        => RunReadonlyBatchCoreAsync(new SqlInput(sql, sqlFile), parameters, maxRows, cancellationToken, timeoutSeconds, includeColumnTypes, rowFormat);
+        string? rowFormat = null,
+        IReadOnlyDictionary<string, object?>? templateValues = null,
+        IReadOnlyDictionary<string, object?>? sessionContext = null)
+        => RunReadonlyBatchCoreAsync(new SqlInput(sql, sqlFile), parameters, maxRows, cancellationToken, timeoutSeconds, includeColumnTypes, rowFormat, templateValues, sessionContext);
 
     internal async Task<object> RunReadonlyBatchCoreAsync(
         SqlInput input,
@@ -5441,11 +5485,14 @@ public sealed partial class SqlMetadataService
         CancellationToken cancellationToken,
         int? timeoutSeconds,
         bool includeColumnTypes,
-        string? rowFormat)
+        string? rowFormat,
+        IReadOnlyDictionary<string, object?>? templateValues = null,
+        IReadOnlyDictionary<string, object?>? sessionContext = null)
     {
         var commandTimeout = ResolveCommandTimeoutSeconds(timeoutSeconds);
         rowFormat = NormalizeRowFormat(rowFormat);
-        var (sql, sourceFile) = await input.ResolveAsync(cancellationToken);
+        var (sql, sourceFile) = await input.ResolveAsync(cancellationToken, templateValues);
+        var context = ValidateSessionContext(sessionContext);
         _sqlGuard.ValidateReadonlyBatch(sql, _connectionFactory.CurrentDatabase);
         var parameterSpecs = BuildUserSqlParameters(parameters);
         var effectiveMaxRows = _options.Limits.ClampRows(maxRows);
@@ -5461,15 +5508,13 @@ public sealed partial class SqlMetadataService
         var totalRowCount = 0;
 
         await using var connection = await _connectionFactory.OpenConnectionAsync(cancellationToken);
-        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(
-            System.Data.IsolationLevel.ReadCommitted,
-            cancellationToken);
-        try
+        await using (var session = new ReadonlySession(connection, commandTimeout))
         {
+            await session.StartAsync(context, cancellationToken, batch: true);
             await using var command = CreateCommand(
                 connection,
                 $"SET NOCOUNT ON; SET LOCK_TIMEOUT {_options.Limits.LockTimeoutMs};\n{sql}", commandTimeout);
-            command.Transaction = transaction;
+            command.Transaction = session.Transaction;
             foreach (var parameter in parameterSpecs.Select(CreateSqlParameter))
             {
                 command.Parameters.Add(parameter);
@@ -5500,10 +5545,6 @@ public sealed partial class SqlMetadataService
                 resultSets.Add(set.ToBatchResultSet(resultSetCount - 1, effectiveMaxRows, _options.Limits.MaxTextLength));
             }
             while (await reader.NextResultAsync(cancellationToken));
-        }
-        finally
-        {
-            await transaction.RollbackAsync(CancellationToken.None);
         }
 
         stopwatch.Stop();
@@ -5537,6 +5578,7 @@ public sealed partial class SqlMetadataService
             parameterSpecs.Select(ToParameterSummary).ToArray(),
             stopwatch.ElapsedMilliseconds,
             sourceFile, rowFormat);
+        result = input.WithAdvice(result);
         EnsureQueryResultBudget(result);
         return result;
     }
@@ -5563,8 +5605,36 @@ public sealed partial class SqlMetadataService
         SqlSourceFile? sourceFile = null,
         string rowFormat = "objects",
         bool includeColumnTypes = false,
-        int? timeoutSeconds = null)
+        int? timeoutSeconds = null,
+        IReadOnlyDictionary<string, object?>? templateValues = null,
+        IReadOnlyDictionary<string, object?>? sessionContext = null)
     {
+        Dictionary<string, object?>? nextRequest = null;
+        if (rowLimitTruncated)
+        {
+            nextRequest = new()
+            {
+                ["sql"] = sourceFile is null ? sql : null,
+                ["sqlFile"] = sourceFile?.Path,
+                ["rowFormat"] = rowFormat,
+                ["includeColumnTypes"] = includeColumnTypes,
+                ["timeoutSeconds"] = timeoutSeconds,
+                ["parameters"] = requestParameters,
+                ["maxRows"] = maxRows,
+                ["cursor"] = nextCursor,
+                ["requiresDeterministicOrder"] = true
+            };
+            if (templateValues is { Count: > 0 })
+            {
+                nextRequest["templateValues"] = templateValues;
+            }
+
+            if (sessionContext is { Count: > 0 })
+            {
+                nextRequest["sessionContext"] = sessionContext;
+            }
+        }
+
         return new
         {
             sourceFile,
@@ -5594,20 +5664,7 @@ public sealed partial class SqlMetadataService
                 reason = truncationReason,
                 hint
             },
-            nextRequest = rowLimitTruncated
-                ? new
-                {
-                    sql = sourceFile is null ? sql : null,
-                    sqlFile = sourceFile?.Path,
-                    rowFormat,
-                    includeColumnTypes,
-                    timeoutSeconds,
-                    parameters = requestParameters,
-                    maxRows,
-                    cursor = nextCursor,
-                    requiresDeterministicOrder = true
-                }
-                : null,
+            nextRequest,
             parameters = parameterSummaries,
             elapsedMs
         };
@@ -8598,12 +8655,21 @@ public sealed partial class SqlMetadataService
         IEnumerable<SqlParameter> parameters,
         Func<SqlDataReader, T> map,
         CancellationToken cancellationToken,
-        int? commandTimeoutSeconds = null)
+        int? commandTimeoutSeconds = null,
+        IReadOnlyDictionary<string, object?>? sessionContext = null)
     {
         try
         {
             await using var connection = await _connectionFactory.OpenConnectionAsync(cancellationToken);
+            await using var session = sessionContext is null ? null
+                : new ReadonlySession(connection, commandTimeoutSeconds ?? _options.Limits.CommandTimeoutSeconds);
+            if (session is not null)
+            {
+                await session.StartAsync(sessionContext, cancellationToken);
+            }
+
             await using var command = CreateCommand(connection, sql, commandTimeoutSeconds);
+            command.Transaction = session?.Transaction;
             foreach (var parameter in parameters)
             {
                 command.Parameters.Add(parameter);
@@ -8644,16 +8710,6 @@ public sealed partial class SqlMetadataService
                 ex.Number,
                 ex.LineNumber);
         }
-    }
-
-    private async Task ExecuteNonQueryAsync(
-        SqlConnection connection,
-        string sql,
-        CancellationToken cancellationToken,
-        int? commandTimeoutSeconds = null)
-    {
-        await using var command = CreateCommand(connection, sql, commandTimeoutSeconds);
-        await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
     internal SqlCommand CreateCommand(SqlConnection connection, string sql, int? commandTimeoutSeconds = null)
@@ -10664,6 +10720,7 @@ public sealed partial class SqlMetadataService
 
         var result = sql;
         var replacements = new List<SqlTemplateReplacement>();
+        var named = new Dictionary<string, (string Value, int Index)>(StringComparer.Ordinal);
         var seen = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var (rawKey, rawValue) in templateValues)
@@ -10675,10 +10732,18 @@ public sealed partial class SqlMetadataService
                     ErrorCodes.ConfigInvalid,
                     "Duplicate SQL template placeholder.",
                     placeholder,
-                    "Use unique placeholder keys such as 0 or {0}.");
+                    "Use unique placeholder keys. 0 and {0} refer to the same placeholder.");
             }
 
             var value = ConvertSqlTemplateValue(rawValue);
+            if (placeholder[0] == ':')
+            {
+                named.Add(placeholder, (value, replacements.Count));
+                replacements.Add(new SqlTemplateReplacement(placeholder, false, 0, value.Length));
+                continue;
+            }
+
+            // Preserve the existing textual, sequential replacement semantics for numeric UI fragments.
             var occurrences = CountOccurrences(result, placeholder);
             if (occurrences > 0)
             {
@@ -10692,12 +10757,55 @@ public sealed partial class SqlMetadataService
                 value.Length));
         }
 
+        if (named.Count > 0)
+        {
+            result = ReplaceNamedPlaceholders(result, named, replacements);
+        }
+
         return new SqlTemplateApplication(result, replacements.ToArray());
+    }
+
+    private static string ReplaceNamedPlaceholders(
+        string sql,
+        Dictionary<string, (string Value, int Index)> named,
+        List<SqlTemplateReplacement> replacements)
+    {
+        // ScriptDom tokenizes quoted text, nested comments and :: separately. Match the entire
+        // adjacent token (including SQL keywords), never a prefix, and never rescan inserted SQL.
+        var tokens = new TSql180Parser(initialQuotedIdentifiers: true).GetTokenStream(new StringReader(sql), out _);
+        var result = new StringBuilder(sql.Length);
+        var start = 0;
+        for (var i = 0; i + 1 < tokens.Count; i++)
+        {
+            var colon = tokens[i];
+            if (colon.TokenType != TSqlTokenType.Colon || (colon.Offset > 0 && sql[colon.Offset - 1] == ':'))
+            {
+                continue;
+            }
+
+            var name = tokens[i + 1];
+            if (name.Offset != colon.Offset + 1 || !named.TryGetValue(":" + name.Text, out var match))
+            {
+                continue;
+            }
+
+            result.Append(sql, start, colon.Offset - start).Append(match.Value);
+            start = name.Offset + name.Text.Length;
+            var info = replacements[match.Index];
+            replacements[match.Index] = info with { Applied = true, Occurrences = info.Occurrences + 1 };
+        }
+
+        return start == 0 ? sql : result.Append(sql, start, sql.Length - start).ToString();
     }
 
     private static string NormalizeSqlTemplatePlaceholder(string rawKey)
     {
         var key = rawKey.Trim();
+        if (Regex.IsMatch(key, @"^:[A-Za-z_][A-Za-z0-9_]*$"))
+        {
+            return key;
+        }
+
         var match = Regex.Match(key, @"^(?:\{(?<index>\d{1,3})\}|(?<index>\d{1,3}))$");
         if (!match.Success)
         {
@@ -10705,7 +10813,7 @@ public sealed partial class SqlMetadataService
                 ErrorCodes.ConfigInvalid,
                 "Invalid SQL template placeholder.",
                 rawKey,
-                "Use numeric UI placeholders such as 0 or {0}.");
+                "Use 0, {0}, or a case-sensitive name such as :PageIndex (colon required).");
         }
 
         return $"{{{match.Groups["index"].Value}}}";

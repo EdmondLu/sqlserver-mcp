@@ -7,6 +7,10 @@ namespace SqlServerMcp.Tools;
 [McpServerToolType]
 public static class SqlServerMcpTools
 {
+    private const string SqlFileGuidance = "Prefer sqlFile (write to a local .sql file and iterate via small edits) for SQL over ~60 lines / 3 KB or any SQL run more than once; use inline sql only for short one-off queries.";
+    private const string TemplateHelp = "Raw SQL fragments for numeric (0 or {0}) or case-sensitive named keys (include the colon, e.g. :PageIndex). Named keys skip literals, quoted identifiers and comments. Final SQL is guarded. Use parameters for data where supported.";
+    private const string SessionHelp = "Set SESSION_CONTEXT for this call only, e.g. { \"curr.company.pt_id\": 1 }. Up to 20 keys (1-128 chars). Values: null, string (up to 4000 chars), number or boolean.";
+
     [McpServerTool(ReadOnly = true), Description("Compare two deployed SQL module definitions in the current database without local files. Returns hashes, token/text matches and bounded original line diffs. Can ignore only the declared module name, preserving every body reference and literal. Does not prove behavioral equivalence or deployment history.")]
     public static Task<CallToolResult> CompareModules(
         SqlServerToolService service,
@@ -569,7 +573,7 @@ public static class SqlServerMcpTools
         return service.FindPageBySaveProcedureAsync(name, profile, limit, cancellationToken, database);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Run one guarded read-only SELECT or WITH CTE query with optional named parameters. Use describe_query_result first when only result shape is needed. Supply either sql or sqlFile.")]
+    [McpServerTool(ReadOnly = true), Description("Run one guarded read-only SELECT or WITH CTE query with optional named parameters. Use describe_query_result first when only result shape is needed. " + SqlFileGuidance)]
     public static Task<CallToolResult> RunReadonlyQuery(
         SqlServerToolService service,
         [Description("Single read-only SELECT or WITH CTE query.")] string? sql = null,
@@ -581,12 +585,14 @@ public static class SqlServerMcpTools
         [Description("Absolute local SQL file path (up to 4 MiB). Supply exactly one of sql or sqlFile.")] string? sqlFile = null,
         [Description("Command timeout in seconds, from 1 to limits.maxCommandTimeoutSeconds. Defaults to limits.commandTimeoutSeconds.")] int? timeoutSeconds = null,
         [Description("Include SQL type, nullability, length, precision and scale in columns.")] bool includeColumnTypes = false,
-        [Description("objects (default) uses column keys. compact returns arrays in column ordinal order.")] string? rowFormat = null)
+        [Description("objects (default) uses column keys. compact returns arrays in column ordinal order.")] string? rowFormat = null,
+        [Description(TemplateHelp)] Dictionary<string, object?>? templateValues = null,
+        [Description(SessionHelp)] Dictionary<string, object?>? sessionContext = null)
     {
-        return service.RunReadonlyQueryAsync(sql, parameters, maxRows, cursor, cancellationToken, database, sqlFile, timeoutSeconds, includeColumnTypes, rowFormat);
+        return service.RunReadonlyQueryAsync(sql, parameters, maxRows, cursor, cancellationToken, database, sqlFile, timeoutSeconds, includeColumnTypes, rowFormat, templateValues, sessionContext);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Run a guarded diagnostic batch with IF/BEGIN..END, safe SET options, local variables, local #temp writes and DROP TABLE #temp, and SELECT result sets. Permanent writes, EXEC and explicit transactions are rejected. The transaction is always rolled back. Supply either sql or sqlFile.")]
+    [McpServerTool(ReadOnly = true), Description("Run a guarded diagnostic batch with IF/BEGIN..END, safe SET options, local variables, local #temp writes, TRUNCATE TABLE #temp and DROP TABLE #temp, and SELECT result sets. Permanent writes, EXEC and explicit transactions are rejected. The transaction is always rolled back. " + SqlFileGuidance)]
     public static Task<CallToolResult> RunReadonlyBatch(
         SqlServerToolService service,
         [Description("Guarded diagnostic batch with at least one SELECT result set. Business-table writes, EXEC, dynamic SQL, DDL beyond local #temp creation, indexing and cleanup, explicit transactions, sequence advancement, and cross-database violations are rejected.")] string? sql = null,
@@ -597,9 +603,11 @@ public static class SqlServerMcpTools
         [Description("Absolute local SQL file path (up to 4 MiB). Supply exactly one of sql or sqlFile.")] string? sqlFile = null,
         [Description("Command timeout in seconds, from 1 to limits.maxCommandTimeoutSeconds. Defaults to limits.commandTimeoutSeconds.")] int? timeoutSeconds = null,
         [Description("Include SQL type, nullability, length, precision and scale in columns.")] bool includeColumnTypes = false,
-        [Description("objects (default) uses column keys. compact returns arrays in column ordinal order.")] string? rowFormat = null)
+        [Description("objects (default) uses column keys. compact returns arrays in column ordinal order.")] string? rowFormat = null,
+        [Description(TemplateHelp)] Dictionary<string, object?>? templateValues = null,
+        [Description(SessionHelp)] Dictionary<string, object?>? sessionContext = null)
     {
-        return service.RunReadonlyBatchAsync(sql, parameters, maxRows, cancellationToken, database, sqlFile, timeoutSeconds, includeColumnTypes, rowFormat);
+        return service.RunReadonlyBatchAsync(sql, parameters, maxRows, cancellationToken, database, sqlFile, timeoutSeconds, includeColumnTypes, rowFormat, templateValues, sessionContext);
     }
 
     [McpServerTool(ReadOnly = true), Description("Read exactly one text or binary LOB selected by one guarded read-only query. Hashes the complete value and returns a bounded resumable chunk without MaxTextLength truncation; check hasMore=false (nextCursor=null) for end-of-LOB (partial=true only indicates the returned chunk is a subset of the full value, including the final chunk when offset > 0). Optional offset jumps directly to a 0-based position; optional searchTerms scan the complete text value; optional ReportString inspection validates Base64/GZip/UTF-8/XML bytes.")]
@@ -729,20 +737,21 @@ public static class SqlServerMcpTools
             targetAttributeValue);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Describe the result columns for one guarded read-only SELECT or WITH CTE query without executing it, optionally applying explicit UI SQL template replacements first. Supply either sql or sqlFile.")]
+    [McpServerTool(ReadOnly = true), Description("Describe the result columns for one guarded read-only SELECT or WITH CTE query without executing it, optionally applying explicit UI SQL template replacements first. " + SqlFileGuidance)]
     public static Task<CallToolResult> DescribeQueryResult(
         SqlServerToolService service,
         [Description("Single read-only SELECT or WITH CTE query to describe.")] string? sql = null,
         [Description("Optional named SQL parameters used to infer parameter definitions.")] Dictionary<string, object?>? parameters = null,
-        [Description("Optional UI SQL template replacements such as { \"0\": \"1=1\" } for placeholders like {0}. Values are raw SQL fragments and the final SQL is still validated as read-only.")] Dictionary<string, object?>? templateValues = null,
+        [Description(TemplateHelp)] Dictionary<string, object?>? templateValues = null,
         [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default,
-        [Description("Absolute local SQL file path (up to 4 MiB). Supply exactly one of sql or sqlFile.")] string? sqlFile = null)
+        [Description("Absolute local SQL file path (up to 4 MiB). Supply exactly one of sql or sqlFile.")] string? sqlFile = null,
+        [Description(SessionHelp)] Dictionary<string, object?>? sessionContext = null)
     {
-        return service.DescribeQueryResultAsync(sql, parameters, templateValues, cancellationToken, database, sqlFile);
+        return service.DescribeQueryResultAsync(sql, parameters, templateValues, cancellationToken, database, sqlFile, sessionContext);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Return an actionable SQL Server estimated-plan summary without executing the target query; SHOWPLAN XML is optional. File plans omit statement text. Supply either sql or sqlFile.")]
+    [McpServerTool(ReadOnly = true), Description("Return an actionable SQL Server estimated-plan summary without executing the target query; SHOWPLAN XML is optional. File plans omit statement text. " + SqlFileGuidance)]
     public static Task<CallToolResult> ExplainQueryPlan(
         SqlServerToolService service,
         [Description("Single read-only SELECT or WITH CTE query to explain.")] string? sql = null,
@@ -750,21 +759,25 @@ public static class SqlServerMcpTools
         [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default,
         [Description("Absolute local SQL file path (up to 4 MiB). Supply exactly one of sql or sqlFile.")] string? sqlFile = null,
-        [Description("Command timeout in seconds, from 1 to limits.maxCommandTimeoutSeconds. Defaults to limits.commandTimeoutSeconds.")] int? timeoutSeconds = null)
+        [Description("Command timeout in seconds, from 1 to limits.maxCommandTimeoutSeconds. Defaults to limits.commandTimeoutSeconds.")] int? timeoutSeconds = null,
+        [Description(TemplateHelp)] Dictionary<string, object?>? templateValues = null,
+        [Description(SessionHelp)] Dictionary<string, object?>? sessionContext = null)
     {
-        return service.ExplainQueryPlanAsync(sql, includeXml, cancellationToken, database, sqlFile, timeoutSeconds);
+        return service.ExplainQueryPlanAsync(sql, includeXml, cancellationToken, database, sqlFile, timeoutSeconds, templateValues, sessionContext);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Return only the compact estimated execution-plan summary for a guarded read-only SELECT or WITH CTE query. Supply either sql or sqlFile.")]
+    [McpServerTool(ReadOnly = true), Description("Return only the compact estimated execution-plan summary for a guarded read-only SELECT or WITH CTE query. " + SqlFileGuidance)]
     public static Task<CallToolResult> ExplainQueryPlanSummary(
         SqlServerToolService service,
         [Description("Single read-only SELECT or WITH CTE query to explain.")] string? sql = null,
         [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default,
         [Description("Absolute local SQL file path (up to 4 MiB). Supply exactly one of sql or sqlFile.")] string? sqlFile = null,
-        [Description("Command timeout in seconds, from 1 to limits.maxCommandTimeoutSeconds. Defaults to limits.commandTimeoutSeconds.")] int? timeoutSeconds = null)
+        [Description("Command timeout in seconds, from 1 to limits.maxCommandTimeoutSeconds. Defaults to limits.commandTimeoutSeconds.")] int? timeoutSeconds = null,
+        [Description(TemplateHelp)] Dictionary<string, object?>? templateValues = null,
+        [Description(SessionHelp)] Dictionary<string, object?>? sessionContext = null)
     {
-        return service.ExplainQueryPlanSummaryAsync(sql, cancellationToken, database, sqlFile, timeoutSeconds);
+        return service.ExplainQueryPlanSummaryAsync(sql, cancellationToken, database, sqlFile, timeoutSeconds, templateValues, sessionContext);
     }
 
     [McpServerTool(ReadOnly = true), Description("Run independent metadata lookups in parallel with per-request parameters. Supported operations: resolve_object, describe_table, get_indexes, find_column, get_module_definition, compare_module_to_file, compare_table_to_file, and verify_config_patch_file.")]

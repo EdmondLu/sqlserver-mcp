@@ -138,13 +138,24 @@ public sealed class ToolRegistrationTests
             CredentialTarget = "unused"
         });
         var tools = provider.GetServices<McpServerTool>().ToDictionary(t => t.ProtocolTool.Name);
+        var instructions = provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<McpServerOptions>>().Value.ServerInstructions;
+        Assert.NotNull(instructions);
+        Assert.InRange(instructions.Length, 1, 80);
+        Assert.Contains("Prefer sqlFile", instructions);
+        Assert.Contains("60 lines", instructions);
+        Assert.Contains("repeated runs", instructions);
+
         string[] names = ["run_readonly_query", "run_readonly_batch", "describe_query_result", "explain_query_plan", "explain_query_plan_summary"];
         foreach (var name in names)
         {
-            var schema = tools[name].ProtocolTool.InputSchema;
+            var tool = tools[name].ProtocolTool;
+            Assert.Contains("Prefer sqlFile (write to a local .sql file and iterate via small edits) for SQL over ~60 lines / 3 KB or any SQL run more than once; use inline sql only for short one-off queries.", tool.Description);
+            var schema = tool.InputSchema;
             var properties = schema.GetProperty("properties");
             Assert.True(properties.TryGetProperty("sql", out _));
             Assert.True(properties.TryGetProperty("sqlFile", out _));
+            Assert.Contains(":PageIndex", properties.GetProperty("templateValues").GetProperty("description").GetString());
+            Assert.Contains("SESSION_CONTEXT", properties.GetProperty("sessionContext").GetProperty("description").GetString());
             Assert.Equal(name != "describe_query_result", properties.TryGetProperty("timeoutSeconds", out _));
             var returnsRows = name is "run_readonly_query" or "run_readonly_batch";
             Assert.Equal(returnsRows, properties.TryGetProperty("rowFormat", out _));
@@ -168,7 +179,7 @@ public sealed class ToolRegistrationTests
         services.AddSingleton<SqlServerToolService>();
         services.AddSingleton<ILogger>(new LoggerConfiguration().CreateLogger());
 
-        var builder = services.AddMcpServer().ConfigureToolCallFilter();
+        var builder = services.AddMcpServer(o => o.ServerInstructions = McpHost.ServerInstructions).ConfigureToolCallFilter();
         SqlServerDeploymentTools.ConfigureServerTools(builder, options);
         return services.BuildServiceProvider();
     }

@@ -652,12 +652,14 @@ public sealed class SqlServerToolService
         string? sqlFile = null,
         int? timeoutSeconds = null,
         bool includeColumnTypes = false,
-        string? rowFormat = null)
+        string? rowFormat = null,
+        IReadOnlyDictionary<string, object?>? templateValues = null,
+        IReadOnlyDictionary<string, object?>? sessionContext = null)
     {
         var input = new SqlMetadataService.SqlInput(sql, sqlFile);
         return ExecuteAsync(
             "run_readonly_query",
-            () => _metadataService.RunReadonlyQueryCoreAsync(input, parameters, maxRows, cursor, cancellationToken, timeoutSeconds, includeColumnTypes, rowFormat),
+            () => _metadataService.RunReadonlyQueryCoreAsync(input, parameters, maxRows, cursor, cancellationToken, timeoutSeconds, includeColumnTypes, rowFormat, templateValues, sessionContext),
             sql: sql,
             database: database,
             sqlInput: input);
@@ -672,12 +674,14 @@ public sealed class SqlServerToolService
         string? sqlFile = null,
         int? timeoutSeconds = null,
         bool includeColumnTypes = false,
-        string? rowFormat = null)
+        string? rowFormat = null,
+        IReadOnlyDictionary<string, object?>? templateValues = null,
+        IReadOnlyDictionary<string, object?>? sessionContext = null)
     {
         var input = new SqlMetadataService.SqlInput(sql, sqlFile);
         return ExecuteAsync(
             "run_readonly_batch",
-            () => _metadataService.RunReadonlyBatchCoreAsync(input, parameters, maxRows, cancellationToken, timeoutSeconds, includeColumnTypes, rowFormat),
+            () => _metadataService.RunReadonlyBatchCoreAsync(input, parameters, maxRows, cancellationToken, timeoutSeconds, includeColumnTypes, rowFormat, templateValues, sessionContext),
             sql: sql,
             database: database,
             sqlInput: input);
@@ -821,12 +825,13 @@ public sealed class SqlServerToolService
         IReadOnlyDictionary<string, object?>? templateValues = null,
         CancellationToken cancellationToken = default,
         string? database = null,
-        string? sqlFile = null)
+        string? sqlFile = null,
+        IReadOnlyDictionary<string, object?>? sessionContext = null)
     {
         var input = new SqlMetadataService.SqlInput(sql, sqlFile);
         return ExecuteAsync(
             "describe_query_result",
-            () => _metadataService.DescribeQueryResultCoreAsync(input, parameters, templateValues, cancellationToken),
+            () => _metadataService.DescribeQueryResultCoreAsync(input, parameters, templateValues, cancellationToken, sessionContext),
             sql: sql,
             database: database,
             sqlInput: input);
@@ -838,12 +843,14 @@ public sealed class SqlServerToolService
         CancellationToken cancellationToken = default,
         string? database = null,
         string? sqlFile = null,
-        int? timeoutSeconds = null)
+        int? timeoutSeconds = null,
+        IReadOnlyDictionary<string, object?>? templateValues = null,
+        IReadOnlyDictionary<string, object?>? sessionContext = null)
     {
         var input = new SqlMetadataService.SqlInput(sql, sqlFile);
         return ExecuteAsync(
             "explain_query_plan",
-            () => _metadataService.ExplainQueryPlanCoreAsync(input, includeXml, cancellationToken, timeoutSeconds),
+            () => _metadataService.ExplainQueryPlanCoreAsync(input, includeXml, cancellationToken, timeoutSeconds, templateValues, sessionContext),
             sql: sql,
             database: database,
             sqlInput: input);
@@ -854,12 +861,14 @@ public sealed class SqlServerToolService
         CancellationToken cancellationToken = default,
         string? database = null,
         string? sqlFile = null,
-        int? timeoutSeconds = null)
+        int? timeoutSeconds = null,
+        IReadOnlyDictionary<string, object?>? templateValues = null,
+        IReadOnlyDictionary<string, object?>? sessionContext = null)
     {
         var input = new SqlMetadataService.SqlInput(sql, sqlFile);
         return ExecuteAsync(
             "explain_query_plan_summary",
-            () => _metadataService.ExplainQueryPlanCoreAsync(input, false, cancellationToken, timeoutSeconds),
+            () => _metadataService.ExplainQueryPlanCoreAsync(input, false, cancellationToken, timeoutSeconds, templateValues, sessionContext),
             sql: sql,
             database: database,
             sqlInput: input);

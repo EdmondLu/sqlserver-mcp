@@ -62,7 +62,7 @@ try
     builder.Services.AddSingleton<SqlServerToolService>();
 
     var mcpBuilder = builder.Services
-        .AddMcpServer()
+        .AddMcpServer(o => o.ServerInstructions = McpHost.ServerInstructions)
         .WithStdioServerTransport()
         .ConfigureToolCallFilter();
     SqlServerDeploymentTools.ConfigureServerTools(mcpBuilder, options);

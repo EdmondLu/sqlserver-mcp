@@ -122,7 +122,7 @@ public sealed class ReadonlySqlGuard
         int statementCount,
         bool hasCrossDatabaseRejection = false)
     {
-        const string baseHint = "Use SELECT result sets, IF/BEGIN..END, DECLARE, SET @local, safe session options such as SET NOCOUNT ON, CREATE/SELECT INTO local #temp, CREATE INDEX ON #temp, DROP TABLE #temp, and INSERT/UPDATE/DELETE on local #temp or @table variables. The MCP-owned transaction is always rolled back. Use schema.object only after confirming the configured database is the intended target.";
+        const string baseHint = "Use SELECT result sets, IF/BEGIN..END, DECLARE, SET @local, safe session options such as SET NOCOUNT ON, CREATE/SELECT INTO local #temp, CREATE INDEX ON #temp, DROP TABLE #temp, TRUNCATE TABLE #temp, and INSERT/UPDATE/DELETE on local #temp or @table variables. The MCP-owned transaction is always rolled back. Use schema.object only after confirming the configured database is the intended target.";
         var hint = hasCrossDatabaseRejection
             ? $"当前库请去掉库名前缀（改用 schema.object），切换同实例允许的其他库请传 database 参数。{baseHint}"
             : baseHint;
@@ -634,6 +634,7 @@ public sealed class ReadonlySqlGuard
                 or IfStatement
                 or BeginEndBlockStatement
                 or DropTableStatement
+                or TruncateTableStatement
                 or PredicateSetStatement
                 or SetVariableStatement
                 or CreateTableStatement
@@ -647,6 +648,16 @@ public sealed class ReadonlySqlGuard
             }
 
             base.Visit(node);
+        }
+
+        public override void ExplicitVisit(TruncateTableStatement node)
+        {
+            if (!IsTempObject(node.TableName))
+            {
+                Errors.Add("TRUNCATE TABLE is allowed only for local #temp tables.");
+            }
+
+            base.ExplicitVisit(node);
         }
 
         public override void ExplicitVisit(DropTableStatement node)

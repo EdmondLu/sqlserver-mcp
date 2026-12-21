@@ -5,6 +5,8 @@ namespace SqlServerMcp.Infrastructure;
 
 public static class McpHost
 {
+    internal const string ServerInstructions = "Prefer sqlFile and small edits for SQL over ~60 lines / 3 KB or repeated runs.";
+
     public static HostApplicationBuilder CreateBuilder(string[] args)
     {
         // SQL options are loaded once from --config. Default appsettings providers

@@ -67,13 +67,99 @@ public sealed class SqlFileExecutionTests : IDisposable
         }
     }
 
-    private IEnumerable<Task<CallToolResult>> Calls(string? sql, string? path)
+    private IEnumerable<Task<CallToolResult>> Calls(string? sql, string? path,
+        Dictionary<string, object?>? templateValues = null, Dictionary<string, object?>? sessionContext = null)
     {
-        yield return SqlServerMcpTools.RunReadonlyQuery(_service, sql, sqlFile: path);
-        yield return SqlServerMcpTools.RunReadonlyBatch(_service, sql, sqlFile: path);
-        yield return SqlServerMcpTools.DescribeQueryResult(_service, sql, sqlFile: path);
-        yield return SqlServerMcpTools.ExplainQueryPlan(_service, sql, sqlFile: path);
-        yield return SqlServerMcpTools.ExplainQueryPlanSummary(_service, sql, sqlFile: path);
+        yield return SqlServerMcpTools.RunReadonlyQuery(_service, sql, sqlFile: path, templateValues: templateValues, sessionContext: sessionContext);
+        yield return SqlServerMcpTools.RunReadonlyBatch(_service, sql, sqlFile: path, templateValues: templateValues, sessionContext: sessionContext);
+        yield return SqlServerMcpTools.DescribeQueryResult(_service, sql, sqlFile: path, templateValues: templateValues, sessionContext: sessionContext);
+        yield return SqlServerMcpTools.ExplainQueryPlan(_service, sql, sqlFile: path, templateValues: templateValues, sessionContext: sessionContext);
+        yield return SqlServerMcpTools.ExplainQueryPlanSummary(_service, sql, sqlFile: path, templateValues: templateValues, sessionContext: sessionContext);
+    }
+
+    [Theory]
+    [InlineData(8, false, false)]
+    [InlineData(4000, false, false)]
+    [InlineData(4001, false, true)]
+    [InlineData(37000, false, true)]
+    [InlineData(37000, true, false)]
+    public async Task Advice_UsesOriginalInlineLengthOnly(int length, bool file, bool expected)
+    {
+        var sql = "SELECT 1".PadRight(length);
+        if (file)
+        {
+            await File.WriteAllTextAsync(_path, sql);
+        }
+
+        var input = new SqlMetadataService.SqlInput(file ? null : sql, file ? _path : " ");
+        var (resolved, _) = await input.ResolveAsync(default);
+        Assert.Equal(sql, resolved);
+        var payload = JsonSerializer.SerializeToElement(input.WithAdvice(new { rowCount = 1 }), JsonResponse.Options);
+        Assert.Equal(1, payload.GetProperty("rowCount").GetInt32());
+        Assert.Equal(expected, payload.TryGetProperty("advice", out var advice));
+        if (expected)
+        {
+            Assert.Equal($"Inline SQL was {length} chars. For iterative tuning or repeated runs, save it to a local .sql file, edit in place, and pass sqlFile.", advice.GetString());
+        }
+    }
+
+    [Fact]
+    public async Task AllTools_GuardExpandedSqlAndRejectInvalidContextBeforeConnecting()
+    {
+        const string sql = "SELECT :PageIndex WHERE {0};";
+        await File.WriteAllTextAsync(_path, sql);
+        var unsafeValues = new Dictionary<string, object?> { ["0"] = "1=1", [":PageIndex"] = "1; DELETE FROM dbo.Items" };
+        foreach (var call in Calls(sql, null, unsafeValues).Concat(Calls(null, _path, unsafeValues)))
+        {
+            ReadError(await call, ErrorCodes.SqlGuardRejected);
+        }
+
+        var values = new Dictionary<string, object?> { ["0"] = "1=1", [":PageIndex"] = 1 };
+        foreach (var call in Calls(null, _path, values, new() { ["invalid"] = new[] { 1 } }))
+        {
+            ReadError(await call, ErrorCodes.ConfigInvalid);
+        }
+    }
+
+    [Fact]
+    public async Task Page_ResumesWithOriginalTemplateAndContextWithoutAdvisingOnExpandedLength()
+    {
+        const string sql = "SELECT :Page;";
+        var values = new Dictionary<string, object?> { [":Page"] = "1".PadRight(4500) };
+        var context = new Dictionary<string, object?> { ["curr.company.pt_id"] = 123 };
+        var input = new SqlMetadataService.SqlInput(sql, null);
+        var (resolved, _) = await input.ResolveAsync(default, values);
+        Assert.True(resolved.Length > 4000);
+        var result = SqlMetadataService.BuildReadonlyQueryResult([], [], true, null, "next", true, 0, [],
+            1, 100, 1, 0, "maxRows", null, input.InlineSql!, null, [], 1, templateValues: values, sessionContext: context);
+        var payload = JsonSerializer.SerializeToElement(input.WithAdvice(result), JsonResponse.Options);
+        Assert.False(payload.TryGetProperty("advice", out _));
+        var next = payload.GetProperty("nextRequest");
+        Assert.Equal(sql, next.GetProperty("sql").GetString());
+        Assert.Equal(values[":Page"], next.GetProperty("templateValues").GetProperty(":Page").GetString());
+        Assert.Equal(123, next.GetProperty("sessionContext").GetProperty("curr.company.pt_id").GetInt32());
+    }
+
+    [Fact]
+    public async Task Cursor_RejectsChangedTemplateOrSessionContext()
+    {
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes("run_readonly_query\nSELECT 1;\nnull"));
+        var cursor = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            offset = 1,
+            fingerprint = $"SampleDb\n{Convert.ToHexString(hash).ToLowerInvariant()}"
+        }));
+        const string sql = "SELECT :Page;";
+        var values = new Dictionary<string, object?> { [":Page"] = 1 };
+        await Assert.ThrowsAsync<OfflineException>(() => _metadata.RunReadonlyQueryAsync(sql, cursor: cursor, templateValues: values));
+        var context = new Dictionary<string, object?> { ["curr.company.pt_id"] = 1 };
+        var ex = await Assert.ThrowsAsync<SqlMcpException>(() =>
+            _metadata.RunReadonlyQueryAsync(sql, cursor: cursor, templateValues: values, sessionContext: context));
+        Assert.Contains("stale", ex.Message);
+        values[":Page"] = 2;
+        ex = await Assert.ThrowsAsync<SqlMcpException>(() =>
+            _metadata.RunReadonlyQueryAsync(sql, cursor: cursor, templateValues: values));
+        Assert.Contains("stale", ex.Message);
     }
 
     [Fact]
@@ -136,6 +222,8 @@ public sealed class SqlFileExecutionTests : IDisposable
         Assert.Equal(encodingName, file.GetProperty("encoding").GetString());
         Assert.Equal(new FileInfo(_path).Length, file.GetProperty("byteLength").GetInt64());
         var next = json.GetProperty("nextRequest");
+        Assert.False(next.TryGetProperty("templateValues", out _));
+        Assert.False(next.TryGetProperty("sessionContext", out _));
         Assert.Equal(_path, next.GetProperty("sqlFile").GetString());
         Assert.Equal("next", next.GetProperty("cursor").GetString());
         Assert.Equal("compact", next.GetProperty("rowFormat").GetString());
