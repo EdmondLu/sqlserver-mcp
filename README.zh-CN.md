@@ -1,8 +1,8 @@
 # SQL Server MCP
 
-当前版本：**2.6.0**（默认 47 个只读工具；显式启用测试/开发部署配置时额外注册第 48 个受控 DDL 工具 `deploy_tsql_script`）。
+当前版本：**2.7.0**（默认 47 个只读工具；显式启用测试/开发部署配置时额外注册第 48 个受控 DDL 工具 `deploy_tsql_script`）。
 
-新增能力与兼容说明见 [Query Store、模块对比、多库路由与结果处理](docs/workflow-improvements-2.6.md)。
+版本记录见 [CHANGELOG](CHANGELOG.md)。2.6 及更早的工作流与兼容说明见 [Query Store、模块对比、多库路由与结果处理](docs/workflow-improvements-2.6.md)。
 
 一个面向 Windows 的只读 [Model Context Protocol](https://modelcontextprotocol.io/) 服务，可供 Codex 及其他支持 stdio 的 MCP 客户端探索和查询 Microsoft SQL Server。
 
@@ -12,6 +12,9 @@
 
 - 默认提供 47 个只读工具，覆盖连接检查、对象解析、结构查看、调用图、部署前校验、安全诊断、LOB/报表字节检查、执行计划和历史性能；仅在显式开启 `deployment.allowModuleDeployment` 与白名单 `writableDatabases` 时注册第 48 个受控 DDL 部署工具 `deploy_tsql_script`（生产只读实例协议层零暴露）。
 - 支持单实例多库路由：通过 `allowedDatabases` 白名单、工具 `database` 参数或三段式对象名直达同实例多个非系统库，按库隔离缓存与游标。
+- 五个查询与计划工具统一支持内联 `sql` 或本地 `sqlFile`、支持数字与词法安全的 `:Name` 命名占位符 `templateValues`，以及面向 `SESSION_CONTEXT` 分区视图的单次调用 `sessionContext`。支持的执行与计划工具还提供有界 `timeoutSeconds`，查询与批处理可返回带类型的紧凑行。大内联 SQL 仍会执行，成功时附带改用文件的 `advice` 提示。
+- Query Store 支持全库或单对象热点排行、即席查询、执行类型过滤、有界 SQL 片段和可选等待类别统计。元数据发现新增结构化表紧凑模式、列名模式、触发器事件、按修改时间查找对象和有界模块大纲。
+- 配置补丁校验支持有界常量折叠与多列文本核验，多模块静态校验会隔离模块参数与批次局部变量。
 - 启动时只注册工具，不连接数据库，也不扫描全库；首次数据库调用时才建立连接。
 - SQL 用户名和密码从 Windows Credential Manager 读取，不写入 JSON 配置。
 - 基于 ScriptDom 的只读 Guard 接受单条 `SELECT` / `WITH`，包括内层文本能独立通过同一 Guard 的一层 `OPENQUERY`；也接受仅包含局部变量、本地 `#temp` DML 和 SELECT 结果集的受控诊断批次。不确定语句和持久副作用仍一律拒绝。
@@ -67,7 +70,7 @@ GRANT SHOWPLAN TO [readonly_user];
 
 ## 配置
 
-完整示例见 [`docs/sqlserver_mcp.example.json`](docs/sqlserver_mcp.example.json)。主要默认值：返回 50 行、最大 500 行、结果上限 5 MB、单个文本值 1000 字符、LOB 完整检查上限 50 MB、LOB 单块上限 262144 字符或字节、锁等待 5 秒、命令超时 20 秒、连接超时 10 秒。
+完整示例见 [`docs/sqlserver_mcp.example.json`](docs/sqlserver_mcp.example.json)。主要默认值：返回 50 行、最大 500 行、结果上限 5 MB、单个文本值 1000 字符、LOB 完整检查上限 50 MB、LOB 单块上限 262144 字符或字节、锁等待 5 秒、命令超时 20 秒、单次超时上限 `limits.maxCommandTimeoutSeconds` 60 秒、连接超时 10 秒。`limits.maxCommandTimeoutSeconds` 会被限制在 1..300 且不低于 `commandTimeoutSeconds`。
 
 安全默认值为：禁止跨库和系统库，禁止服务器级 DMV，禁止部署写工具（`deployment.allowModuleDeployment=false`），连接加密开启，不默认信任服务器证书，SQL 日志关闭。相对路径的 `logs`、`cache`、`tmp` 目录会创建在配置文件旁边。需要单实例访问同服务器多个非系统库时，可显式配置 `allowedDatabases`。
 
@@ -78,22 +81,28 @@ SQL 文本可能包含敏感数据，仅在确有需要时启用 `logging.logSql
 ## 工具
 
 - `test_connection`、`health_check`
-- `find_objects`、`resolve_object`、`find_column`、`profile_column`、`find_usage`
-- `describe_table`、`get_object_overview`
+- `find_objects`（关键词或用 `modifiedSince` 按修改时间及排序查找，含触发器与游标绑定）、`resolve_object`、`find_column`、`profile_column`、`find_usage`
+- `describe_table`（含 `compact`、`columnPattern` 与触发器元数据）、`get_object_overview`
 - `get_indexes`、`get_constraints`、`get_foreign_keys`
-- `search_sql_modules`、`get_module_definition`、`validate_tsql_script`、`validate_tsql_file`、`validate_deployment`
+- `search_sql_modules`、`get_module_definition`（含 `outline` 模块大纲）、`validate_tsql_script`、`validate_tsql_file`、`validate_deployment`
 - `compare_table_to_file`、`compare_module_to_file`、`compare_module_to_repo`、`compare_modules_to_files`、`verify_deployment_set`、`analyze_module_temp_tables`
 - `compare_modules`：同库或同实例跨库两模块直接比较
 - `get_dependencies`、`get_callers`、`get_callees`、`get_dependency_graph`
-- `search_config_text`、`verify_config_patch_file`、`find_field_consumers`、`find_page_by_table`、`find_page_by_save_procedure`
-- `run_readonly_query`、`run_readonly_batch`、`read_lob`、`describe_query_result`
+- `search_config_text`、`verify_config_patch_file`（有界常量折叠与多列文本核验）、`find_field_consumers`、`find_page_by_table`、`find_page_by_save_procedure`
+- `run_readonly_query`、`run_readonly_batch`、`read_lob`、`describe_query_result`（`sqlFile`、模板、`sessionContext`、有界超时与紧凑类型化结果）
 - `inspect_report_payload`、`compare_report_payloads`、`replace_report_payload_fragment`、`generate_guarded_report_patch`
 - `explain_query_plan`、`explain_query_plan_summary`、`batch_metadata`
-- `get_query_store_summary`、`get_query_store_plan`：对象级历史性能与本地计划解析
+- `get_query_store_summary`、`get_query_store_plan`：全库或对象级历史性能、可选等待类别与本地计划解析
 - `reload_connection`
 - `deploy_tsql_script`：（可选，默认关闭）仅在显式启用 `deployment.*` 白名单后注册，对可编程模块、自定义表类型与可选无损表结构 DDL 做 AST 白名单校验、单事务执行及自动部署前备份
 
 `health_check` 顶层用 `mcpServerVersion` 表示 MCP 服务版本，同时返回启动期固化的 `mcpInformationalVersion` / `mcpAssemblySha256` 构建指纹，以及 `sqlServerProductVersion`、`sqlServerProductLevel` 和 `sqlServerEdition`；兼容字段 `serverVersion` 保留，但其精确语义只是 `mcpServerVersion` 的别名，不表示数据库版本。权限结果还会分开返回 SQL Server 权限、MCP 策略、`effectiveAccess` 和 `blockedBy`。
+
+`get_query_store_summary` 的 `name` 可选，省略时返回全库热点排行，传入时限定到一个对象。默认包含即席查询，`executionType` 支持 `all`、`regular`、`aborted`、`exception`，`snippetLength` 限制在 80..1024，SQL Server 2016 会省略不支持的版本列。SQL Server 2017+ 可设置 `includeWaitStats=true` 返回同一范围和窗口的 15 个等待类别。`get_query_store_plan` 用十进制字符串 `planId` 保留 `bigint` 精度，只在传入 `name` 时校验对象归属，并在本地解析保存的计划 XML。
+
+`find_objects` 至少传入 `keyword` 或 `modifiedSince`，可查找表、视图、存储过程、函数和触发器，`sortBy` 支持 `relevance`、`modify_date`、`name`，分页游标会绑定全部生效过滤条件与排序。`describe_table` 新增 `mode=compact`（每列一条紧凑字符串）、不区分大小写的 `columnPattern`（只有 `*` 与 `%` 是通配符）以及可选触发器元数据与事件。`get_module_definition(outline=true)` 返回有界静态参数、临时表、表变量、CTE、过程调用和分节行号，不发送完整正文。
+
+`verify_config_patch_file` 会对受支持的字符串常量表达式做有界折叠，并在跳过仅元数据赋值前核验同一白名单表上所有引用的文本列。静态 T-SQL 校验按模块隔离参数、按批次隔离局部变量，临时表可跨 `GO` 保留，并报告重复声明和表定义中的重复元素，同时分别校验每个模块目标。SQL 207 列建议会优先定位报错行所属语句（支持跨批次和嵌套分支），排除 CTE 别名；新增对 SQL 错误 8180、209、130、144、8124、8711、9829、1205、297、8189 的分类与恢复建议。
 
 `explain_query_plan` 默认只返回语句、内存授予、warning、扫描、缺失索引、隐式转换、排序、hash、lookup、并行等摘要；仅在 `includeXml=true` 时返回原始 SHOWPLAN XML。只有列侧转换或 `PlanAffectingConvert` 才会把隐式转换列为高风险；常量侧转换且保留索引查找时仅返回提示。
 
@@ -123,7 +132,7 @@ compact 模块差异即使截断正文，也会完整返回 `totalHunkCount`、`
 
 `get_module_definition` 默认全量调用仅返回顶层 `definition`（`slices` 与 `lines` 为 `null`）；局部切片时 `slices[]` 仅保留每段范围元信息（`startLine`、`endLine`、`lineCount`），不重复下发切片正文与行对象数组；`includeLineNumbers=true` 时仅在 `definition` 返回单份紧凑 `行号: 代码` 正文；并接入 `limits.maxResultMb` 预算约束。
 
-`run_readonly_query`、`run_readonly_batch`、`describe_query_result`、`explain_query_plan` 和 `explain_query_plan_summary` 都接受 `sql` 或 `sqlFile`，二选一。重复调优或 SQL 超过约 60 行或 3 KB 时，建议传入本地文件绝对路径（上限 4 MiB），每轮只改动必要片段。超过 4000 字符的内联 SQL 仍正常执行，成功响应会附带简短的 `advice` 提示。
+`run_readonly_query`、`run_readonly_batch`、`describe_query_result`、`explain_query_plan` 和 `explain_query_plan_summary` 都接受 `sql` 或 `sqlFile`，二选一。重复调优或 SQL 超过约 60 行或 3 KB 时，建议传入本地文件绝对路径（上限 4 MiB），每轮只改动必要片段。超过 4000 字符的内联 SQL 仍正常执行，成功响应会附带简短的 `advice` 提示。支持的查询与计划工具接受 `timeoutSeconds`，上限为 `limits.maxCommandTimeoutSeconds`（默认 60 秒）；查询和批处理还可传 `includeColumnTypes=true` 与 `rowFormat=compact`。紧凑行按列序号返回数组，类型元数据按 SQL Server facet 输出并省略 SqlClient 的 255 精度/标度哨兵值。
 
 - `templateValues` 接受原始 SQL 片段，例如 `{ "0": "1=1", ":PageIndex": 2, ":UserNo": "N'Alice'" }`。先按原有文本替换规则处理数字键（`0` 或 `{0}`），再扫描一次区分大小写的命名占位符（`:[A-Za-z_][A-Za-z0-9_]*`）。键名要带冒号。扫描跳过字符串、带引号或方括号的标识符、注释和 `::`。最终 SQL 仍须通过只读检查。工具支持 `parameters` 时，普通数据值优先用参数绑定。
 - `sessionContext` 只对本次调用生效，例如 `{ "curr.company.pt_id": 123 }`。最多传 20 项，键名非空白且不超过 128 字符，值可为 `null`、布尔值、数字或最多 4000 字符的字符串。服务端在事务内逐项绑定键值，执行计划工具在开启 SHOWPLAN 前完成设置。回滚后主动清除键，清理失败时清空对应连接池。用户 SQL 仍禁止执行存储过程。
