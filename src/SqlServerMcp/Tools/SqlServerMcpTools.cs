@@ -70,17 +70,19 @@ public static class SqlServerMcpTools
         return service.HealthCheckAsync(cancellationToken, database);
     }
 
-    [McpServerTool(ReadOnly = true), Description("First-step discovery for tables, views, procedures, and functions by object name, schema, columns, or MS_Description. Use before overview/definition tools when the exact object is unknown.")]
+    [McpServerTool(ReadOnly = true), Description("Discover tables, views, procedures, functions, and triggers by modification date, object name, schema, columns, or MS_Description. Use before overview/definition tools when the exact object is unknown.")]
     public static Task<CallToolResult> FindObjects(
         SqlServerToolService service,
-        [Description("Keyword text. Space-separated terms are matched independently.")] string keyword,
-        [Description("Object types to include: table, view, procedure, function.")] string[]? objectTypes = null,
+        [Description("Keyword text. Space-separated terms are matched independently.")] string? keyword = null,
+        [Description("Object types to include: table, view, procedure, function, trigger.")] string[]? objectTypes = null,
         [Description("Maximum objects to return.")] int? limit = null,
         [Description("Opaque pagination cursor returned by a previous find_objects call.")] string? cursor = null,
         [Description("Optional target database from allowedDatabases.")] string? database = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        [Description("Inclusive ISO 8601 date or timestamp. Supply keyword or modifiedSince. Unzoned values use server time.")] string? modifiedSince = null,
+        [Description("relevance (default with keyword), modify_date (newest first, default without keyword), or name.")] string? sortBy = null)
     {
-        return service.FindObjectsAsync(keyword, objectTypes, limit, cursor, cancellationToken, database);
+        return service.FindObjectsAsync(keyword, objectTypes, limit, cursor, cancellationToken, database, modifiedSince, sortBy);
     }
 
     [McpServerTool(ReadOnly = true), Description("Resolve an object name, report whether it exists, and rank similar tables, views, procedures, and functions including vwp_/vwt_/vwpr_/vwtr_ physical-name mappings.")]
@@ -96,12 +98,12 @@ public static class SqlServerMcpTools
         return service.ResolveObjectAsync(name, schema, objectTypes, limit, cancellationToken, database);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Describe a SQL Server table or view with compact shape, write_contract, keys, performance, or full presets and explicit include overrides. Unknown requested column names do not fail the call; inspect columnSelection.missing and the returned matches.")]
+    [McpServerTool(ReadOnly = true), Description("Describe a SQL Server table or view with compact, shape, write_contract, keys, performance, or full presets and explicit include overrides. Unknown requested column names do not fail the call; inspect columnSelection.missing and the returned matches.")]
     public static Task<CallToolResult> DescribeTable(
         SqlServerToolService service,
         [Description("Table or view name (optionally schema-qualified, e.g. dbo.TableName).")] string name,
         [Description("Schema name, defaults to dbo.")] string schema = "dbo",
-        [Description("Preset: shape (default), write_contract, keys, performance, or full.")] string? mode = null,
+        [Description("Preset: compact (alias summary, one string per column), shape (default), write_contract, keys, performance, or full.")] string? mode = null,
         [Description("Optional column names to return. Existing names are returned even when other requested names are missing; see columnSelection in the response.")] string[]? columns = null,
         [Description("Override whether index metadata is included.")] bool? includeIndexes = null,
         [Description("Override whether primary key, unique, default, and check constraints are included.")] bool? includeConstraints = null,
@@ -109,7 +111,9 @@ public static class SqlServerMcpTools
         [Description("Override whether per-column default metadata is included.")] bool? includeDefaults = null,
         [Description("Override whether object and column descriptions are included.")] bool? includeDescriptions = null,
         [Description("Optional target database from allowedDatabases.")] string? database = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        [Description("Case-insensitive substring, or whole-name wildcard pattern with * or %. Intersects columns.")] string? columnPattern = null,
+        [Description("Include trigger metadata and events. Defaults to true only in full mode.")] bool? includeTriggers = null)
     {
         return service.DescribeTableAsync(
             schema,
@@ -122,7 +126,9 @@ public static class SqlServerMcpTools
             includeDefaults,
             includeDescriptions,
             cancellationToken,
-            database);
+            database,
+            columnPattern,
+            includeTriggers);
     }
 
     [McpServerTool(ReadOnly = true), Description("Object card for a known table, view, procedure, function, or trigger: metadata, dates, storage estimate, columns, indexes, constraints, foreign keys, triggers, and optional dependencies.")]
@@ -229,7 +235,8 @@ public static class SqlServerMcpTools
         [Description("Merge overlapping keyword windows. Defaults to true.")] bool collapseOverlaps = true,
         [Description("Format returned definition lines as compact 'lineNumber: text' lines without duplicating raw text or line object arrays.")] bool includeLineNumbers = false,
         [Description("Optional target database from allowedDatabases.")] string? database = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        [Description("Return parameters, temp tables, table variables, CTEs, procedure calls and section line numbers instead of SQL. Incompatible with keyword, keywords, startLine and endLine.")] bool outline = false)
     {
         return service.GetModuleDefinitionAsync(
             schema,
@@ -246,7 +253,8 @@ public static class SqlServerMcpTools
             collapseOverlaps,
             includeLineNumbers,
             cancellationToken,
-            database);
+            database,
+            outline);
     }
 
     [McpServerTool(ReadOnly = true), Description("Statically validate a T-SQL module script without execution or writes. Defaults to summary output. Legacy readyToDeploy remains an alias of staticValidationPassed; conservative deploymentReady stays false until the target is compared (or confirmed missing).")]
@@ -838,4 +846,7 @@ public sealed record MetadataBatchRequest(
     bool? IncludeDetails = null,
     int? MaxTotalTokens = null,
     string[]? Fields = null,
-    string? Database = null);
+    string? Database = null,
+    string? ColumnPattern = null,
+    bool? IncludeTriggers = null,
+    bool Outline = false);

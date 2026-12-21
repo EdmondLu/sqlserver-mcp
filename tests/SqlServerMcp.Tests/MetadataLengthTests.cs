@@ -5,6 +5,23 @@ namespace SqlServerMcp.Tests;
 public sealed class MetadataLengthTests
 {
     [Theory]
+    [InlineData("nvarchar", 100, "nvarchar(50)")]
+    [InlineData("varchar", -1, "varchar(max)")]
+    [InlineData("varbinary", -1, "varbinary(max)")]
+    [InlineData("binary", 16, "binary(16)")]
+    [InlineData("numeric", 9, "numeric(18,4)")]
+    [InlineData("datetime2", 7, "datetime2(4)")]
+    [InlineData("sysname", 256, "sysname")]
+    public void CompactColumn_UsesDeclaredCapacityAndScale(string type, short bytes, string expected)
+    {
+        var row = new SqlMetadataService.ColumnInfo(
+            1, "value", type, bytes, SqlMetadataService.NormalizeMaxLengthCharacters(bytes, type),
+            18, 4, true, false, false, null, null, null, null);
+
+        Assert.Equal($"value: {expected} NULL", SqlMetadataService.FormatCompactColumn(row, false, false));
+    }
+
+    [Theory]
     [InlineData(8, "bigint")]
     [InlineData(4, "int")]
     [InlineData(16, "uniqueidentifier")]

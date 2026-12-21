@@ -555,6 +555,23 @@ public static class McpToolCallFilter
             return $"'{displayPath}' (did you mean '{canonical}'?)";
         }
 
+        string[] candidates = lookupKey.ToLowerInvariant() switch
+        {
+            "query" => ["sql", "keyword"],
+            "pattern" or "search" or "term" or "text" => ["keyword", "column"],
+            "objectname" or "tablename" or "table" or "procname" or "modulename" => ["name"],
+            "sqltext" or "statement" or "command" => ["sql"],
+            "file" or "path" => ["filePath", "sqlFile"],
+            _ => []
+        };
+        foreach (var candidate in candidates)
+        {
+            if (caseInsensitiveProperties.TryGetValue(candidate, out var suggested))
+            {
+                return $"'{displayPath}' (did you mean '{suggested}'?)";
+            }
+        }
+
         return $"'{displayPath}'";
     }
 
