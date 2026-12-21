@@ -84,26 +84,25 @@ public sealed class ReadonlySqlGuard
                 script.Batches.Sum(batch => batch.Statements.Count));
         }
 
-        var statements = script.Batches[0].Statements.ToArray();
-        if (statements.Length == 0 || statements.Length > MaxBatchStatements)
+        // ScriptDom traverses both branches, block contents and predicates for each visitor.
+        var batchVisitor = new ReadonlyBatchVisitor();
+        fragment.Accept(batchVisitor);
+        var statementCount = batchVisitor.StatementCount;
+        if (statementCount == 0 || statementCount > MaxBatchStatements)
         {
             throw GuardRejected(
-                [$"Statement count {statements.Length} is outside the allowed range 1..{MaxBatchStatements}."],
-                statements.Length);
+                [$"Statement count {statementCount} is outside the allowed range 1..{MaxBatchStatements}."],
+                statementCount);
         }
 
-        if (!statements.OfType<SelectStatement>().Any(HasResultSetProjection))
+        if (!batchVisitor.HasResultSet)
         {
-            throw GuardRejected(
-                ["At least one SELECT result set is required."],
-                statements.Length);
+            batchVisitor.Errors.Add("At least one SELECT result set is required.");
         }
 
         var effectiveDatabase = string.IsNullOrWhiteSpace(currentDatabase)
             ? _options.Database
             : currentDatabase;
-        var batchVisitor = new ReadonlyBatchVisitor();
-        fragment.Accept(batchVisitor);
         var scope = TableScopeCollector.Collect(fragment);
         var objectVisitor = new GuardVisitor(
             _options.Security,
@@ -114,7 +113,7 @@ public sealed class ReadonlySqlGuard
         var allErrors = batchVisitor.Errors.Concat(objectVisitor.Errors).Distinct().ToArray();
         if (allErrors.Length > 0)
         {
-            throw GuardRejected(allErrors, statements.Length, objectVisitor.HasCrossDatabaseRejection);
+            throw GuardRejected(allErrors, statementCount, objectVisitor.HasCrossDatabaseRejection);
         }
     }
 
@@ -123,7 +122,7 @@ public sealed class ReadonlySqlGuard
         int statementCount,
         bool hasCrossDatabaseRejection = false)
     {
-        var baseHint = "Allowed state is limited to DECLARE, DECLARE @t TABLE, SET @local, CREATE/SELECT INTO local #temp, CREATE INDEX ON #temp, INSERT/UPDATE/DELETE local #temp/@t, and SELECT result sets. Omit DROP cleanup for local #temp state; the MCP-owned transaction is always rolled back. Use schema.object only after confirming the configured database is the intended target.";
+        const string baseHint = "Use SELECT result sets, IF/BEGIN..END, DECLARE, SET @local, safe session options such as SET NOCOUNT ON, CREATE/SELECT INTO local #temp, CREATE INDEX ON #temp, DROP TABLE #temp, and INSERT/UPDATE/DELETE on local #temp or @table variables. The MCP-owned transaction is always rolled back. Use schema.object only after confirming the configured database is the intended target.";
         var hint = hasCrossDatabaseRejection
             ? $"当前库请去掉库名前缀（改用 schema.object），切换同实例允许的其他库请传 database 参数。{baseHint}"
             : baseHint;
@@ -170,13 +169,14 @@ public sealed class ReadonlySqlGuard
         }
 
         var statements = script.Batches.SelectMany(batch => batch.Statements).ToList();
+        const string singleSelectHint = "Submit one SELECT query at a time, or use run_readonly_batch for multi-SELECT queries or DECLARE/SET/#temp diagnostic batches.";
         if (statements.Count != 1)
         {
             throw new SqlMcpException(
                 ErrorCodes.SqlGuardRejected,
                 "SQL was rejected by read-only guard.",
                 "Only a single SELECT statement is allowed.",
-                "Submit one SELECT query at a time.");
+                singleSelectHint);
         }
 
         if (statements[0] is not SelectStatement selectStatement)
@@ -185,7 +185,7 @@ public sealed class ReadonlySqlGuard
                 ErrorCodes.SqlGuardRejected,
                 "SQL was rejected by read-only guard.",
                 $"{statements[0].GetType().Name} statements are not allowed.",
-                "Use SELECT queries, or use metadata tools for definitions and schema.");
+                singleSelectHint);
         }
 
         if (selectStatement.Into is not null)
@@ -622,10 +622,19 @@ public sealed class ReadonlySqlGuard
             }
         }
 
+        public int StatementCount { get; private set; }
+
+        public bool HasResultSet { get; private set; }
+
         public override void Visit(TSqlStatement node)
         {
+            StatementCount++;
             if (node is not (DeclareVariableStatement
                 or DeclareTableVariableStatement
+                or IfStatement
+                or BeginEndBlockStatement
+                or DropTableStatement
+                or PredicateSetStatement
                 or SetVariableStatement
                 or CreateTableStatement
                 or CreateIndexStatement
@@ -638,6 +647,28 @@ public sealed class ReadonlySqlGuard
             }
 
             base.Visit(node);
+        }
+
+        public override void ExplicitVisit(DropTableStatement node)
+        {
+            if (node.Objects.Count == 0 || !node.Objects.All(IsTempObject))
+            {
+                Errors.Add("DROP TABLE is allowed only for local #temp tables.");
+            }
+
+            base.ExplicitVisit(node);
+        }
+
+        public override void ExplicitVisit(PredicateSetStatement node)
+        {
+            const SetOptions allowed = SetOptions.NoCount | SetOptions.AnsiNulls | SetOptions.QuotedIdentifier
+                | SetOptions.ArithAbort | SetOptions.ConcatNullYieldsNull | SetOptions.XactAbort;
+            if (node.Options == SetOptions.None || (node.Options & ~allowed) != 0)
+            {
+                Errors.Add("Only SET NOCOUNT, ANSI_NULLS, QUOTED_IDENTIFIER, ARITHABORT, CONCAT_NULL_YIELDS_NULL and XACT_ABORT are allowed.");
+            }
+
+            base.ExplicitVisit(node);
         }
 
         public override void ExplicitVisit(CreateTableStatement node)
@@ -707,6 +738,7 @@ public sealed class ReadonlySqlGuard
 
         public override void ExplicitVisit(SelectStatement node)
         {
+            HasResultSet |= HasResultSetProjection(node);
             if (node.Into is not null && !IsTempObject(node.Into))
             {
                 Errors.Add("SELECT INTO is allowed only for a local #temp table.");
@@ -739,9 +771,7 @@ public sealed class ReadonlySqlGuard
             return identifier is { Length: > 1 }
                    && identifier[0] == '#'
                    && identifier[1] != '#'
-                   && name!.ServerIdentifier is null
-                   && name.DatabaseIdentifier is null
-                   && name.SchemaIdentifier is null;
+                   && name!.Identifiers.Count == 1;
         }
 
         private static bool IsTempWriteTarget(

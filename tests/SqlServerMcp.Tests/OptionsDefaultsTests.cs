@@ -46,6 +46,27 @@ public sealed class OptionsDefaultsTests
     }
 
     [Fact]
+    public void LimitOptions_UseBoundedTimeoutDefaults()
+    {
+        var limits = new LimitOptions();
+        Assert.Equal(20, limits.CommandTimeoutSeconds);
+        Assert.Equal(60, limits.MaxCommandTimeoutSeconds);
+    }
+
+    [Theory]
+    [InlineData(0, 0, 1, 1)]
+    [InlineData(80, 10, 80, 80)]
+    [InlineData(500, 700, 300, 300)]
+    [InlineData(10, 301, 10, 300)]
+    public void LimitOptions_NormalizeCommandTimeouts(int timeout, int cap, int expectedTimeout, int expectedCap)
+    {
+        var limits = new LimitOptions { CommandTimeoutSeconds = timeout, MaxCommandTimeoutSeconds = cap };
+        limits.Normalize();
+        Assert.Equal(expectedTimeout, limits.CommandTimeoutSeconds);
+        Assert.Equal(expectedCap, limits.MaxCommandTimeoutSeconds);
+    }
+
+    [Fact]
     public void LimitOptions_ProvideBoundedLobDefaults()
     {
         var options = new LimitOptions();

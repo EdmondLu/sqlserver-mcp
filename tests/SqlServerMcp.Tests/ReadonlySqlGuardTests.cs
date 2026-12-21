@@ -20,8 +20,10 @@ public sealed class ReadonlySqlGuardTests
         Assert.Contains("当前库请去掉库名前缀", batchQualified.Hint);
         Assert.Contains("database", batchQualified.Hint);
 
-        var cleanup = Assert.Throws<SqlMcpException>(() => guard.ValidateReadonlyBatch("SELECT 1 AS id INTO #items; SELECT * FROM #items; DROP TABLE #items;"));
-        Assert.Contains("Omit DROP", cleanup.Hint);
+        guard.ValidateReadonlyBatch("SELECT 1 AS id INTO #items; SELECT * FROM #items; DROP TABLE #items;");
+        Assert.Contains("DROP TABLE #temp", batchQualified.Hint);
+        Assert.Contains("IF/BEGIN..END", batchQualified.Hint);
+        Assert.Contains("SET NOCOUNT ON", batchQualified.Hint);
     }
 
     [Theory]
@@ -185,9 +187,7 @@ public sealed class ReadonlySqlGuardTests
     [InlineData("UPDATE dbo.TableA SET id=2; SELECT 1;")]
     [InlineData("DELETE FROM dbo.TableA; SELECT 1;")]
     [InlineData("BEGIN TRANSACTION; SELECT 1; ROLLBACK TRANSACTION;")]
-    [InlineData("SET NOCOUNT ON; SELECT 1;")]
     [InlineData("SELECT * FROM OPENQUERY(RemoteServer, 'SELECT 1');")]
-    [InlineData("DROP TABLE #items; SELECT 1;")]
     [InlineData("DECLARE @sql nvarchar(max)=N'SELECT 1'; EXEC(@sql); SELECT 1;")]
     [InlineData("CREATE TABLE #items(id int); INSERT INTO #items EXEC dbo.SomeProcedure; SELECT 1;")]
     [InlineData("CREATE TABLE #items(id int); UPDATE t SET id=2 FROM dbo.TableA AS a CROSS APPLY (SELECT id FROM #items AS t) AS nested; SELECT 1;")]
@@ -257,7 +257,6 @@ public sealed class ReadonlySqlGuardTests
     [InlineData("CREATE INDEX IX_global ON ##items (id); SELECT 1;")]
     [InlineData("DECLARE @t TABLE (id INT); UPDATE dbo.TableA SET id = 2 FROM dbo.TableA JOIN @t AS t ON dbo.TableA.id = t.id; SELECT 1;")]
     [InlineData("DECLARE @t TABLE (id INT); DELETE r FROM dbo.TableA AS r JOIN @t AS t ON r.id = t.id; SELECT 1;")]
-    [InlineData("DECLARE @t TABLE (id INT); IF EXISTS(SELECT 1 FROM @t) SELECT 1; ELSE SELECT 2;")]
     public void ValidateReadonlyBatch_RejectsRealTableIndexesAndUnsafeTableVariableMutations(string sql)
     {
         var guard = new ReadonlySqlGuard(CreateOptions());
@@ -277,6 +276,94 @@ public sealed class ReadonlySqlGuardTests
         Assert.Equal(ErrorCodes.SqlGuardRejected, ex.ErrorCode);
         Assert.NotNull(ex.ErrorDetails);
         Assert.Contains("At least one SELECT", ex.Detail, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("SELECT 1; SELECT 2;")]
+    [InlineData("DECLARE @n int;")]
+    public void SingleSelectRejection_SuggestsBatch(string sql)
+    {
+        var guard = new ReadonlySqlGuard(CreateOptions());
+        var ex = Assert.Throws<SqlMcpException>(() => guard.ValidateReadonlyQuery(sql));
+        Assert.Equal("Submit one SELECT query at a time, or use run_readonly_batch for multi-SELECT queries or DECLARE/SET/#temp diagnostic batches.", ex.Hint);
+    }
+
+    [Theory]
+    [InlineData("SET NOCOUNT ON; SELECT 1;")]
+    [InlineData("DROP TABLE #items; SELECT 1;")]
+    [InlineData("DECLARE @t TABLE (id INT); IF EXISTS(SELECT 1 FROM @t) SELECT 1; ELSE SELECT 2;")]
+    [InlineData("IF 1=1 BEGIN IF 2=2 SELECT 1; END ELSE BEGIN DROP TABLE IF EXISTS #a, [#b]; END")]
+    [InlineData("IF 1=0 DROP TABLE #a; ELSE BEGIN SELECT 1; END")]
+    [InlineData("SET NOCOUNT, ANSI_NULLS, ARITHABORT, CONCAT_NULL_YIELDS_NULL, XACT_ABORT OFF; SET QUOTED_IDENTIFIER ON; SELECT 1;")]
+    public void Batch_AllowsGuardedDiagnostics(string sql)
+    {
+        new ReadonlySqlGuard(CreateOptions()).ValidateReadonlyBatch(sql);
+    }
+
+    [Theory]
+    [InlineData("IF 1=1 BEGIN UPDATE dbo.Items SET id=0; END ELSE SELECT 1;")]
+    [InlineData("IF 1=1 SELECT 1; ELSE BEGIN IF 1=0 EXEC dbo.RunMe; END")]
+    [InlineData("BEGIN SELECT * FROM OtherDb.dbo.Items; END")]
+    [InlineData("IF EXISTS (SELECT 1 FROM OtherDb.dbo.Items) SELECT 1;")]
+    [InlineData("IF EXISTS (SELECT 1 FROM sys.dm_exec_requests) SELECT 1;")]
+    [InlineData("IF EXISTS (SELECT 1 FROM ##items) SELECT 1;")]
+    [InlineData("IF EXISTS (SELECT 1 FROM OPENQUERY(RemoteServer, 'SELECT 1')) SELECT 1;")]
+    [InlineData("IF 1=1 SELECT 1; ELSE BEGIN DELETE FROM dbo.Items; END")]
+    [InlineData("IF 1=1 SELECT 1; ELSE BEGIN SELECT * FROM OtherDb.dbo.Items; END")]
+    [InlineData("BEGIN IF 1=0 SET SHOWPLAN_XML ON; SELECT 1; END")]
+    [InlineData("IF 1=1 BEGIN SELECT 1 INTO #a; END")]
+    [InlineData("DECLARE @i int; IF EXISTS (SELECT 1) BEGIN SELECT @i=2; END")]
+    [InlineData("IF 1=1 BEGIN TRAN; SELECT 1;")]
+    [InlineData("WHILE 1=1 SELECT 1;")]
+    [InlineData("GOTO skip; skip: SELECT 1;")]
+    [InlineData("WAITFOR DELAY '00:00:01'; SELECT 1;")]
+    [InlineData("BEGIN TRY SELECT 1; END TRY BEGIN CATCH SELECT 2; END CATCH")]
+    [InlineData("SET SHOWPLAN_ALL ON; SELECT 1;")]
+    [InlineData("SET STATISTICS IO ON; SELECT 1;")]
+    [InlineData("SET ROWCOUNT 1; SELECT 1;")]
+    [InlineData("SET NOCOUNT, FORCEPLAN ON; SELECT 1;")]
+    [InlineData("SET LOCK_TIMEOUT 0; SELECT 1;")]
+    [InlineData("SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED; SELECT 1;")]
+    public void Batch_RejectsUnsafeDiagnostics(string sql)
+    {
+        var guard = new ReadonlySqlGuard(CreateOptions());
+        var ex = Assert.Throws<SqlMcpException>(() => guard.ValidateReadonlyBatch(sql));
+        Assert.Equal(ErrorCodes.SqlGuardRejected, ex.ErrorCode);
+    }
+
+    [Fact]
+    public void Batch_GuardsSystemDatabaseInPredicateWhenCrossDatabaseIsAllowed()
+    {
+        var options = CreateOptions();
+        options.Security.AllowCrossDatabase = true;
+        var guard = new ReadonlySqlGuard(options);
+        var error = Assert.Throws<SqlMcpException>(() => guard.ValidateReadonlyBatch(
+            "IF EXISTS (SELECT 1 FROM master.sys.tables) SELECT 1;"));
+        Assert.Equal(ErrorCodes.SqlGuardRejected, error.ErrorCode);
+        Assert.Contains("System database", error.Detail);
+    }
+
+    [Theory]
+    [InlineData("#a, dbo.Items")]
+    [InlineData("[##g]")]
+    [InlineData("dbo.#a")]
+    [InlineData("tempdb..#a")]
+    [InlineData("dbo.Items")]
+    public void Batch_DropRequiresEveryTargetToBeLocal(string targets)
+    {
+        var guard = new ReadonlySqlGuard(CreateOptions());
+        var ex = Assert.Throws<SqlMcpException>(() => guard.ValidateReadonlyBatch($"IF 1=0 DROP TABLE IF EXISTS {targets}; SELECT 1;"));
+        Assert.Contains("DROP TABLE is allowed only for local #temp tables.", ex.Detail);
+    }
+
+    [Fact]
+    public void Batch_CountsBothBranchesAndBlocksTowardLimit()
+    {
+        var guard = new ReadonlySqlGuard(CreateOptions());
+        var sql = "IF 1=1 BEGIN " + string.Concat(Enumerable.Repeat("SELECT 1; ", 147)) + "END ELSE SELECT 2;";
+        guard.ValidateReadonlyBatch(sql);
+        var ex = Assert.Throws<SqlMcpException>(() => guard.ValidateReadonlyBatch(sql + " SELECT 3;"));
+        Assert.Contains("Statement count 151", ex.Detail);
     }
 
     private static SqlServerMcpOptions CreateOptions()

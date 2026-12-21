@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Data;
+using System.Data.Common;
 using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
@@ -4597,21 +4598,85 @@ public sealed partial class SqlMetadataService
         };
     }
 
-    public async Task<object> ExplainQueryPlanAsync(
-        string sql,
-        bool includeXml,
-        CancellationToken cancellationToken)
+    internal sealed record SqlSourceFile(string Path, string Encoding, long ByteLength);
+
+    // Per-call state keeps error suggestions tied to the exact text validated, without logging file contents.
+    internal sealed class SqlInput(string? sql, string? sqlFile)
     {
+        internal string? Text { get; private set; }
+
+        internal async Task<(string Sql, SqlSourceFile? SourceFile)> ResolveAsync(CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(sqlFile))
+            {
+                if (string.IsNullOrWhiteSpace(sql))
+                {
+                    throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Either 'sql' or 'sqlFile' is required.");
+                }
+
+                Text = sql;
+                return (Text, null);
+            }
+
+            if (!string.IsNullOrWhiteSpace(sql))
+            {
+                throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Specify either 'sql' or 'sqlFile', not both.");
+            }
+
+            var file = await SqlFileTextDecoder.ReadSqlFileAsync(sqlFile, cancellationToken);
+            Text = file.Text;
+            return (Text, new SqlSourceFile(file.FullPath, file.EncodingName, file.ByteLength));
+        }
+    }
+
+    internal int ResolveCommandTimeoutSeconds(int? requested)
+    {
+        var limits = _options.Limits;
+        if (requested < 1 || requested > limits.MaxCommandTimeoutSeconds)
+        {
+            throw new SqlMcpException(ErrorCodes.ConfigInvalid,
+                $"timeoutSeconds must be between 1 and {limits.MaxCommandTimeoutSeconds}.",
+                hint: "Omit timeoutSeconds to use the configured command timeout.");
+        }
+
+        return requested ?? limits.CommandTimeoutSeconds;
+    }
+
+    private static string NormalizeRowFormat(string? rowFormat)
+    {
+        return rowFormat switch
+        {
+            null or "objects" => "objects",
+            "compact" => "compact",
+            _ => throw new SqlMcpException(ErrorCodes.ConfigInvalid, "rowFormat must be one of: objects, compact.")
+        };
+    }
+
+    public Task<object> ExplainQueryPlanAsync(
+        string? sql = null,
+        bool includeXml = false,
+        CancellationToken cancellationToken = default,
+        string? sqlFile = null,
+        int? timeoutSeconds = null)
+        => ExplainQueryPlanCoreAsync(new SqlInput(sql, sqlFile), includeXml, cancellationToken, timeoutSeconds);
+
+    internal async Task<object> ExplainQueryPlanCoreAsync(
+        SqlInput input,
+        bool includeXml,
+        CancellationToken cancellationToken,
+        int? timeoutSeconds)
+    {
+        var commandTimeout = ResolveCommandTimeoutSeconds(timeoutSeconds);
+        var (sql, sourceFile) = await input.ResolveAsync(cancellationToken);
         _sqlGuard.ValidateShowplanQuery(sql, _connectionFactory.CurrentDatabase);
 
         var stopwatch = Stopwatch.StartNew();
         await using var connection = await _connectionFactory.OpenConnectionAsync(cancellationToken);
 
-        await ExecuteNonQueryAsync(connection, "SET SHOWPLAN_XML ON;", cancellationToken);
+        await ExecuteNonQueryAsync(connection, "SET SHOWPLAN_XML ON;", cancellationToken, commandTimeout);
         try
         {
-            await using var command = CreateCommand(connection, sql);
-            command.CommandTimeout = _options.Limits.CommandTimeoutSeconds;
+            await using var command = CreateCommand(connection, sql, commandTimeout);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
 
             var plans = new List<string>();
@@ -4619,13 +4684,15 @@ public sealed partial class SqlMetadataService
             {
                 if (!reader.IsDBNull(0))
                 {
-                    plans.Add(Convert.ToString(reader.GetValue(0), System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty);
+                    var plan = Convert.ToString(reader.GetValue(0), CultureInfo.InvariantCulture) ?? string.Empty;
+                    plans.Add(sourceFile is null ? plan : RemoveShowplanStatementText(plan));
                 }
             }
 
             stopwatch.Stop();
             return new
             {
+                sourceFile,
                 statementCount = plans.Count,
                 summary = SummarizeShowplanXml(plans),
                 xmlIncluded = includeXml,
@@ -4635,16 +4702,40 @@ public sealed partial class SqlMetadataService
         }
         finally
         {
-            await ExecuteNonQueryAsync(connection, "SET SHOWPLAN_XML OFF;", CancellationToken.None);
+            await ExecuteNonQueryAsync(connection, "SET SHOWPLAN_XML OFF;", CancellationToken.None, commandTimeout);
         }
     }
 
-    public async Task<object> DescribeQueryResultAsync(
-        string sql,
+    internal static string RemoveShowplanStatementText(string plan)
+    {
+        // StatementText would expose file contents in both the summary and the optional plan XML.
+        var document = XDocument.Parse(plan);
+        document.Descendants().Attributes().Where(a => a.Name.LocalName == "StatementText").Remove();
+        return document.ToString(SaveOptions.DisableFormatting);
+    }
+
+    public Task<object> ExplainQueryPlanSummaryAsync(
+        string? sql = null,
+        CancellationToken cancellationToken = default,
+        string? sqlFile = null,
+        int? timeoutSeconds = null)
+        => ExplainQueryPlanAsync(sql, false, cancellationToken, sqlFile, timeoutSeconds);
+
+    public Task<object> DescribeQueryResultAsync(
+        string? sql = null,
+        IReadOnlyDictionary<string, object?>? parameters = null,
+        IReadOnlyDictionary<string, object?>? templateValues = null,
+        CancellationToken cancellationToken = default,
+        string? sqlFile = null)
+        => DescribeQueryResultCoreAsync(new SqlInput(sql, sqlFile), parameters, templateValues, cancellationToken);
+
+    internal async Task<object> DescribeQueryResultCoreAsync(
+        SqlInput input,
         IReadOnlyDictionary<string, object?>? parameters,
         IReadOnlyDictionary<string, object?>? templateValues,
         CancellationToken cancellationToken)
     {
+        var (sql, sourceFile) = await input.ResolveAsync(cancellationToken);
         var template = ApplySqlTemplateValues(sql, templateValues);
         _sqlGuard.ValidateReadonlyQuery(template.Sql, _connectionFactory.CurrentDatabase);
 
@@ -4700,6 +4791,7 @@ public sealed partial class SqlMetadataService
         return new
         {
             ok = error is null,
+            sourceFile,
             parameters = parameterSpecs.Select(ToParameterSummary).ToArray(),
             template = template.Replacements.Length == 0
                 ? null
@@ -4743,52 +4835,81 @@ public sealed partial class SqlMetadataService
         };
     }
 
-    public async Task<object> RunReadonlyQueryAsync(
-        string sql,
-        IReadOnlyDictionary<string, object?>? parameters,
-        int? maxRows,
-        string? cursor,
-        CancellationToken cancellationToken)
+    internal static object BuildResultColumn(string name, string key, int ordinal, string dataType, DbColumn? schema)
     {
-        _sqlGuard.ValidateReadonlyQuery(sql, _connectionFactory.CurrentDatabase);
-
-        var parameterSpecs = BuildUserSqlParameters(parameters);
-        var effectiveMaxRows = _options.Limits.ClampRows(maxRows);
-        var fingerprint = ComputeSha256Hex(
-            $"run_readonly_query\n{sql}\n{JsonSerializer.Serialize(parameters, JsonResponse.Options)}");
-        var offset = DecodeCursor(cursor, fingerprint);
-        var resultLimitBytes = _options.Limits.MaxResultMb * 1024L * 1024L;
-        var stopwatch = Stopwatch.StartNew();
-        var rows = new List<Dictionary<string, object?>>();
-        var columns = new List<object>();
-        var truncation = new QueryValueTruncationInfo();
-        long estimatedBytes = 0;
-        var rowLimitTruncated = false;
-
-        await using var connection = await _connectionFactory.OpenConnectionAsync(cancellationToken);
-        await using var command = CreateCommand(
-            connection,
-            $"SET LOCK_TIMEOUT {_options.Limits.LockTimeoutMs};\n{sql}");
-        command.CommandTimeout = _options.Limits.CommandTimeoutSeconds;
-        foreach (var parameter in parameterSpecs.Select(CreateSqlParameter))
+        if (schema is null)
         {
-            command.Parameters.Add(parameter);
+            return new { name, key, ordinal, dataType };
         }
 
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-
-        var columnKeys = QueryResultShape.BuildColumnKeys(Enumerable.Range(0, reader.FieldCount).Select(reader.GetName).ToArray());
-        for (var i = 0; i < reader.FieldCount; i++)
+        var type = dataType.ToLowerInvariant();
+        var maxLength = schema.ColumnSize;
+        var precision = schema.NumericPrecision;
+        var scale = schema.NumericScale;
+        // SqlClient reports (max) as the provider's largest character or byte count.
+        if ((type == "nvarchar" && maxLength > 4000) || (type is ("varchar" or "varbinary") && maxLength > 8000))
         {
-            columns.Add(new
+            maxLength = -1;
+        }
+
+        var sqlType = type switch
+        {
+            "nvarchar" or "varchar" or "varbinary" when maxLength == -1 => $"{type}(max)",
+            "nchar" or "nvarchar" or "char" or "varchar" or "binary" or "varbinary" when maxLength > 0 => $"{type}({maxLength})",
+            "decimal" or "numeric" when precision is not null && scale is not null => $"{type}({precision},{scale})",
+            "datetime2" or "datetimeoffset" or "time" when scale is not null => $"{type}({scale})",
+            _ => dataType
+        };
+
+        return new { name, key, ordinal, dataType, sqlType, nullable = schema.AllowDBNull, maxLength, precision, scale };
+    }
+
+    internal sealed record ReadonlyResultSet(
+        object[] Columns,
+        List<object> Rows,
+        bool RowLimitTruncated,
+        int TextValuesTruncated,
+        string[] ColumnsWithTruncatedText,
+        long EstimatedBytes)
+    {
+        internal object ToBatchResultSet(int index, int maxRows, int maxTextLength)
+        {
+            return new
             {
-                name = reader.GetName(i),
-                key = columnKeys[i],
-                ordinal = i,
-                dataType = reader.GetDataTypeName(i)
-            });
+                index,
+                columns = Columns,
+                rows = Rows,
+                rowCount = Rows.Count,
+                truncated = RowLimitTruncated || TextValuesTruncated > 0,
+                truncation = new
+                {
+                    rowLimitTruncated = RowLimitTruncated,
+                    textValuesTruncated = TextValuesTruncated,
+                    columnsWithTruncatedText = ColumnsWithTruncatedText,
+                    maxRows,
+                    maxTextLength
+                }
+            };
+        }
+    }
+
+    internal async Task<ReadonlyResultSet> ReadResultSetAsync(
+        DbDataReader reader, int maxRows, int offset, bool includeColumnTypes, string rowFormat,
+        long estimatedBytes, CancellationToken cancellationToken)
+    {
+        var names = Enumerable.Range(0, reader.FieldCount).Select(reader.GetName).ToArray();
+        var keys = QueryResultShape.BuildColumnKeys(names);
+        var schema = includeColumnTypes ? reader.GetColumnSchema() : null;
+        var columns = new object[names.Length];
+        for (var i = 0; i < names.Length; i++)
+        {
+            columns[i] = BuildResultColumn(names[i], keys[i], i, reader.GetDataTypeName(i), schema?[i]);
         }
 
+        var rows = new List<object>();
+        var truncation = new QueryValueTruncationInfo();
+        var rowLimitTruncated = false;
+        var resultLimitBytes = _options.Limits.MaxResultMb * 1024L * 1024L;
         var sourceRowIndex = 0;
         while (await reader.ReadAsync(cancellationToken))
         {
@@ -4797,18 +4918,31 @@ public sealed partial class SqlMetadataService
                 continue;
             }
 
-            if (rows.Count >= effectiveMaxRows)
+            if (rows.Count >= maxRows)
             {
                 rowLimitTruncated = true;
                 break;
             }
 
-            var row = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
-            for (var i = 0; i < reader.FieldCount; i++)
+            if (rowFormat == "compact")
             {
-                var value = ReadValue(reader, i, truncation);
-                row[columnKeys[i]] = value;
-                estimatedBytes += EstimateBytes(value);
+                var values = new object?[names.Length];
+                for (var i = 0; i < values.Length; i++)
+                {
+                    values[i] = ReadCell(i);
+                }
+
+                rows.Add(values);
+            }
+            else
+            {
+                var fields = new Dictionary<string, object?>(names.Length, StringComparer.OrdinalIgnoreCase);
+                for (var i = 0; i < keys.Length; i++)
+                {
+                    fields[keys[i]] = ReadCell(i);
+                }
+
+                rows.Add(fields);
             }
 
             if (estimatedBytes > resultLimitBytes)
@@ -4819,30 +4953,86 @@ public sealed partial class SqlMetadataService
                     $"Estimated payload exceeded {_options.Limits.MaxResultMb} MB.",
                     "Reduce selected columns, add filters, or lower maxRows.");
             }
-
-            rows.Add(row);
         }
 
+        object? ReadCell(int ordinal)
+        {
+            var value = ReadValue(reader, ordinal, truncation);
+            estimatedBytes += EstimateBytes(value);
+            return value;
+        }
+
+        return new ReadonlyResultSet(columns, rows, rowLimitTruncated, truncation.TextValuesTruncated,
+            truncation.ColumnsWithTruncatedText.OrderBy(column => column).ToArray(), estimatedBytes);
+    }
+
+    public Task<object> RunReadonlyQueryAsync(
+        string? sql = null,
+        IReadOnlyDictionary<string, object?>? parameters = null,
+        int? maxRows = null,
+        string? cursor = null,
+        CancellationToken cancellationToken = default,
+        string? sqlFile = null,
+        int? timeoutSeconds = null,
+        bool includeColumnTypes = false,
+        string? rowFormat = null)
+        => RunReadonlyQueryCoreAsync(new SqlInput(sql, sqlFile), parameters, maxRows, cursor, cancellationToken, timeoutSeconds, includeColumnTypes, rowFormat);
+
+    internal async Task<object> RunReadonlyQueryCoreAsync(
+        SqlInput input,
+        IReadOnlyDictionary<string, object?>? parameters,
+        int? maxRows,
+        string? cursor,
+        CancellationToken cancellationToken,
+        int? timeoutSeconds,
+        bool includeColumnTypes,
+        string? rowFormat)
+    {
+        var commandTimeout = ResolveCommandTimeoutSeconds(timeoutSeconds);
+        rowFormat = NormalizeRowFormat(rowFormat);
+        var (sql, sourceFile) = await input.ResolveAsync(cancellationToken);
+        _sqlGuard.ValidateReadonlyQuery(sql, _connectionFactory.CurrentDatabase);
+
+        var parameterSpecs = BuildUserSqlParameters(parameters);
+        var effectiveMaxRows = _options.Limits.ClampRows(maxRows);
+        var fingerprint = ComputeSha256Hex(
+            $"run_readonly_query\n{sql}\n{JsonSerializer.Serialize(parameters, JsonResponse.Options)}");
+        var offset = DecodeCursor(cursor, fingerprint);
+        var stopwatch = Stopwatch.StartNew();
+
+        await using var connection = await _connectionFactory.OpenConnectionAsync(cancellationToken);
+        await using var command = CreateCommand(
+            connection,
+            $"SET LOCK_TIMEOUT {_options.Limits.LockTimeoutMs};\n{sql}", commandTimeout);
+        foreach (var parameter in parameterSpecs.Select(CreateSqlParameter))
+        {
+            command.Parameters.Add(parameter);
+        }
+
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+
+        var (columns, rows, rowLimitTruncated, textValuesTruncated, columnsWithTruncatedText, estimatedBytes) =
+            await ReadResultSetAsync(reader, effectiveMaxRows, offset, includeColumnTypes, rowFormat, 0, cancellationToken);
+
         stopwatch.Stop();
-        var queryTruncated = rowLimitTruncated || truncation.TextValuesTruncated > 0;
+        var queryTruncated = rowLimitTruncated || textValuesTruncated > 0;
         var truncationReasons = new List<string>();
         if (rowLimitTruncated)
         {
             truncationReasons.Add("maxRows");
         }
 
-        if (truncation.TextValuesTruncated > 0)
+        if (textValuesTruncated > 0)
         {
             truncationReasons.Add("maxTextLength");
         }
 
         var hint = rowLimitTruncated
             ? "Add WHERE filters, select fewer rows, or raise maxRows within the configured server cap."
-            : truncation.TextValuesTruncated > 0
+            : textValuesTruncated > 0
                 ? "Use read_lob with a one-row/one-column SELECT for complete text, resumable chunks, or full-value searchTerms."
                 : null;
 
-        var columnsWithTruncatedText = truncation.ColumnsWithTruncatedText.OrderBy(column => column).ToArray();
         var nextCursor = rowLimitTruncated
             ? EncodeCursor(offset + rows.Count, fingerprint)
             : null;
@@ -4854,7 +5044,7 @@ public sealed partial class SqlMetadataService
             cursor,
             nextCursor,
             rowLimitTruncated,
-            truncation.TextValuesTruncated,
+            textValuesTruncated,
             columnsWithTruncatedText,
             effectiveMaxRows,
             _options.Limits.MaxTextLength,
@@ -4865,25 +5055,42 @@ public sealed partial class SqlMetadataService
             sql,
             parameters,
             parameterSpecs.Select(ToParameterSummary).ToArray(),
-            stopwatch.ElapsedMilliseconds);
+            stopwatch.ElapsedMilliseconds,
+            sourceFile, rowFormat, includeColumnTypes, timeoutSeconds);
         EnsureQueryResultBudget(result);
         return result;
     }
 
-    public async Task<object> RunReadonlyBatchAsync(
-        string sql,
+    public Task<object> RunReadonlyBatchAsync(
+        string? sql = null,
+        IReadOnlyDictionary<string, object?>? parameters = null,
+        int? maxRows = null,
+        CancellationToken cancellationToken = default,
+        string? sqlFile = null,
+        int? timeoutSeconds = null,
+        bool includeColumnTypes = false,
+        string? rowFormat = null)
+        => RunReadonlyBatchCoreAsync(new SqlInput(sql, sqlFile), parameters, maxRows, cancellationToken, timeoutSeconds, includeColumnTypes, rowFormat);
+
+    internal async Task<object> RunReadonlyBatchCoreAsync(
+        SqlInput input,
         IReadOnlyDictionary<string, object?>? parameters,
         int? maxRows,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int? timeoutSeconds,
+        bool includeColumnTypes,
+        string? rowFormat)
     {
+        var commandTimeout = ResolveCommandTimeoutSeconds(timeoutSeconds);
+        rowFormat = NormalizeRowFormat(rowFormat);
+        var (sql, sourceFile) = await input.ResolveAsync(cancellationToken);
         _sqlGuard.ValidateReadonlyBatch(sql, _connectionFactory.CurrentDatabase);
         var parameterSpecs = BuildUserSqlParameters(parameters);
         var effectiveMaxRows = _options.Limits.ClampRows(maxRows);
-        var resultLimitBytes = _options.Limits.MaxResultMb * 1024L * 1024L;
         var stopwatch = Stopwatch.StartNew();
         var resultSets = new List<object>();
         object[] lastColumns = [];
-        Dictionary<string, object?>[] lastRows = [];
+        List<object> lastRows = [];
         var rowLimitTruncated = false;
         var totalTextValuesTruncated = 0;
         var columnsWithTruncatedText = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -4899,7 +5106,7 @@ public sealed partial class SqlMetadataService
         {
             await using var command = CreateCommand(
                 connection,
-                $"SET NOCOUNT ON; SET LOCK_TIMEOUT {_options.Limits.LockTimeoutMs};\n{sql}");
+                $"SET NOCOUNT ON; SET LOCK_TIMEOUT {_options.Limits.LockTimeoutMs};\n{sql}", commandTimeout);
             command.Transaction = transaction;
             foreach (var parameter in parameterSpecs.Select(CreateSqlParameter))
             {
@@ -4919,75 +5126,16 @@ public sealed partial class SqlMetadataService
                 }
 
                 resultSetCount++;
-                var columns = new List<object>();
-                var rows = new List<Dictionary<string, object?>>();
-                var resultSetTruncation = new QueryValueTruncationInfo();
-                var resultSetRowLimitTruncated = false;
-                var columnKeys = QueryResultShape.BuildColumnKeys(Enumerable.Range(0, reader.FieldCount).Select(reader.GetName).ToArray());
-                for (var i = 0; i < reader.FieldCount; i++)
-                {
-                    columns.Add(new
-                    {
-                        name = reader.GetName(i),
-                        key = columnKeys[i],
-                        ordinal = i,
-                        dataType = reader.GetDataTypeName(i)
-                    });
-                }
-
-                while (await reader.ReadAsync(cancellationToken))
-                {
-                    if (rows.Count >= effectiveMaxRows)
-                    {
-                        rowLimitTruncated = true;
-                        resultSetRowLimitTruncated = true;
-                        break;
-                    }
-
-                    var row = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
-                    for (var i = 0; i < reader.FieldCount; i++)
-                    {
-                        var value = ReadValue(reader, i, resultSetTruncation);
-                        row[columnKeys[i]] = value;
-                        estimatedBytes += EstimateBytes(value);
-                    }
-
-                    if (estimatedBytes > resultLimitBytes)
-                    {
-                        throw new SqlMcpException(
-                            ErrorCodes.ResultTooLarge,
-                            "Batch result exceeded configured maxResultMb.",
-                            $"Estimated payload exceeded {_options.Limits.MaxResultMb} MB.",
-                            "Reduce selected columns or rows.");
-                    }
-
-                    rows.Add(row);
-                }
-
-                totalRowCount += rows.Count;
-                totalTextValuesTruncated += resultSetTruncation.TextValuesTruncated;
-                columnsWithTruncatedText.UnionWith(resultSetTruncation.ColumnsWithTruncatedText);
-                lastColumns = columns.ToArray();
-                lastRows = rows.ToArray();
-                var resultSetTruncated = resultSetRowLimitTruncated || resultSetTruncation.TextValuesTruncated > 0;
-                resultSets.Add(new
-                {
-                    index = resultSetCount - 1,
-                    columns = lastColumns,
-                    rows = lastRows,
-                    rowCount = lastRows.Length,
-                    truncated = resultSetTruncated,
-                    truncation = new
-                    {
-                        rowLimitTruncated = resultSetRowLimitTruncated,
-                        textValuesTruncated = resultSetTruncation.TextValuesTruncated,
-                        columnsWithTruncatedText = resultSetTruncation.ColumnsWithTruncatedText
-                            .OrderBy(column => column)
-                            .ToArray(),
-                        maxRows = effectiveMaxRows,
-                        maxTextLength = _options.Limits.MaxTextLength
-                    }
-                });
+                var set = await ReadResultSetAsync(
+                    reader, effectiveMaxRows, 0, includeColumnTypes, rowFormat, estimatedBytes, cancellationToken);
+                estimatedBytes = set.EstimatedBytes;
+                totalRowCount += set.Rows.Count;
+                rowLimitTruncated |= set.RowLimitTruncated;
+                totalTextValuesTruncated += set.TextValuesTruncated;
+                columnsWithTruncatedText.UnionWith(set.ColumnsWithTruncatedText);
+                lastColumns = set.Columns;
+                lastRows = set.Rows;
+                resultSets.Add(set.ToBatchResultSet(resultSetCount - 1, effectiveMaxRows, _options.Limits.MaxTextLength));
             }
             while (await reader.NextResultAsync(cancellationToken));
         }
@@ -5025,14 +5173,15 @@ public sealed partial class SqlMetadataService
             estimatedBytes,
             truncationReasons.Count == 0 ? null : string.Join(",", truncationReasons),
             parameterSpecs.Select(ToParameterSummary).ToArray(),
-            stopwatch.ElapsedMilliseconds);
+            stopwatch.ElapsedMilliseconds,
+            sourceFile, rowFormat);
         EnsureQueryResultBudget(result);
         return result;
     }
 
     internal static object BuildReadonlyQueryResult(
         IReadOnlyList<object> columns,
-        IReadOnlyList<Dictionary<string, object?>> rows,
+        IReadOnlyList<object> rows,
         bool truncated,
         string? cursor,
         string? nextCursor,
@@ -5048,10 +5197,16 @@ public sealed partial class SqlMetadataService
         string sql,
         IReadOnlyDictionary<string, object?>? requestParameters,
         object[] parameterSummaries,
-        long elapsedMs)
+        long elapsedMs,
+        SqlSourceFile? sourceFile = null,
+        string rowFormat = "objects",
+        bool includeColumnTypes = false,
+        int? timeoutSeconds = null)
     {
         return new
         {
+            sourceFile,
+            rowFormat,
             columns,
             rows,
             rowCount = rows.Count,
@@ -5080,7 +5235,11 @@ public sealed partial class SqlMetadataService
             nextRequest = rowLimitTruncated
                 ? new
                 {
-                    sql,
+                    sql = sourceFile is null ? sql : null,
+                    sqlFile = sourceFile?.Path,
+                    rowFormat,
+                    includeColumnTypes,
+                    timeoutSeconds,
                     parameters = requestParameters,
                     maxRows,
                     cursor = nextCursor,
@@ -5094,7 +5253,7 @@ public sealed partial class SqlMetadataService
 
     internal static object BuildReadonlyBatchResult(
         object[] lastColumns,
-        Dictionary<string, object?>[] lastRows,
+        IReadOnlyList<object> lastRows,
         IReadOnlyList<object> resultSets,
         int resultSetCount,
         int totalRowCount,
@@ -5108,7 +5267,9 @@ public sealed partial class SqlMetadataService
         long estimatedBytes,
         string? truncationReason,
         object[] parameterSummaries,
-        long elapsedMs)
+        long elapsedMs,
+        SqlSourceFile? sourceFile = null,
+        string rowFormat = "objects")
     {
         var truncated = rowLimitTruncated || textValuesTruncated > 0;
         var hint = rowLimitTruncated
@@ -5126,9 +5287,11 @@ public sealed partial class SqlMetadataService
         var isSingleResultSet = resultSetCount == 1;
         return new
         {
+            sourceFile,
+            rowFormat,
             columns = isSingleResultSet ? lastColumns : null,
             rows = isSingleResultSet ? lastRows : null,
-            rowCount = isSingleResultSet ? lastRows.Length : (int?)null,
+            rowCount = isSingleResultSet ? lastRows.Count : (int?)null,
             resultSets = isSingleResultSet ? null : resultSets,
             resultSetCount,
             totalRowCount,
@@ -7965,12 +8128,13 @@ public sealed partial class SqlMetadataService
         string sql,
         IEnumerable<SqlParameter> parameters,
         Func<SqlDataReader, T> map,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int? commandTimeoutSeconds = null)
     {
         try
         {
             await using var connection = await _connectionFactory.OpenConnectionAsync(cancellationToken);
-            await using var command = CreateCommand(connection, sql);
+            await using var command = CreateCommand(connection, sql, commandTimeoutSeconds);
             foreach (var parameter in parameters)
             {
                 command.Parameters.Add(parameter);
@@ -7991,7 +8155,9 @@ public sealed partial class SqlMetadataService
         }
         catch (SqlException ex) when (ex.Number == -2)
         {
-            throw new SqlMcpException(ErrorCodes.SqlTimeout, "SQL command timed out.", ex.Message, null, ex);
+            throw new SqlMcpException(ErrorCodes.SqlTimeout, "SQL command timed out.", ex.Message,
+                SqlServerToolService.BuildSqlErrorHint(ErrorCodes.SqlTimeout), ex, ex.Number, ex.LineNumber,
+                SqlServerToolService.BuildSqlErrorSuggestions(ErrorCodes.SqlTimeout, _options.Limits.MaxCommandTimeoutSeconds));
         }
         catch (SqlException ex) when (ex.Number == 1222)
         {
@@ -8014,17 +8180,18 @@ public sealed partial class SqlMetadataService
     private async Task ExecuteNonQueryAsync(
         SqlConnection connection,
         string sql,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int? commandTimeoutSeconds = null)
     {
-        await using var command = CreateCommand(connection, sql);
+        await using var command = CreateCommand(connection, sql, commandTimeoutSeconds);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    private SqlCommand CreateCommand(SqlConnection connection, string sql)
+    internal SqlCommand CreateCommand(SqlConnection connection, string sql, int? commandTimeoutSeconds = null)
     {
         return new SqlCommand(sql, connection)
         {
-            CommandTimeout = _options.Limits.CommandTimeoutSeconds
+            CommandTimeout = commandTimeoutSeconds ?? _options.Limits.CommandTimeoutSeconds
         };
     }
 
@@ -8846,7 +9013,7 @@ public sealed partial class SqlMetadataService
             : null;
     }
 
-    private object? ReadValue(SqlDataReader reader, int ordinal, QueryValueTruncationInfo truncation)
+    private object? ReadValue(DbDataReader reader, int ordinal, QueryValueTruncationInfo truncation)
     {
         if (reader.IsDBNull(ordinal))
         {

@@ -489,6 +489,8 @@ public sealed class LimitOptions
 
     public int CommandTimeoutSeconds { get; set; } = 20;
 
+    public int MaxCommandTimeoutSeconds { get; set; } = 60;
+
     public int ConnectTimeoutSeconds { get; set; } = 10;
 
     public void Normalize()
@@ -501,6 +503,7 @@ public sealed class LimitOptions
         MaxLobChunkSize = Math.Clamp(MaxLobChunkSize, 1024, 1_048_576);
         LockTimeoutMs = Math.Clamp(LockTimeoutMs, 1, 60_000);
         CommandTimeoutSeconds = Math.Clamp(CommandTimeoutSeconds, 1, 300);
+        MaxCommandTimeoutSeconds = Math.Clamp(MaxCommandTimeoutSeconds, CommandTimeoutSeconds, 300);
         ConnectTimeoutSeconds = Math.Clamp(ConnectTimeoutSeconds, 1, 60);
     }
 

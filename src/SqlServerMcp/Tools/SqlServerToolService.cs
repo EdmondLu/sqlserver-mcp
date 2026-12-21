@@ -622,32 +622,44 @@ public sealed class SqlServerToolService
     }
 
     public Task<CallToolResult> RunReadonlyQueryAsync(
-        string sql,
-        IReadOnlyDictionary<string, object?>? parameters,
-        int? maxRows,
-        string? cursor,
-        CancellationToken cancellationToken,
-        string? database = null)
+        string? sql = null,
+        IReadOnlyDictionary<string, object?>? parameters = null,
+        int? maxRows = null,
+        string? cursor = null,
+        CancellationToken cancellationToken = default,
+        string? database = null,
+        string? sqlFile = null,
+        int? timeoutSeconds = null,
+        bool includeColumnTypes = false,
+        string? rowFormat = null)
     {
+        var input = new SqlMetadataService.SqlInput(sql, sqlFile);
         return ExecuteAsync(
             "run_readonly_query",
-            () => _metadataService.RunReadonlyQueryAsync(sql, parameters, maxRows, cursor, cancellationToken),
+            () => _metadataService.RunReadonlyQueryCoreAsync(input, parameters, maxRows, cursor, cancellationToken, timeoutSeconds, includeColumnTypes, rowFormat),
             sql: sql,
-            database: database);
+            database: database,
+            sqlInput: input);
     }
 
     public Task<CallToolResult> RunReadonlyBatchAsync(
-        string sql,
-        IReadOnlyDictionary<string, object?>? parameters,
-        int? maxRows,
-        CancellationToken cancellationToken,
-        string? database = null)
+        string? sql = null,
+        IReadOnlyDictionary<string, object?>? parameters = null,
+        int? maxRows = null,
+        CancellationToken cancellationToken = default,
+        string? database = null,
+        string? sqlFile = null,
+        int? timeoutSeconds = null,
+        bool includeColumnTypes = false,
+        string? rowFormat = null)
     {
+        var input = new SqlMetadataService.SqlInput(sql, sqlFile);
         return ExecuteAsync(
             "run_readonly_batch",
-            () => _metadataService.RunReadonlyBatchAsync(sql, parameters, maxRows, cancellationToken),
+            () => _metadataService.RunReadonlyBatchCoreAsync(input, parameters, maxRows, cancellationToken, timeoutSeconds, includeColumnTypes, rowFormat),
             sql: sql,
-            database: database);
+            database: database,
+            sqlInput: input);
     }
 
     public Task<CallToolResult> ReadLobAsync(
@@ -783,39 +795,53 @@ public sealed class SqlServerToolService
     }
 
     public Task<CallToolResult> DescribeQueryResultAsync(
-        string sql,
-        IReadOnlyDictionary<string, object?>? parameters,
-        IReadOnlyDictionary<string, object?>? templateValues,
-        CancellationToken cancellationToken,
-        string? database = null)
+        string? sql = null,
+        IReadOnlyDictionary<string, object?>? parameters = null,
+        IReadOnlyDictionary<string, object?>? templateValues = null,
+        CancellationToken cancellationToken = default,
+        string? database = null,
+        string? sqlFile = null)
     {
+        var input = new SqlMetadataService.SqlInput(sql, sqlFile);
         return ExecuteAsync(
             "describe_query_result",
-            () => _metadataService.DescribeQueryResultAsync(sql, parameters, templateValues, cancellationToken),
+            () => _metadataService.DescribeQueryResultCoreAsync(input, parameters, templateValues, cancellationToken),
             sql: sql,
-            database: database);
+            database: database,
+            sqlInput: input);
     }
 
     public Task<CallToolResult> ExplainQueryPlanAsync(
-        string sql,
-        bool includeXml,
-        CancellationToken cancellationToken,
-        string? database = null)
+        string? sql = null,
+        bool includeXml = false,
+        CancellationToken cancellationToken = default,
+        string? database = null,
+        string? sqlFile = null,
+        int? timeoutSeconds = null)
     {
+        var input = new SqlMetadataService.SqlInput(sql, sqlFile);
         return ExecuteAsync(
             "explain_query_plan",
-            () => _metadataService.ExplainQueryPlanAsync(sql, includeXml, cancellationToken),
+            () => _metadataService.ExplainQueryPlanCoreAsync(input, includeXml, cancellationToken, timeoutSeconds),
             sql: sql,
-            database: database);
+            database: database,
+            sqlInput: input);
     }
 
-    public Task<CallToolResult> ExplainQueryPlanSummaryAsync(string sql, CancellationToken cancellationToken, string? database = null)
+    public Task<CallToolResult> ExplainQueryPlanSummaryAsync(
+        string? sql = null,
+        CancellationToken cancellationToken = default,
+        string? database = null,
+        string? sqlFile = null,
+        int? timeoutSeconds = null)
     {
+        var input = new SqlMetadataService.SqlInput(sql, sqlFile);
         return ExecuteAsync(
             "explain_query_plan_summary",
-            () => _metadataService.ExplainQueryPlanAsync(sql, false, cancellationToken),
+            () => _metadataService.ExplainQueryPlanCoreAsync(input, false, cancellationToken, timeoutSeconds),
             sql: sql,
-            database: database);
+            database: database,
+            sqlInput: input);
     }
 
     public Task<CallToolResult> BatchMetadataAsync(
@@ -919,7 +945,8 @@ public sealed class SqlServerToolService
         string? database = null,
         bool? readOnlyOverride = null,
         string? effectiveDatabaseOverride = null,
-        string? loggedSqlOverride = null)
+        string? loggedSqlOverride = null,
+        SqlMetadataService.SqlInput? sqlInput = null)
     {
         var stopwatch = Stopwatch.StartNew();
         var loggedSql = _options.Logging.LogSql ? (loggedSqlOverride ?? sql) : null;
@@ -955,7 +982,7 @@ public sealed class SqlServerToolService
             LogToolError(toolName, stopwatch.ElapsedMilliseconds, schema, objectName, loggedSql, ex.ErrorCode, ex.Message, effectiveDatabase);
             var suggestions = ex.Suggestions.Count > 0
                 ? ex.Suggestions
-                : await GetSqlErrorSuggestionsSafeAsync(ex.SqlErrorNumber, ex.Message, sql, effectiveDatabase);
+                : await GetSqlErrorSuggestionsSafeAsync(ex.SqlErrorNumber, ex.Message, sqlInput?.Text ?? sql, effectiveDatabase);
             return JsonResponse.ErrorResult(
                 toolName,
                 ex.ErrorCode,
@@ -985,6 +1012,8 @@ public sealed class SqlServerToolService
                 _connectionFactory.CachedUserName,
                 stopwatch.ElapsedMilliseconds,
                 ex.Message,
+                hint: BuildSqlErrorHint(ErrorCodes.SqlTimeout),
+                suggestions: BuildSqlErrorSuggestions(ErrorCodes.SqlTimeout, _options.Limits.MaxCommandTimeoutSeconds),
                 sqlErrorNumber: ex.Number,
                 lineNumber: ex.LineNumber,
                 database: effectiveDatabase,
@@ -1033,7 +1062,7 @@ public sealed class SqlServerToolService
             var effectiveDatabase = effectiveDatabaseOverride ?? TryGetEffectiveDatabase(database);
             var errorCode = ClassifySqlError(ex.Number);
             LogToolError(toolName, stopwatch.ElapsedMilliseconds, schema, objectName, loggedSql, errorCode, ex.Message, effectiveDatabase);
-            var suggestions = await GetSqlErrorSuggestionsSafeAsync(ex.Number, ex.Message, sql, effectiveDatabase);
+            var suggestions = await GetSqlErrorSuggestionsSafeAsync(ex.Number, ex.Message, sqlInput?.Text ?? sql, effectiveDatabase);
             return JsonResponse.ErrorResult(
                 toolName,
                 errorCode,
@@ -1062,6 +1091,8 @@ public sealed class SqlServerToolService
                 _connectionFactory.CachedUserName,
                 stopwatch.ElapsedMilliseconds,
                 ex.Message,
+                hint: BuildSqlErrorHint(ErrorCodes.SqlTimeout),
+                suggestions: BuildSqlErrorSuggestions(ErrorCodes.SqlTimeout, _options.Limits.MaxCommandTimeoutSeconds),
                 database: effectiveDatabase,
                 readOnlyOverride: readOnlyOverride);
         }
@@ -1106,6 +1137,7 @@ public sealed class SqlServerToolService
     {
         return errorCode switch
         {
+            ErrorCodes.SqlTimeout => "Narrow time or ID filters first. For read-only queries, batches and estimated plans, timeoutSeconds can be increased up to limits.maxCommandTimeoutSeconds.",
             ErrorCodes.SqlConnectionFailed => SqlConnectionFactory.ConnectionFailedHint,
             ErrorCodes.SqlInvalidObject => "Use resolve_object to find the intended table, view, procedure, or function.",
             ErrorCodes.SqlInvalidColumn => "Use describe_table or find_column to inspect available columns.",
@@ -1122,10 +1154,15 @@ public sealed class SqlServerToolService
         };
     }
 
-    internal static string[] BuildSqlErrorSuggestions(string errorCode)
+    internal static string[] BuildSqlErrorSuggestions(string errorCode, int? maxCommandTimeoutSeconds = null)
     {
         return errorCode switch
         {
+            ErrorCodes.SqlTimeout => [
+                "Filter by time or ID before applying CROSS APPLY sys.dm_exec_sql_text.",
+                "Use get_query_store_summary for historical workload diagnostics.",
+                $"For tools supporting timeoutSeconds, request up to {maxCommandTimeoutSeconds?.ToString() ?? "limits.maxCommandTimeoutSeconds"} seconds."
+            ],
             ErrorCodes.SqlConnectionFailed => ["Stop retrying SQL tools on SQL_CONNECTION_FAILED and immediately remind the user to check intranet/VPN connectivity."],
             ErrorCodes.SqlInvalidObject => ["Call resolve_object with the reported object name."],
             ErrorCodes.SqlInvalidColumn => ["Call describe_table for the source object.", "Call find_column with the reported column name."],

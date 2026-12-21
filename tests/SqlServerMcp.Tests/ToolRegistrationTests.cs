@@ -128,6 +128,34 @@ public sealed class ToolRegistrationTests
         }
     }
 
+    [Fact]
+    public void ExecutionTools_ExposeOptionalSqlSourcesAndOnlySupportedOptions()
+    {
+        using var provider = BuildProvider(new SqlServerMcpOptions
+        {
+            Server = "offline.invalid",
+            Database = "SampleDb",
+            CredentialTarget = "unused"
+        });
+        var tools = provider.GetServices<McpServerTool>().ToDictionary(t => t.ProtocolTool.Name);
+        string[] names = ["run_readonly_query", "run_readonly_batch", "describe_query_result", "explain_query_plan", "explain_query_plan_summary"];
+        foreach (var name in names)
+        {
+            var schema = tools[name].ProtocolTool.InputSchema;
+            var properties = schema.GetProperty("properties");
+            Assert.True(properties.TryGetProperty("sql", out _));
+            Assert.True(properties.TryGetProperty("sqlFile", out _));
+            Assert.Equal(name != "describe_query_result", properties.TryGetProperty("timeoutSeconds", out _));
+            var returnsRows = name is "run_readonly_query" or "run_readonly_batch";
+            Assert.Equal(returnsRows, properties.TryGetProperty("rowFormat", out _));
+            Assert.Equal(returnsRows, properties.TryGetProperty("includeColumnTypes", out _));
+            if (schema.TryGetProperty("required", out var required))
+            {
+                Assert.Empty(required.EnumerateArray());
+            }
+        }
+    }
+
     private static ServiceProvider BuildProvider(SqlServerMcpOptions options)
     {
         var services = new ServiceCollection();
