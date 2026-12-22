@@ -1,6 +1,6 @@
 # SQL Server MCP
 
-当前版本：**2.7.0**（默认 47 个只读工具；显式启用测试/开发部署配置时额外注册第 48 个受控 DDL 工具 `deploy_tsql_script`）。
+当前版本：**3.0.0**（默认 47 个只读工具；显式启用测试/开发部署配置时额外注册第 48 个受控 DDL 工具 `deploy_tsql_script`）。
 
 版本记录见 [CHANGELOG](CHANGELOG.md)。2.6 及更早的工作流与兼容说明见 [Query Store、模块对比、多库路由与结果处理](docs/workflow-improvements-2.6.md)。
 
@@ -8,9 +8,22 @@
 
 [English](README.md)
 
+## 一个入口连接多台服务器
+
+```powershell
+.\sqlserver_mcp.exe --config .\dev.json --read-only-config .\prod.json
+```
+
+每台服务器沿用自己的 JSON 配置与 Windows 凭据。单独使用 `--config` 仍可启动。可重复传入 `--read-only-config` 添加只读服务器。主配置决定日志、默认库及是否注册部署工具。附加配置不能开启部署或指定可写库。不同配置中的库名忽略大小写后须唯一，冲突时启动失败。
+
+- 用顶层 `database` 选择服务器，省略时留在主服务器。SQL 文本、三段式对象名和批量子项都不能切换服务器。批量操作按服务器拆分。
+- 调用 `compare_modules` 时可传 `{"database":"AppDev","name":"p","otherDatabase":"AppLive","otherName":"p"}`。工具先解析两个目标，再依次读取定义。结果标明两端服务器和库名。
+- 每台服务器独立维护校验规则、限额、凭据、连接池和元数据缓存。`reload_connection` 可传 `database`，只刷新对应服务器。`connectionContext.readOnly` 表示 MCP 操作的只读策略，`applicationIntent` 表示驱动连接提示。
+- 主配置启用部署后，共享入口可见一个部署工具。附加服务器的部署请求在绑定服务前被拒绝，预演同样受限。如果客户端要求完全不可见部署工具，请单独启动只读配置。各后端共享进程和系统身份，建议为不同服务器配置最小权限账号。
+
 ## 特性
 
-- 默认提供 47 个只读工具，覆盖连接检查、对象解析、结构查看、调用图、部署前校验、安全诊断、LOB/报表字节检查、执行计划和历史性能；仅在显式开启 `deployment.allowModuleDeployment` 与白名单 `writableDatabases` 时注册第 48 个受控 DDL 部署工具 `deploy_tsql_script`（生产只读实例协议层零暴露）。
+- 默认提供 47 个只读工具，覆盖连接检查、对象解析、结构查看、调用图、部署前校验、安全诊断、LOB/报表字节检查、执行计划和历史性能；仅在显式开启 `deployment.allowModuleDeployment` 与白名单 `writableDatabases` 时注册第 48 个受控 DDL 部署工具 `deploy_tsql_script`（单独启动纯只读配置时不注册）。
 - 支持单实例多库路由：通过 `allowedDatabases` 白名单、工具 `database` 参数或三段式对象名直达同实例多个非系统库，按库隔离缓存与游标。
 - 五个查询与计划工具统一支持内联 `sql` 或本地 `sqlFile`、支持数字与词法安全的 `:Name` 命名占位符 `templateValues`，以及面向 `SESSION_CONTEXT` 分区视图的单次调用 `sessionContext`。支持的执行与计划工具还提供有界 `timeoutSeconds`，查询与批处理可返回带类型的紧凑行。大内联 SQL 仍会执行，成功时附带改用文件的 `advice` 提示。
 - Query Store 支持全库或单对象热点排行、即席查询、执行类型过滤、有界 SQL 片段和可选等待类别统计。元数据发现新增结构化表紧凑模式、列名模式、触发器事件、按修改时间查找对象和有界模块大纲。

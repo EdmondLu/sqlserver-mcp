@@ -23,7 +23,7 @@ public static class SqlServerDeploymentTools
     }
 
     [McpServerTool(Name = "deploy_tsql_script", ReadOnly = false, Destructive = false, Idempotent = false)]
-    [Description("Deploy guarded T-SQL programmable modules (PROCEDURE, FUNCTION, VIEW, table/view DML TRIGGER), user-defined table types (CREATE TYPE AS TABLE with paired IF EXISTS DROP), and non-destructive additive schema DDL (CREATE TABLE, ALTER TABLE ADD/ALTER COLUMN/DROP CONSTRAINT, CREATE/ALTER/DROP INDEX, sp_refreshview, sp_*extendedproperty) to an explicitly whitelisted test/development database. Runs all GO batches atomically in one transaction with automatic pre-deployment backup snapshots. Never registered on read-only production instances.")]
+    [Description("Deploy guarded T-SQL programmable modules (PROCEDURE, FUNCTION, VIEW, table/view DML TRIGGER), user-defined table types (CREATE TYPE AS TABLE with paired IF EXISTS DROP), and non-destructive additive schema DDL (CREATE TABLE, ALTER TABLE ADD/ALTER COLUMN/DROP CONSTRAINT, CREATE/ALTER/DROP INDEX, sp_refreshview, sp_*extendedproperty) to an explicitly whitelisted test/development database. Runs all GO batches atomically in one transaction with automatic pre-deployment backup snapshots. Only the primary backend can deploy. Read-only backends are never eligible, including dry runs.")]
     public static Task<CallToolResult> DeployTsqlScript(
         SqlServerToolService service,
         [Description("Required target writable database name from deployment.writableDatabases (for example AppDb_Dev or AppDb_Test).")] string database,

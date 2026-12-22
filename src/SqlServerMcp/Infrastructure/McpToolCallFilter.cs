@@ -29,8 +29,10 @@ public static class McpToolCallFilter
             }
 
             var stopwatch = Stopwatch.StartNew();
-            var options = context.Services?.GetService<SqlServerMcpOptions>();
-            var connectionFactory = context.Services?.GetService<SqlConnectionFactory>();
+            var router = context.Services?.GetService<SqlServerRouter>();
+            var backend = router?.ErrorContext(context.Params?.Arguments);
+            var options = backend?.Options ?? context.Services?.GetService<SqlServerMcpOptions>();
+            var connectionFactory = backend?.Connections ?? context.Services?.GetService<SqlConnectionFactory>();
             var logger = context.Services?.GetService<ILogger>();
             var toolName = context.Params?.Name ?? tool.ProtocolTool.Name;
             var arguments = context.Params?.Arguments;
@@ -60,6 +62,14 @@ public static class McpToolCallFilter
 
             try
             {
+                if (router is not null)
+                {
+                    var (target, comparison) = router.Resolve(tool.ProtocolTool.Name, context.Params?.Arguments);
+                    var services = context.Services!;
+                    var route = services.GetRequiredService<SqlRequestRoute>();
+                    route.Bind(target, comparison, services.GetRequiredService<ILogger>());
+                }
+
                 return await next(context, cancellationToken);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

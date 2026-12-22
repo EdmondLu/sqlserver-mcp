@@ -6,17 +6,19 @@ using ModelContextProtocol.Server;
 using Serilog;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Infrastructure;
-using SqlServerMcp.Sql;
 using SqlServerMcp.Tools;
 
 Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
 var configPath = CommandLineOptions.GetConfigPath(args);
 SqlServerMcpOptions options;
+SqlServerRouter router;
 
 try
 {
     options = SqlServerMcpOptions.Load(configPath);
+    var readOnly = CommandLineOptions.GetReadOnlyConfigPaths(args).Select(SqlServerMcpOptions.Load);
+    router = new SqlServerRouter(options, readOnly, new WindowsCredentialReader());
 }
 catch (Exception ex)
 {
@@ -53,16 +55,16 @@ try
     builder.Logging.ClearProviders();
     builder.Services.AddSerilog(Log.Logger, dispose: true);
 
-    builder.Services.AddSingleton(options);
-    builder.Services.AddSingleton<IWindowsCredentialReader, WindowsCredentialReader>();
-    builder.Services.AddSingleton<SqlConnectionFactory>();
-    builder.Services.AddSingleton<ReadonlySqlGuard>();
-    builder.Services.AddSingleton<DdlDeploymentSqlGuard>();
-    builder.Services.AddSingleton<SqlMetadataService>();
-    builder.Services.AddSingleton<SqlServerToolService>();
+    builder.Services.AddSingleton(router);
+    builder.Services.AddScoped<SqlRequestRoute>();
+    builder.Services.AddScoped(sp => sp.GetRequiredService<SqlRequestRoute>().Service);
 
     var mcpBuilder = builder.Services
-        .AddMcpServer(o => o.ServerInstructions = McpHost.ServerInstructions)
+        .AddMcpServer(o =>
+        {
+            o.ScopeRequests = true;
+            o.ServerInstructions = router.Instructions;
+        })
         .WithStdioServerTransport()
         .ConfigureToolCallFilter();
     SqlServerDeploymentTools.ConfigureServerTools(mcpBuilder, options);

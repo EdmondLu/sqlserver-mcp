@@ -1,6 +1,6 @@
 # SQL Server MCP
 
-Current version: **2.7.0** (47 read-only tools by default; optional 48th guarded DDL tool `deploy_tsql_script` when explicitly enabled).
+Current version: **3.0.0** (47 read-only tools by default; optional 48th guarded DDL tool `deploy_tsql_script` when explicitly enabled).
 
 Release history: [CHANGELOG](CHANGELOG.md). Earlier workflow details: [Query Store, module comparison, multi-DB routing, and result handling](docs/workflow-improvements-2.6.md).
 
@@ -12,10 +12,23 @@ A Windows-first, read-only [Model Context Protocol](https://modelcontextprotocol
 
 [简体中文](README.zh-CN.md)
 
+## One MCP endpoint for several servers
+
+```powershell
+.\sqlserver_mcp.exe --config .\dev.json --read-only-config .\prod.json
+```
+
+Keep the existing per-server JSON files and Windows credentials. A single `--config` still works. Repeat `--read-only-config` for more servers. The primary config controls log output, the default database and deployment registration. Additional configs cannot enable deployment or list writable databases. Database names must be unique across configs, ignoring case. Startup rejects conflicting assignments.
+
+- Specify the top-level `database` to select a server. Without it, calls stay on the primary server. SQL text, three-part names and batch items can never switch backends. Split batches by server.
+- For example, call `compare_modules` with `{"database":"AppDev","name":"p","otherDatabase":"AppLive","otherName":"p"}`. Both sides are resolved before reading either definition. Reads are sequential. Each side identifies its own server and database.
+- Each backend has independent guards, limits, credentials, pools and metadata caches. `reload_connection` accepts `database` and clears only the selected server. In `connectionContext`, `readOnly` describes MCP operation policy and `applicationIntent` reports the driver routing hint.
+- The shared endpoint lists one deployment tool only when enabled on the primary. It rejects secondary databases before binding a service, including dry runs. For a client that must never see deployment tools, start a dedicated read-only configuration. Backends share a process and OS identity. Use least-privilege SQL logins.
+
 ## Highlights
 
 - 47 read-only tools by default covering connection checks, object resolution, schema inspection, dependency/call-graph analysis, deployment validation, guarded diagnostics, LOB/report-byte inspection, and query plans/performance history; plus an optional 48th guarded DDL tool (`deploy_tsql_script`) that is disabled by default and never registered on read-only instances.
-- Single-instance multi-database routing via `allowedDatabases`, per-call `database`, and three-part object names with per-database cache and cursor isolation.
+- Within-server multi-database routing via `allowedDatabases`, per-call `database`, and three-part object names with per-database cache and cursor isolation.
 - Agent-focused SQL tuning across all five query and plan tools: inline `sql` or local `sqlFile`, `templateValues` for numeric and lexically safe `:Name` placeholders, and per-call `sessionContext` for `SESSION_CONTEXT`-dependent views. The supported execution and plan tools add bounded `timeoutSeconds`, and query and batch tools return typed compact rows. Large inline SQL still runs and receives actionable `advice`.
 - Database-wide or object-scoped Query Store ranking with ad-hoc queries, execution-type filters, bounded snippets, and optional top wait categories. Metadata discovery adds compact table views, column patterns, trigger events, modification-date searches, and bounded module outlines.
 - Configuration patch verification with bounded constant folding and multi-column checks, plus multi-module static validation with isolated parameters and batch-local variables.

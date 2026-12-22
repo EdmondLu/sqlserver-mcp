@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here.
 
+## 3.0.0 - Unreleased
+
+- Added repeatable `--read-only-config` and explicit database routing across servers. One endpoint exposes the same 47 read-only tools and an optional primary-only deployment tool. Duplicate database names and writable secondary configs block startup.
+- Added cross-server `compare_modules` using `otherDatabase`, with source server and database on both sides. Scoped credentials, metadata, database context and pool reloads to the chosen backend.
+- Changed `connectionContext.readOnly` to describe operation policy. The separate `applicationIntent` field reports driver intent.
+
 ## 2.7.0 - 2026-12-21
 
 - Streamlined agent-driven SQL tuning across `run_readonly_query`, `run_readonly_batch`, `describe_query_result`, `explain_query_plan`, and `explain_query_plan_summary`. Each accepts either inline `sql` or an absolute local `sqlFile` path (up to 4 MiB). Tool guidance and concise server instructions recommend `sqlFile` with small in-place edits for SQL over about 60 lines or 3 KB and for repeated runs. Successful inline executions above 4000 characters still run and include a short `advice` field.

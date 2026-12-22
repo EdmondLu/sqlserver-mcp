@@ -162,10 +162,9 @@ public static class JsonResponse
             {
                 server = options.Server,
                 database = string.IsNullOrWhiteSpace(database) ? options.Database : database,
-                readOnly = readOnlyOverride ?? string.Equals(
-                    options.Connection.ApplicationIntent,
-                    "ReadOnly",
-                    StringComparison.OrdinalIgnoreCase),
+                // ApplicationIntent is a driver routing hint, independent of MCP authorization.
+                readOnly = readOnlyOverride ?? true,
+                applicationIntent = readOnlyOverride == false ? "ReadWrite" : options.Connection.ApplicationIntent,
                 login,
                 asOfTime = DateTimeOffset.Now,
                 elapsedMs,

@@ -14,6 +14,7 @@ public sealed class SqlServerToolService
     private readonly SqlConnectionFactory _connectionFactory;
     private readonly SqlMetadataService _metadataService;
     private readonly ILogger _logger;
+    internal SqlMetadataService? ComparisonSource { get; init; }
 
     public SqlServerToolService(
         SqlServerMcpOptions options,
@@ -45,7 +46,7 @@ public sealed class SqlServerToolService
             var (leftDb, _, _) = _options.ResolveQualifiedObject(database, schema, name, "dbo", _connectionFactory.CurrentDatabase);
             using var _ = _connectionFactory.UseDatabase(leftDb);
             return _metadataService.CompareModulesAsync(schema, name, otherSchema, otherName,
-                ignoreDeclaredName, diffMode, maxHunks, maxDiffLinesPerSide, cancellationToken, leftDb, otherDatabase);
+                ignoreDeclaredName, diffMode, maxHunks, maxDiffLinesPerSide, cancellationToken, leftDb, otherDatabase, ComparisonSource);
         }, schema, name, database: TryResolveObjectDatabase(database, schema, name));
 
     public Task<CallToolResult> GetQueryStoreSummaryAsync(string schema, string? name, string? since, string? until,
@@ -885,9 +886,10 @@ public sealed class SqlServerToolService
             database: database);
     }
 
-    public Task<CallToolResult> ReloadConnectionAsync(CancellationToken cancellationToken)
+    public Task<CallToolResult> ReloadConnectionAsync(CancellationToken cancellationToken, string? database = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        var selected = _options.ResolveAllowedDatabase(database);
         _connectionFactory.Reload();
         _metadataService.ClearMetadataCaches();
         return Task.FromResult(JsonResponse.SuccessResult(
@@ -899,7 +901,7 @@ public sealed class SqlServerToolService
             },
             _options,
             _connectionFactory.CachedUserName,
-            0));
+            0, selected));
     }
 
     public Task<CallToolResult> DeployTsqlScriptAsync(

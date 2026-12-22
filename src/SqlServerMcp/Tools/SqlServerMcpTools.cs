@@ -11,7 +11,7 @@ public static class SqlServerMcpTools
     private const string TemplateHelp = "Raw SQL fragments for numeric (0 or {0}) or case-sensitive named keys (include the colon, e.g. :PageIndex). Named keys skip literals, quoted identifiers and comments. Final SQL is guarded. Use parameters for data where supported.";
     private const string SessionHelp = "Set SESSION_CONTEXT for this call only, e.g. { \"curr.company.pt_id\": 1 }. Up to 20 keys (1-128 chars). Values: null, string (up to 4000 chars), number or boolean.";
 
-    [McpServerTool(ReadOnly = true), Description("Compare two deployed SQL module definitions in the current database without local files. Returns hashes, token/text matches and bounded original line diffs. Can ignore only the declared module name, preserving every body reference and literal. Does not prove behavioral equivalence or deployment history.")]
+    [McpServerTool(ReadOnly = true), Description("Compare deployed SQL module definitions across databases or servers using database and otherDatabase, without local files. Returns hashes, token/text matches and bounded original line diffs. Can ignore only the declared module name, preserving every body reference and literal. Does not prove behavioral equivalence or deployment history.")]
     public static Task<CallToolResult> CompareModules(
         SqlServerToolService service,
         [Description("Left module name.")] string name,
@@ -790,12 +790,13 @@ public static class SqlServerMcpTools
         return service.BatchMetadataAsync(requests, cancellationToken, database);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Clear cached Credential Manager values, SQL connection pools, and metadata snapshots. The next DB request will reload them.")]
+    [McpServerTool(ReadOnly = true), Description("Clear cached credentials, SQL connection pools and metadata snapshots for the selected server. The next DB request will reload them.")]
     public static Task<CallToolResult> ReloadConnection(
         SqlServerToolService service,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        [Description("Select the server hosting this database. Defaults to the primary server.")] string? database = null)
     {
-        return service.ReloadConnectionAsync(cancellationToken);
+        return service.ReloadConnectionAsync(cancellationToken, database);
     }
 }
 

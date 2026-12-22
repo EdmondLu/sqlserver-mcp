@@ -12,7 +12,7 @@ public sealed class SqlConnectionFactory
     internal const string ReadWriteConnectionFailedHint =
         "Stop retrying on SQL_CONNECTION_FAILED and immediately ask the user to check intranet/VPN connectivity. 连接失败时停止重试，立即提醒用户检查内网/VPN 状态。Check server/database config, writableDatabases policy, network reachability, and Credential Manager target.";
 
-    private static readonly AsyncLocal<string?> AmbientDatabase = new();
+    private readonly AsyncLocal<string?> _ambientDatabase = new();
     private readonly SqlServerMcpOptions _options;
     private readonly IWindowsCredentialReader _credentialReader;
     private readonly SemaphoreSlim _connectionStringLock = new(1, 1);
@@ -30,14 +30,14 @@ public sealed class SqlConnectionFactory
 
     public string? CachedUserName { get; private set; }
 
-    public string CurrentDatabase => _options.ResolveAllowedDatabase(AmbientDatabase.Value);
+    public string CurrentDatabase => _options.ResolveAllowedDatabase(_ambientDatabase.Value);
 
     public IDisposable UseDatabase(string? database)
     {
-        var resolved = _options.ResolveAllowedDatabase(database, AmbientDatabase.Value);
-        var prior = AmbientDatabase.Value;
-        AmbientDatabase.Value = resolved;
-        return new DatabaseScope(prior);
+        var resolved = _options.ResolveAllowedDatabase(database, _ambientDatabase.Value);
+        var prior = _ambientDatabase.Value;
+        _ambientDatabase.Value = resolved;
+        return new DatabaseScope(_ambientDatabase, prior);
     }
 
     public async Task<SqlConnection> OpenConnectionAsync(CancellationToken cancellationToken)
@@ -96,7 +96,7 @@ public sealed class SqlConnectionFactory
 
     public async Task<string> GetConnectionStringAsync(string? database, CancellationToken cancellationToken)
     {
-        var targetDatabase = _options.ResolveAllowedDatabase(database, AmbientDatabase.Value);
+        var targetDatabase = _options.ResolveAllowedDatabase(database, _ambientDatabase.Value);
         if (_cachedConnectionStrings.TryGetValue(targetDatabase, out var cachedConnectionString))
         {
             return cachedConnectionString;
@@ -200,14 +200,27 @@ public sealed class SqlConnectionFactory
 
     public void Reload()
     {
-        _cachedConnectionStrings.Clear();
-        _cachedReadWriteConnectionStrings.Clear();
-        _cachedCredential = null;
-        CachedUserName = null;
-        SqlConnection.ClearAllPools();
+        _connectionStringLock.Wait();
+        try
+        {
+            foreach (var value in _cachedConnectionStrings.Values.Concat(_cachedReadWriteConnectionStrings.Values))
+            {
+                using var connection = new SqlConnection(value);
+                SqlConnection.ClearPool(connection);
+            }
+
+            _cachedConnectionStrings.Clear();
+            _cachedReadWriteConnectionStrings.Clear();
+            _cachedCredential = null;
+            CachedUserName = null;
+        }
+        finally
+        {
+            _connectionStringLock.Release();
+        }
     }
 
-    private sealed class DatabaseScope(string? priorDatabase) : IDisposable
+    private sealed class DatabaseScope(AsyncLocal<string?> ambient, string? priorDatabase) : IDisposable
     {
         private bool _disposed;
 
@@ -219,7 +232,7 @@ public sealed class SqlConnectionFactory
             }
 
             _disposed = true;
-            AmbientDatabase.Value = priorDatabase;
+            ambient.Value = priorDatabase;
         }
     }
 }

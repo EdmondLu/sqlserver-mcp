@@ -5,9 +5,17 @@ namespace SqlServerMcp.Sql;
 
 public sealed partial class SqlMetadataService
 {
-    public async Task<object> CompareModulesAsync(string schema, string name, string otherSchema, string otherName,
+    public Task<object> CompareModulesAsync(string schema, string name, string otherSchema, string otherName,
         bool ignoreDeclaredName, string? diffMode, int? maxHunks, int? maxDiffLinesPerSide, CancellationToken cancellationToken,
-        string? database = null, string? otherDatabase = null)
+        string? database = null, string? otherDatabase = null, SqlMetadataService? comparisonSource = null)
+        => CompareModulesCoreAsync(schema, name, otherSchema, otherName, ignoreDeclaredName, diffMode,
+            maxHunks, maxDiffLinesPerSide, cancellationToken, database, otherDatabase, comparisonSource ?? this,
+            static (source, s, n, ct) => source.GetModuleDefinitionCoreAsync(s, n, ct));
+
+    internal async Task<object> CompareModulesCoreAsync(string schema, string name, string otherSchema, string otherName,
+        bool ignoreDeclaredName, string? diffMode, int? maxHunks, int? maxDiffLinesPerSide, CancellationToken cancellationToken,
+        string? database, string? otherDatabase, SqlMetadataService rightSource,
+        Func<SqlMetadataService, string, string, CancellationToken, Task<ModuleDefinitionInfo>> readModule)
     {
         var (leftDb, leftSchema, leftName) = _options.ResolveQualifiedObject(
             database,
@@ -15,7 +23,7 @@ public sealed partial class SqlMetadataService
             name,
             "dbo",
             _connectionFactory.CurrentDatabase);
-        var (rightDb, rightSchema, rightName) = _options.ResolveQualifiedObject(
+        var (rightDb, rightSchema, rightName) = rightSource._options.ResolveQualifiedObject(
             otherDatabase,
             otherSchema,
             otherName,
@@ -29,11 +37,11 @@ public sealed partial class SqlMetadataService
         ModuleDefinitionInfo left;
         using (_connectionFactory.UseDatabase(leftDb))
         {
-            left = await GetModuleDefinitionCoreAsync(leftSchema, leftName, cancellationToken);
+            left = await readModule(this, leftSchema, leftName, cancellationToken);
         }
 
         ModuleDefinitionInfo right;
-        if (leftDb.Equals(rightDb, StringComparison.OrdinalIgnoreCase)
+        if (ReferenceEquals(this, rightSource) && leftDb.Equals(rightDb, StringComparison.OrdinalIgnoreCase)
             && leftSchema.Equals(rightSchema, StringComparison.OrdinalIgnoreCase)
             && leftName.Equals(rightName, StringComparison.OrdinalIgnoreCase))
         {
@@ -41,9 +49,9 @@ public sealed partial class SqlMetadataService
         }
         else
         {
-            using (_connectionFactory.UseDatabase(rightDb))
+            using (rightSource._connectionFactory.UseDatabase(rightDb))
             {
-                right = await GetModuleDefinitionCoreAsync(rightSchema, rightName, cancellationToken);
+                right = await readModule(rightSource, rightSchema, rightName, cancellationToken);
             }
         }
 
@@ -57,8 +65,8 @@ public sealed partial class SqlMetadataService
         var diff = BuildLineDiff(left.Definition, right.Definition, diffOptions);
         var result = new
         {
-            left = new { database = leftDb, left.Schema, left.Name, left.Type, left.ModifyDate, sha256 = ComputeSha256Hex(left.Definition) },
-            right = new { database = rightDb, right.Schema, right.Name, right.Type, right.ModifyDate, sha256 = ComputeSha256Hex(right.Definition) },
+            left = new { server = _options.Server, database = leftDb, left.Schema, left.Name, left.Type, left.ModifyDate, sha256 = ComputeSha256Hex(left.Definition) },
+            right = new { server = rightSource._options.Server, database = rightDb, right.Schema, right.Name, right.Type, right.ModifyDate, sha256 = ComputeSha256Hex(right.Definition) },
             comparison = match,
             diff = new
             {
