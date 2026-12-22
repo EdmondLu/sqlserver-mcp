@@ -10,6 +10,20 @@ public sealed class SqlServerMcpOptions
 
     public required string Database { get; init; }
 
+    // The alias is used only at the MCP boundary, never in SQL identifiers or Initial Catalog.
+    public string? RoutePrefix { get; init; }
+
+    internal string DatabaseRoute(string database)
+        => RoutePrefix is null ? database : $"{RoutePrefix}:{database}";
+
+    internal string UnwrapRoute(string value)
+    {
+        var normalized = NormalizeIdentifier(value);
+        return RoutePrefix is not null && normalized.StartsWith(RoutePrefix + ":", StringComparison.OrdinalIgnoreCase)
+            ? normalized[(RoutePrefix.Length + 1)..]
+            : value;
+    }
+
     public string[] AllowedDatabases { get; set; } = [];
 
     public required string CredentialTarget { get; init; }

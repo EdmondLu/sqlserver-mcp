@@ -5788,7 +5788,7 @@ public sealed partial class SqlMetadataService
             : Math.Clamp(chunkSize.Value, 1, responseSafeChunkLimit);
         var fingerprint = LobValueCodec.ComputeSha256Hex(
             Encoding.UTF8.GetBytes(
-                $"read_lob\n{_connectionFactory.CurrentDatabase}\n{sql}\n{JsonSerializer.Serialize(parameters, JsonResponse.Options)}"));
+                $"read_lob\n{CursorDatabase}\n{sql}\n{JsonSerializer.Serialize(parameters, JsonResponse.Options)}"));
         var cursorState = LobValueCodec.DecodeCursor(cursor, fingerprint);
         var effectiveOffset = cursorState?.Offset ?? offset ?? 0;
         var maxLobBytes = _options.Limits.MaxLobMb * 1024L * 1024L;
@@ -7673,9 +7673,12 @@ public sealed partial class SqlMetadataService
         return char.IsLetterOrDigit(value) || value is '_' or '$' or '#';
     }
 
+    // The same catalog may exist on several replicas. Bind both cursor formats to the route.
+    internal string CursorDatabase => _options.DatabaseRoute(_connectionFactory.CurrentDatabase);
+
     private string EncodeCursor(int offset, string fingerprint)
     {
-        var scopedFingerprint = $"{_connectionFactory.CurrentDatabase}\n{fingerprint}";
+        var scopedFingerprint = $"{CursorDatabase}\n{fingerprint}";
         var json = JsonSerializer.Serialize(new PaginationCursor(offset, scopedFingerprint), JsonResponse.Options);
         return Convert.ToBase64String(Encoding.UTF8.GetBytes(json))
             .TrimEnd('=')
@@ -7690,7 +7693,7 @@ public sealed partial class SqlMetadataService
             return 0;
         }
 
-        var scopedFingerprint = $"{_connectionFactory.CurrentDatabase}\n{fingerprint}";
+        var scopedFingerprint = $"{CursorDatabase}\n{fingerprint}";
         try
         {
             var base64 = cursor.Trim().Replace('-', '+').Replace('_', '/');

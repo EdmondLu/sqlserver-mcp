@@ -65,8 +65,8 @@ public sealed partial class SqlMetadataService
         var diff = BuildLineDiff(left.Definition, right.Definition, diffOptions);
         var result = new
         {
-            left = new { server = _options.Server, database = leftDb, left.Schema, left.Name, left.Type, left.ModifyDate, sha256 = ComputeSha256Hex(left.Definition) },
-            right = new { server = rightSource._options.Server, database = rightDb, right.Schema, right.Name, right.Type, right.ModifyDate, sha256 = ComputeSha256Hex(right.Definition) },
+            left = new { server = _options.Server, database = leftDb, databaseRoute = _options.DatabaseRoute(leftDb), left.Schema, left.Name, left.Type, left.ModifyDate, sha256 = ComputeSha256Hex(left.Definition) },
+            right = new { server = rightSource._options.Server, database = rightDb, databaseRoute = rightSource._options.DatabaseRoute(rightDb), right.Schema, right.Name, right.Type, right.ModifyDate, sha256 = ComputeSha256Hex(right.Definition) },
             comparison = match,
             diff = new
             {

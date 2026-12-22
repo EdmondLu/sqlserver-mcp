@@ -31,6 +31,11 @@ internal sealed class SqlServerRouter
     public SqlServerRouter(SqlServerMcpOptions primary, IEnumerable<SqlServerMcpOptions> readOnly,
         IWindowsCredentialReader credentials)
     {
+        if (primary.RoutePrefix is not null)
+        {
+            throw new SqlMcpException(ErrorCodes.ConfigInvalid, "routePrefix is only supported on --read-only-config.");
+        }
+
         Default = new SqlBackend(primary, credentials);
         Register(Default);
         var secondary = new List<string>();
@@ -50,8 +55,16 @@ internal sealed class SqlServerRouter
                     "The deployment server cannot also be a read-only backend.");
             }
 
+            if (options.RoutePrefix is { } prefix &&
+                (prefix.Length is 0 or > 32 || !char.IsAsciiLetter(prefix[0]) ||
+                    prefix.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not '-' and not '_')))
+            {
+                throw new SqlMcpException(ErrorCodes.ConfigInvalid,
+                    "routePrefix must start with a letter and use 1-32 ASCII letters, digits, '-' or '_'.");
+            }
+
             Register(new SqlBackend(options, credentials));
-            secondary.AddRange(options.GetEffectiveAllowedDatabases());
+            secondary.AddRange(options.GetEffectiveAllowedDatabases().Select(options.DatabaseRoute));
         }
 
         Instructions = McpHost.ServerInstructions;
@@ -66,9 +79,10 @@ internal sealed class SqlServerRouter
     {
         foreach (var db in backend.Options.GetEffectiveAllowedDatabases())
         {
-            if (!_targets.TryAdd(db, backend))
+            var route = backend.Options.DatabaseRoute(db);
+            if (!_targets.TryAdd(route, backend))
             {
-                throw new SqlMcpException(ErrorCodes.ConfigInvalid, $"Database '{db}' occurs on multiple backends.");
+                throw new SqlMcpException(ErrorCodes.ConfigInvalid, $"Database route '{route}' occurs on multiple backends.");
             }
         }
     }
@@ -91,6 +105,31 @@ internal sealed class SqlServerRouter
         var target = database is null ? Default : Lookup(database);
         var other = tool == "compare_modules" ? ReadDatabase(arguments, "otherDatabase") : null;
         return (target, other is null ? null : Lookup(other));
+    }
+
+    // Translate only after both endpoints have been resolved and deployment was checked.
+    // Nested batch items and SQL identifiers remain local to the selected server.
+    public static IDictionary<string, JsonElement> PhysicalArguments(IDictionary<string, JsonElement> arguments,
+        SqlBackend target, SqlBackend? comparison)
+    {
+        if (target.Options.RoutePrefix is null && comparison?.Options.RoutePrefix is null)
+        {
+            return arguments;
+        }
+
+        var copy = new Dictionary<string, JsonElement>(arguments, StringComparer.Ordinal);
+        Translate("database", target);
+        Translate("otherDatabase", comparison);
+        return copy;
+
+        void Translate(string key, SqlBackend? backend)
+        {
+            if (backend?.Options.RoutePrefix is not null && ReadDatabase(arguments, key) is { } route)
+            {
+                var db = backend.Options.ResolveAllowedDatabase(backend.Options.UnwrapRoute(route));
+                copy[key] = JsonSerializer.SerializeToElement(db);
+            }
+        }
     }
 
     // For rejected calls, show the requested server without binding or opening it.

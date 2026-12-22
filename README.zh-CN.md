@@ -1,6 +1,6 @@
 # SQL Server MCP
 
-当前版本：**3.0.0**（默认 47 个只读工具；显式启用测试/开发部署配置时额外注册第 48 个受控 DDL 工具 `deploy_tsql_script`）。
+当前版本：**3.1.0**（默认 47 个只读工具；显式启用测试/开发部署配置时额外注册第 48 个受控 DDL 工具 `deploy_tsql_script`）。
 
 版本记录见 [CHANGELOG](CHANGELOG.md)。2.6 及更早的工作流与兼容说明见 [Query Store、模块对比、多库路由与结果处理](docs/workflow-improvements-2.6.md)。
 
@@ -14,7 +14,9 @@
 .\sqlserver_mcp.exe --config .\dev.json --read-only-config .\prod.json
 ```
 
-每台服务器沿用自己的 JSON 配置与 Windows 凭据。单独使用 `--config` 仍可启动。可重复传入 `--read-only-config` 添加只读服务器。主配置决定日志、默认库及是否注册部署工具。附加配置不能开启部署或指定可写库。不同配置中的库名忽略大小写后须唯一，冲突时启动失败。
+每台服务器沿用自己的 JSON 配置与 Windows 凭据。单独使用 `--config` 仍可启动。可重复传入 `--read-only-config` 添加只读服务器。主配置决定日志、默认库及是否注册部署工具。附加配置不能开启部署或指定可写库。不同配置的路由名忽略大小写后须唯一，冲突时启动失败。
+
+只读副本和主库同名时，在副本配置中设置 `"routePrefix": "replica"`，再传一次 `--read-only-config` 加载副本。原库使用 `AppLive`，副本使用 `replica:AppLive`。前缀以英文字母开头，可包含英文字母、数字、连字符和下划线，最多 32 个字符。别名固定指向配置的服务器，不随故障转移自动切换。SQL 和批量子项中保留实际库名。响应中的 `connectionContext.databaseRoute` 标明路由，`database` 标明实际库名。查询和大字段分页游标按路由隔离。对比两端模块时，分别传 `database="AppLive"` 和 `otherDatabase="replica:AppLive"`。
 
 - 用顶层 `database` 选择服务器，省略时留在主服务器。SQL 文本、三段式对象名和批量子项都不能切换服务器。批量操作按服务器拆分。
 - 调用 `compare_modules` 时可传 `{"database":"AppDev","name":"p","otherDatabase":"AppLive","otherName":"p"}`。工具先解析两个目标，再依次读取定义。结果标明两端服务器和库名。

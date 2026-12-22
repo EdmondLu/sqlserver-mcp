@@ -33,10 +33,96 @@ public sealed class SqlServerRouterTests
         Connection = new() { ApplicationIntent = "ReadWrite" }
     };
 
+    private static SqlServerMcpOptions Replica(string prefix = "replica") => new()
+    {
+        Server = "replica.invalid",
+        Database = "Live",
+        AllowedDatabases = ["History"],
+        CredentialTarget = "reader",
+        RoutePrefix = prefix
+    };
+
     private static SqlServerRouter Router() => new(Primary(), [Secondary()], new Credentials());
 
     private static Dictionary<string, JsonElement> Args(object args)
         => JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(JsonSerializer.Serialize(args))!;
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("replica:")]
+    [InlineData("replica db")]
+    [InlineData("123")]
+    [InlineData("replica.invalid")]
+    public void RejectsInvalidPrefix(string prefix)
+        => Assert.Throws<SqlMcpException>(() => new SqlServerRouter(Primary(), [Replica(prefix)], new Credentials()));
+
+    [Fact]
+    public void RejectsDefaultPrefixAndDuplicateAliases()
+    {
+        Assert.Throws<SqlMcpException>(() => new SqlServerRouter(Replica(), [], new Credentials()));
+        Assert.Throws<SqlMcpException>(() => new SqlServerRouter(Primary(), [Replica(), Replica("REPLICA")], new Credentials()));
+        Assert.Throws<SqlMcpException>(() => new SqlServerRouter(Primary(), [Secondary(database: "Replica:live"), Replica()], new Credentials()));
+    }
+
+    [Fact]
+    public async Task SameNameReplicaUsesPhysicalCatalogAndSharedCredentialButDistinctCachesAndCursors()
+    {
+        var router = new SqlServerRouter(Primary(), [Secondary(), Replica()], new Credentials());
+        Assert.Contains("replica:History", router.Instructions);
+        var args = Args(new { database = "[RePlIcA:hIsToRy]", sql = "SELECT 'replica:History'" });
+        var (target, _) = router.Resolve("run_readonly_query", args);
+        var mapped = SqlServerRouter.PhysicalArguments(args, target, null);
+        Assert.Equal("History", mapped["database"].GetString());
+        Assert.Equal("[RePlIcA:hIsToRy]", args["database"].GetString());
+        Assert.Equal(args["sql"].GetString(), mapped["sql"].GetString());
+        var live = router.Resolve("run_readonly_query", Args(new { database = "History" })).Target;
+        Assert.Equal("live.invalid", live.Options.Server);
+        Assert.NotSame(target.Metadata, live.Metadata);
+        using var scope = target.Connections.UseDatabase("History");
+        using var other = live.Connections.UseDatabase("History");
+        Assert.Equal("replica:History", target.Metadata.CursorDatabase);
+        Assert.Equal("History", live.Metadata.CursorDatabase);
+        var conn = new SqlConnectionStringBuilder(await target.Connections.GetConnectionStringAsync(default));
+        Assert.Equal("replica.invalid", conn.DataSource);
+        Assert.Equal("History", conn.InitialCatalog);
+        Assert.Equal(live.Options.CredentialTarget, conn.UserID);
+        Assert.Equal(ApplicationIntent.ReadOnly, conn.ApplicationIntent);
+        Assert.Equal(0, live.Connections.CredentialReadCount);
+        Assert.Same(router.Default, router.Resolve("health_check", null).Target);
+    }
+
+    [Theory]
+    [InlineData("Live", "replica:Live")]
+    [InlineData("replica:Live", "Live")]
+    public void ComparisonKeepsSameNameEndpointsDistinct(string first, string second)
+    {
+        var router = new SqlServerRouter(Primary(), [Secondary(), Replica()], new Credentials());
+        var args = Args(new { database = first, otherDatabase = second });
+        var (left, right) = router.Resolve("compare_modules", args);
+        Assert.NotNull(right);
+        Assert.NotSame(left, right);
+        var mapped = SqlServerRouter.PhysicalArguments(args, left, right);
+        Assert.Equal("Live", mapped["database"].GetString());
+        Assert.Equal("Live", mapped["otherDatabase"].GetString());
+        Assert.Equal(first, left.Options.DatabaseRoute("Live"));
+        Assert.Equal(second, right.Options.DatabaseRoute("Live"));
+    }
+
+    [Fact]
+    public void ReplicaCannotDeployOrFallBackToAnotherServer()
+    {
+        var router = new SqlServerRouter(Primary(), [Secondary(), Replica()], new Credentials());
+        var args = Args(new { database = "replica:History", dryRun = true });
+        var ex = Assert.Throws<SqlMcpException>(() => router.Resolve("deploy_tsql_script", args));
+        Assert.Equal(ErrorCodes.DeploymentNotAllowed, ex.ErrorCode);
+        var rejected = router.ErrorContext(args);
+        Assert.Equal("replica.invalid", rejected.Options.Server);
+        Assert.Equal(0, rejected.Connections.CredentialReadCount);
+        foreach (var name in new[] { "replica:Dev", "replica:", "typo:Live", "replica:replica:Live" })
+        {
+            Assert.Throws<SqlMcpException>(() => router.Resolve("health_check", Args(new { database = name })));
+        }
+    }
 
     [Fact]
     public void MultipleConfigFlagsAreExplicitAndRepeatable()

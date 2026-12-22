@@ -1,6 +1,6 @@
 # SQL Server MCP
 
-Current version: **3.0.0** (47 read-only tools by default; optional 48th guarded DDL tool `deploy_tsql_script` when explicitly enabled).
+Current version: **3.1.0** (47 read-only tools by default; optional 48th guarded DDL tool `deploy_tsql_script` when explicitly enabled).
 
 Release history: [CHANGELOG](CHANGELOG.md). Earlier workflow details: [Query Store, module comparison, multi-DB routing, and result handling](docs/workflow-improvements-2.6.md).
 
@@ -18,7 +18,9 @@ A Windows-first, read-only [Model Context Protocol](https://modelcontextprotocol
 .\sqlserver_mcp.exe --config .\dev.json --read-only-config .\prod.json
 ```
 
-Keep the existing per-server JSON files and Windows credentials. A single `--config` still works. Repeat `--read-only-config` for more servers. The primary config controls log output, the default database and deployment registration. Additional configs cannot enable deployment or list writable databases. Database names must be unique across configs, ignoring case. Startup rejects conflicting assignments.
+Keep the existing per-server JSON files and Windows credentials. A single `--config` still works. Repeat `--read-only-config` for more servers. The primary config controls log output, the default database and deployment registration. Additional configs cannot enable deployment or list writable databases. Database routes must be unique across configs, ignoring case. Startup rejects conflicting assignments.
+
+For a read-only replica with the same catalog names, set `"routePrefix": "replica"` in its additional config and pass another `--read-only-config`. Use `database: "AppLive"` for the original and `database: "replica:AppLive"` for the replica. The prefix starts with an ASCII letter and accepts up to 32 ASCII letters, digits, hyphens or underscores. It selects a configured endpoint and does not track failover. Keep physical names in SQL and batch items. Responses expose `connectionContext.databaseRoute` alongside the physical `database`. Query and LOB cursors are route-specific. To compare the two copies, pass `database: "AppLive"` and `otherDatabase: "replica:AppLive"` to `compare_modules`.
 
 - Specify the top-level `database` to select a server. Without it, calls stay on the primary server. SQL text, three-part names and batch items can never switch backends. Split batches by server.
 - For example, call `compare_modules` with `{"database":"AppDev","name":"p","otherDatabase":"AppLive","otherName":"p"}`. Both sides are resolved before reading either definition. Reads are sequential. Each side identifies its own server and database.

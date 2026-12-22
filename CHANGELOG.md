@@ -2,6 +2,10 @@
 
 All notable changes to this project are documented here.
 
+## 3.1.0 - Unreleased
+
+- Added optional `routePrefix` for same-name catalogs on read-only servers. Explicit prefixed routes work with `database` and `otherDatabase`. Responses identify both physical catalog and route. Query and LOB pagination cannot cross routes.
+
 ## 3.0.0 - Unreleased
 
 - Added repeatable `--read-only-config` and explicit database routing across servers. One endpoint exposes the same 47 read-only tools and an optional primary-only deployment tool. Duplicate database names and writable secondary configs block startup.

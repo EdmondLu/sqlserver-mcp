@@ -65,6 +65,11 @@ public static class McpToolCallFilter
                 if (router is not null)
                 {
                     var (target, comparison) = router.Resolve(tool.ProtocolTool.Name, context.Params?.Arguments);
+                    if (context.Params?.Arguments is { } inputs)
+                    {
+                        context.Params.Arguments = SqlServerRouter.PhysicalArguments(inputs, target, comparison);
+                    }
+
                     var services = context.Services!;
                     var route = services.GetRequiredService<SqlRequestRoute>();
                     route.Bind(target, comparison, services.GetRequiredService<ILogger>());
@@ -671,7 +676,7 @@ public static class McpToolCallFilter
             && arguments.TryGetValue("database", out var dbElem)
             && dbElem.ValueKind == JsonValueKind.String)
         {
-            database = dbElem.GetString();
+            database = effectiveOptions.UnwrapRoute(dbElem.GetString()!);
         }
 
         string? effectiveDb;
