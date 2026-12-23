@@ -18,7 +18,7 @@ try
 {
     options = SqlServerMcpOptions.Load(configPath);
     var readOnly = CommandLineOptions.GetReadOnlyConfigPaths(args).Select(SqlServerMcpOptions.Load);
-    router = new SqlServerRouter(options, readOnly, new WindowsCredentialReader());
+    router = new SqlServerRouter(options, readOnly, PlatformCredentialReader.Create());
 }
 catch (Exception ex)
 {
