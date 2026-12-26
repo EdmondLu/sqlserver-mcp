@@ -8,7 +8,10 @@ public interface IWindowsCredentialReader
     WindowsCredential ReadGenericCredential(string target);
 }
 
-public sealed record WindowsCredential(string UserName, string Password);
+public sealed record WindowsCredential(string UserName, string Password)
+{
+    public override string ToString() => "WindowsCredential { [REDACTED] }";
+}
 
 public sealed class WindowsCredentialReader : IWindowsCredentialReader
 {
