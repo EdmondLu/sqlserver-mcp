@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented here.
 
+## 4.0.0 - Unreleased
+
+- Deployment now previews by default. Explicitly set `dryRun: false` to apply an authorized change. DML and procedure rollback modes run real statements and can have external effects.
+
+- Target .NET 10 on Windows and macOS. Build and run from source using the [v4 guide](README.md) and [synthetic configuration](docs/examples/v4.sample.json).
+- **Breaking change.** Use one JSON file with `configVersion: 1` and named peer connections. Replace repeated `--read-only-config` flags and prefixed database routes with explicit `connection` and `database` arguments. Supply both target pairs for `compare_modules` and split metadata batches by target.
+- Add offline `list_connections`, per-database profiles for 16 operations, optional low-code and FastReport groups, and separate checks for cross-database reads and deployment statements.
+- Add guarded `execute_dml` and `execute_procedure`. Both execute and request rollback by default. Deployment remains opt-in per database and `deploy_tsql_script` requires explicit `dryRun: true` for a preview.
+- Add local `manage` and `cred` commands, an encrypted credential vault and one-time import from the local system store. Policy and credential changes can take effect on the next call. Changes to connection IDs, tool groups or logging require a restart and client tool refresh.
+
 ## 3.1.0 - Unreleased
 
 - Added optional `routePrefix` for same-name catalogs on read-only servers. Explicit prefixed routes work with `database` and `otherDatabase`. Responses identify both physical catalog and route. Query and LOB pagination cannot cross routes.

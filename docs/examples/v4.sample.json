@@ -1,0 +1,20 @@
+{
+  "configVersion": 1,
+  "toolGroups": ["core"],
+  "connections": {
+    "lab": {
+      "server": "lab.example.invalid",
+      "credentialId": "lab-reader",
+      "databases": {
+        "SampleDb": { "profile": "readonly" }
+      }
+    },
+    "mirror": {
+      "server": "mirror.example.invalid",
+      "credentialId": "mirror-reader",
+      "databases": {
+        "SampleDb": { "profile": "metadata-only" }
+      }
+    }
+  }
+}

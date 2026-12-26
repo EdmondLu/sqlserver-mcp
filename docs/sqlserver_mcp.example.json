@@ -1,69 +1,51 @@
 {
-  "server": "localhost,1433",
-  "database": "SampleDb",
-  "allowedDatabases": ["SampleDb"],
-  "credentialTarget": "sqlserver-mcp/SampleDb",
-  "limits": {
-    "defaultLimit": 50,
-    "maxRows": 500,
-    "maxResultMb": 5,
-    "maxTextLength": 1000,
-    "maxLobMb": 50,
-    "maxLobChunkSize": 262144,
-    "lockTimeoutMs": 5000,
-    "commandTimeoutSeconds": 20,
-    "connectTimeoutSeconds": 10
-  },
-  "security": {
-    "allowDmvQueries": true,
-    "allowServerLevelDmv": false,
-    "allowCrossDatabase": false,
-    "allowSystemDatabases": false
-  },
-  "textSearch": {
-    "snippetLength": 240,
-    "targets": [
-      {
-        "profile": "default",
-        "schema": "dbo",
-        "table": "AppConfigScripts",
-        "textColumn": "script_text",
-        "keyColumn": "id",
-        "nameColumn": "name",
-        "labelColumns": ["page_name", "control_name"],
-        "createdAtColumn": "created_at",
-        "updatedAtColumn": "updated_at",
-        "createdByColumn": "created_by",
-        "updatedByColumn": "updated_by",
-        "contentKind": "javascript",
-        "enabled": false
+  "configVersion": 1,
+  "toolGroups": [
+    "core",
+    "lowcode",
+    "fastreport"
+  ],
+  "connections": {
+    "lab": {
+      "server": "lab.example.invalid",
+      "credentialId": "lab-reader",
+      "databases": {
+        "SampleDb": {
+          "profile": "readonly"
+        },
+        "TrainingDb": {
+          "profile": "lab-modules",
+          "extensions": [
+            "dep",
+            "dyncui"
+          ]
+        }
       }
-    ]
+    },
+    "mirror": {
+      "server": "mirror.example.invalid",
+      "credentialId": "mirror-reader",
+      "databases": {
+        "SampleDb": {
+          "profile": "metadata-only"
+        }
+      }
+    }
   },
-  "compare": {
-    "repoExcludePatterns": [
-      "**/backup/**",
-      "**/domain2/**"
-    ]
-  },
-  "logging": {
-    "logSql": false,
-    "maxFileSizeMb": 10,
-    "maxRetainedFiles": 7
-  },
-  "connection": {
-    "encrypt": true,
-    "trustServerCertificate": false,
-    "applicationIntent": "ReadOnly"
-  },
-  "response": {
-    "format": "content_json"
-  },
-  "deployment": {
-    "allowModuleDeployment": false,
-    "allowAdditiveTableDdl": false,
-    "writableDatabases": [],
-    "allowedSchemas": ["dbo"],
-    "backupDirectory": "logs/module-backups"
+  "profiles": {
+    "lab-modules": {
+      "name": "Local module development",
+      "permissions": [
+        "SELECT",
+        "VIEW DEFINITION",
+        "SHOWPLAN",
+        "PROCEDURE"
+      ],
+      "allowedSchemas": [
+        "dbo"
+      ],
+      "allowTempBatch": true,
+      "allowCrossDatabase": false
+    }
   }
 }

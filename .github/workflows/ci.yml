@@ -10,7 +10,10 @@ permissions:
 
 jobs:
   test:
-    runs-on: windows-latest
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-dotnet@v6
@@ -18,3 +21,7 @@ jobs:
           dotnet-version: 10.0.x
       - run: dotnet restore SqlServerMcp.sln
       - run: dotnet test SqlServerMcp.sln --no-restore --nologo
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: node --test tests/SqlServerMcp.Tests/ManagementWeb.test.mjs

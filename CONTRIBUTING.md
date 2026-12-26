@@ -1,25 +1,66 @@
-# Contributing
+# Contributing to SQL Server MCP
 
-Thank you for helping improve SQL Server MCP.
+Use a focused branch and synthetic fixtures. Read the [v4 usage guide](README.md) and [security policy](SECURITY.md) before changing authorization, SQL execution or local administration. Report suspected vulnerabilities privately.
 
-## Development
+## Build and test
 
-1. Install the .NET 8 SDK on Windows.
-2. Create a branch from `main`.
-3. Keep changes focused and add tests for behavior changes.
-4. Run:
+Use the .NET 10 SDK on Windows or macOS. Both projects target `net10.0`. Run these commands from the repository root.
 
-```powershell
-dotnet test SqlServerMcp.sln --nologo
+```sh
+dotnet restore SqlServerMcp.sln
+dotnet build SqlServerMcp.sln --no-restore
+dotnet test SqlServerMcp.sln --no-build
 ```
 
-## Security and Test Data
+For a focused pass after building, use `dotnet test SqlServerMcp.sln --no-build --filter FullyQualifiedName~V4IntegrationTests`. For parallel builds, pass the same dedicated `--artifacts-path` to restore, build and test. Adjust the DLL path below if you change the output layout.
 
-- Never commit real passwords, connection strings, tokens, server addresses, database names, usernames, SQL module bodies, query results, or logs.
-- Use generic values such as `localhost`, `SampleDb`, and `readonly_user` in tests and documentation.
-- Keep the database principal read-only. Do not weaken the SQL guard to make a test pass.
-- Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+## Check the stdio contract offline
 
-## Pull Requests
+Use a fresh temporary directory and a copy of the [synthetic sample](docs/examples/v4.sample.json). The process creates logs beside its configuration. Leave the sample's placeholder addresses and credential IDs unchanged.
 
-Describe the user impact, security implications, and validation performed. Changes to query validation should include both allowed and rejected SQL cases.
+**macOS**
+
+```sh
+demo=$(mktemp -d)
+cp docs/examples/v4.sample.json "$demo/demo.json"
+dotnet src/SqlServerMcp/bin/Debug/net10.0/sqlserver_mcp.dll --config "$demo/demo.json"
+```
+
+**Windows (PowerShell 7.4 or later)**
+
+```powershell
+$demo = [System.IO.Directory]::CreateTempSubdirectory()
+$config = Join-Path $demo.FullName 'demo.json'
+Copy-Item docs/examples/v4.sample.json -Destination $config
+dotnet src/SqlServerMcp/bin/Debug/net10.0/sqlserver_mcp.dll --config $config
+```
+
+Enter each request as a single line. Wait for the initialization response before sending the notification. The notification itself has no reply. Wait for each subsequent response before continuing.
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"docs-check","version":"1.0"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_connections","arguments":{}}}
+```
+
+Check that stdout contains only JSON-RPC. In the tool schemas, `reload_connection` requires only `connection` and `compare_modules` requires both target pairs. In the default `content_json` response, parse `result.content[0].text` as JSON. Expect two connections (`lab` and `mirror`), one `SampleDb` each, an empty `nonReadOnly` list and no credentials. Stop the process with Ctrl+C and discard the temporary copy and logs.
+
+This exercises startup, discovery and argument schemas without a database or OS credentials. A successful check covers neither SQL execution nor client or gateway compatibility.
+
+## Test changes at their boundaries
+
+Add regression tests under `tests/SqlServerMcp.Tests/`. Use temporary directories, fake credential readers and in-memory key stores. Keep ordinary tests independent of installed credentials, real servers and network services.
+
+| Change | Useful checks |
+| --- | --- |
+| Tool, target or profile | Exercise registration, the request filter and policy checks together. Prove missing, conflicting or unauthorized targets fail before credential lookup. Cover both sides of comparisons and whole-batch preflight. |
+| SQL guard or transaction | Pair accepted and rejected syntax. Cover the exact permission, preview mode, cancellation, direct row limits, rollback failures and ambiguous outcomes as applicable. |
+| Configuration or credentials | Check malformed files, conflicting revisions, shared IDs, key unavailability and preservation of the original vault. Test hot updates and restart-required changes separately. |
+| Management UI or extensions | Check local session boundaries, affected targets, group visibility, per-database enablement and operation permissions. Keep management outside the tool catalog. |
+
+Use only synthetic identifiers, reserved example hosts and invented SQL in documentation, tests and issue reports. Exclude live configuration, vaults, credentials, access links, logs, snapshots and database output from commits.
+
+## Pull requests
+
+Describe the user-visible change, permission impact, migration or rollback steps and commands actually run. Update both READMEs and the changelog when the public contract changes. Distinguish automated checks from any separately authorized validation on Windows and macOS, a disposable SQL Server database and an actual MCP client or gateway. Explicitly list untested scenarios.

@@ -22,6 +22,10 @@ jobs:
         run: |
           dotnet publish src\SqlServerMcp\SqlServerMcp.csproj -c Release -r win-x64 --self-contained false -o artifacts\publish
           Copy-Item docs\sqlserver_mcp.example.json artifacts\publish\sqlserver_mcp.example.json
+          New-Item -ItemType Directory -Force artifacts\publish\docs\examples | Out-Null
+          Copy-Item docs\examples\v4.sample.json artifacts\publish\docs\examples
+          Copy-Item docs\v4-acceptance.md artifacts\publish\docs
+          Copy-Item SECURITY.md,CONTRIBUTING.md,CHANGELOG.md artifacts\publish
           Copy-Item LICENSE artifacts\publish\LICENSE
           Copy-Item README.md artifacts\publish\README.md
           Copy-Item README.zh-CN.md artifacts\publish\README.zh-CN.md

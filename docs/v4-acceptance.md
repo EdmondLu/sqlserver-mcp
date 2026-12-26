@@ -1,0 +1,42 @@
+# v4 开发验收与切换
+
+本地开发版提供平级连接、按库授权、配置管理、受控数据操作和两类可选扩展。服务默认只加载通用工具。管理面独立启动，配置及凭据都放在用户指定的私有目录。旧版在验收完成前继续服务。
+
+## 从哪里开始评审
+
+| 任务 | 入口和边界 |
+| --- | --- |
+| 配置与策略 | `Configuration/V4Config.cs` 做严格校验并为每个目标创建独立选项。`Configuration/DatabasePolicy.cs` 定义 16 个操作。模板名称只做引用。 |
+| 调用 | `Tools/V4Tools.cs` 注册工具并声明必填目标。`Infrastructure/McpToolCallFilter.cs` 在调用前预检参数，`Infrastructure/ConnectionRegistry.cs` 检查权限并绑定当前快照。 |
+| 跨库与批处理 | `Sql/ReadonlySqlGuard.cs` 检查三段式目标。`Sql/SqlMetadataService.BatchPreflight.cs` 校验整批，参数或库名冲突时不发起查询。 |
+| 变更与测试 | `Sql/DdlDeploymentSqlGuard.cs` 逐项核查部署动作。`Sql/GuardedData*.cs` 及 `Sql/SqlMetadataService.DataOperations.cs` 分别处理数据脚本、命名参数、事务和影响行数。 |
+| 低代码 | `Extensions/LowCode/` 将可用列、页面、菜单、审批事件及引用证据合并。关注缺表、同名菜单、部分结果和字面命中误判。 |
+| 本机管理 | `Management/ManagementService.cs`、`ConfigStore.cs` 和 `Credentials/` 不依赖页面。命令行与本地 Web 共用管理接口，MCP 工具不能修改管理配置或提取密码。 |
+
+路径均相对 `src/SqlServerMcp/`。详细启动方式和预设见[中文说明](../README.zh-CN.md)，安全边界见[安全说明](../SECURITY.md)。
+
+## 不依赖数据库的验证
+
+使用 .NET 10 SDK 和 Node.js 24 或更新版本。运行命令前将临时目录设到本机可写的私有测试路径。
+
+```sh
+dotnet test SqlServerMcp.sln -c Release --nologo
+node --test tests/SqlServerMcp.Tests/ManagementWeb.test.mjs
+dotnet list SqlServerMcp.sln package --vulnerable --include-transitive
+```
+
+- `V4ProcessTests` 在真实标准输入输出子进程上执行协议握手、工具发现、只读拒绝、权限热更新和合成报表检查。
+- `V4IntegrationTests`、`SqlServerRouterTests` 覆盖同名库、共享凭据、预检、保存冲突、配置版本和跨库目标。检查未授权请求在读取凭据前失败。
+- `DeploymentPermissionTests` 和 `GuardedData*Tests` 覆盖部署权限、语句解析、参数绑定与模拟事务。模拟测试不能证明 SQL Server 已提交或回滚。
+- `LowCode*Tests` 使用合成表结构、配置和事件。专用扩展不承诺识别动态构造的 SQL 或完整的跨库调用链。
+- `CredentialVaultTests` 使用替代密钥存储。`LocalManagement*Tests` 覆盖命令行、一次性会话和管理接口。不能据此宣称已通过两端系统密钥验收。
+
+## 切换前的独立验收
+
+仅在获得授权的专用环境执行。不要将环境配置、连接字符串、业务结果或密钥加入仓库。测试时保留旧版入口和恢复方法。
+
+1. 在 macOS 和 Windows 分别使用专用系统凭据与临时加密库。检查多连接共用、换密、锁定后读取失败、损坏拒绝覆盖以及重启恢复。管理端保存后，对照运行中 `list_connections.revision`，区分已保存与生效。工具组、连接名或日志设置变化后重启并刷新目录。
+2. 在隔离 SQL Server 使用相互独立的样本连接和同名库，验证 16 项权限允许和拒绝。逐项检查批内冲突、跨库拒绝、只读禁止部署预演、混合部署整单回滚、影响行数上限、过程的事务状态和外部依赖。试跑只使用无外部副作用的测试对象。
+3. 验证表单审批事件、动态页面 JSON 与脚本、同字段跨框架反查。用返回的 `pageRef` 重新定位，检查一页多菜单和缺失来源。把长字段检索、对象概览、依赖方向与深度、计划摘要、整套发布核验列入回归。
+4. 使用相同模型、隔离数据、任务提示和可比的非 SQL 工具集，对照旧版、经网关的新版、直连新版。优先判定正确性、覆盖与误授权，再比较工具选择、失败重试、轮次、耗时、可获得的上下文开销与并发内存。模拟调用数不能替代实测。
+5. 对照原有授权清单检查每个目标，核对所有非只读项。更新调用说明、保存回退包，经批准后一次性切换。回退程序不会撤销已经提交的数据库操作。
