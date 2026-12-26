@@ -29,10 +29,9 @@ public static class McpToolCallFilter
             }
 
             var stopwatch = Stopwatch.StartNew();
-            var router = context.Services?.GetService<SqlServerRouter>();
-            var backend = router?.ErrorContext(context.Params?.Arguments);
-            var options = backend?.Options ?? context.Services?.GetService<SqlServerMcpOptions>();
-            var connectionFactory = backend?.Connections ?? context.Services?.GetService<SqlConnectionFactory>();
+            var router = context.Services?.GetService<RuntimeCatalog>();
+            var options = context.Services?.GetService<SqlServerMcpOptions>();
+            var connectionFactory = context.Services?.GetService<SqlConnectionFactory>();
             var logger = context.Services?.GetService<ILogger>();
             var toolName = context.Params?.Name ?? tool.ProtocolTool.Name;
             var arguments = context.Params?.Arguments;
@@ -64,15 +63,22 @@ public static class McpToolCallFilter
             {
                 if (router is not null)
                 {
-                    var (target, comparison) = router.Resolve(tool.ProtocolTool.Name, context.Params?.Arguments);
-                    if (context.Params?.Arguments is { } inputs)
-                    {
-                        context.Params.Arguments = SqlServerRouter.PhysicalArguments(inputs, target, comparison);
-                    }
-
+                    if (toolName != tool.ProtocolTool.Name)
+                        throw V4Config.Invalid("The selected tool and requested operation differ.");
+                    var snapshot = router.Snapshot();
+                    var inputs = context.Params?.Arguments;
+                    var (target, comparison) = snapshot.Authorize(toolName, inputs);
+                    options = target.Options;
+                    connectionFactory = target.Connections;
                     var services = context.Services!;
                     var route = services.GetRequiredService<SqlRequestRoute>();
-                    route.Bind(target, comparison, services.GetRequiredService<ILogger>());
+                    route.Registry = snapshot;
+                    route.Bind(target, comparison, services.GetRequiredService<ILogger>()
+                        .ForContext("connection", options.ConnectionName));
+                    var result = await next(context, cancellationToken);
+                    if (result.IsError != true && (toolName is "deploy_tsql_script" or "execute_procedure"))
+                        snapshot.InvalidateMetadata(target);
+                    return result;
                 }
 
                 return await next(context, cancellationToken);
@@ -196,7 +202,8 @@ public static class McpToolCallFilter
                 ErrorCodes.ConfigInvalid,
                 message,
                 string.Join(" ", detailParts),
-                hint,
+                unknownPaths.Any(p => p.StartsWith("requests[", StringComparison.Ordinal) && p.EndsWith(".database", StringComparison.Ordinal))
+                    ? "Move database to the top level. Split requests by database." : hint,
                 new
                 {
                     stage = "argument_validation",
@@ -676,7 +683,7 @@ public static class McpToolCallFilter
             && arguments.TryGetValue("database", out var dbElem)
             && dbElem.ValueKind == JsonValueKind.String)
         {
-            database = effectiveOptions.UnwrapRoute(dbElem.GetString()!);
+            database = dbElem.GetString()!;
         }
 
         string? effectiveDb;

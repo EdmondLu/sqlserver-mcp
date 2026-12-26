@@ -331,9 +331,11 @@ public sealed partial class SqlMetadataService
                 configPath = _options.ConfigPath,
                 server = _options.Server,
                 database = _connectionFactory.CurrentDatabase,
-                defaultDatabase = _options.Database,
-                allowedDatabases = _options.GetEffectiveAllowedDatabases(),
-                credentialTarget = _options.CredentialTarget,
+                connection = _options.ConnectionName,
+                profile = _options.Policy?.ProfileId,
+                operations = DatabasePolicy.Names.Where(item => _options.Policy?.Has(item.Value) == true)
+                    .Select(item => item.Key).ToArray(),
+                indirectWriteRisk = _options.Policy?.IndirectWriteRisk,
                 runtime = new
                 {
                     logDirectory = _options.Runtime.LogDirectory,
@@ -348,8 +350,8 @@ public sealed partial class SqlMetadataService
             security = _options.Security,
             deployment = new
             {
-                allowModuleDeployment = _options.Deployment.AllowModuleDeployment,
-                allowAdditiveTableDdl = _options.Deployment.AllowAdditiveTableDdl,
+                operations = DatabasePolicy.Names.Where(item => (item.Value & DatabasePolicy.DeploymentMask) != 0
+                    && _options.Policy?.Has(item.Value) == true).Select(item => item.Key).ToArray(),
                 writableDatabases = _options.Deployment.WritableDatabases,
                 allowedSchemas = _options.Deployment.AllowedSchemas,
                 isCurrentDatabaseWritable = _options.Deployment.IsEnabled
@@ -4143,7 +4145,8 @@ public sealed partial class SqlMetadataService
         string schema,
         string name,
         string? direction,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool includeTextMatches = true)
     {
         var dbObject = await GetObjectAsync(
             schema,
@@ -4162,20 +4165,19 @@ public sealed partial class SqlMetadataService
                 "direction must be incoming, outgoing, or both.");
         }
 
+        // Defer the potentially expensive text search for catalog-only calls.
+        var outgoing = normalizedDirection is "outgoing" or "both"
+            ? GetOutgoingDependenciesAsync(dbObject.ObjectId, cancellationToken) : null;
+        var incoming = normalizedDirection is "incoming" or "both"
+            ? GetIncomingDependenciesAsync(dbObject.ObjectId, cancellationToken) : null;
+        var matches = incoming != null && includeTextMatches
+            ? GetIncomingTextMatchesAsync(dbObject.Name, dbObject.ObjectId, 30, cancellationToken) : null;
+        await Task.WhenAll(new[] { outgoing, incoming, matches }.OfType<Task<object[]>>());
         return new
         {
-            schema = dbObject.Schema,
-            name = dbObject.Name,
-            type = ObjectTypeMapper.ToPublicType(dbObject.Type),
-            outgoing = normalizedDirection is "outgoing" or "both"
-                ? await GetOutgoingDependenciesAsync(dbObject.ObjectId, cancellationToken)
-                : null,
-            incoming = normalizedDirection is "incoming" or "both"
-                ? await GetIncomingDependenciesAsync(dbObject.ObjectId, cancellationToken)
-                : null,
-            textMatches = normalizedDirection is "incoming" or "both"
-                ? await GetIncomingTextMatchesAsync(dbObject.Schema, dbObject.Name, dbObject.ObjectId, 30, cancellationToken)
-                : null
+            schema = dbObject.Schema, name = dbObject.Name, type = ObjectTypeMapper.ToPublicType(dbObject.Type),
+            outgoing = outgoing?.Result, incoming = incoming?.Result, textMatches = matches?.Result,
+            textSearchIncluded = matches != null
         };
     }
 
@@ -4602,47 +4604,36 @@ public sealed partial class SqlMetadataService
                 ErrorCodes.ConfigInvalid,
                 "No text search targets are configured for search_config_text.",
                 string.IsNullOrWhiteSpace(profile) ? null : $"profile={profile}",
-                "Add allow-listed textSearch.targets to sqlserver_mcp.json.");
+                "Select an enabled text search profile on the bound database.");
         }
 
         var effectiveLimit = _options.Limits.ClampRows(limit);
-        var fingerprint = ComputeSha256Hex($"search_config_text\n{keyword}\n{profile}\n{usableOnly}");
-        var offset = DecodeCursor(cursor, fingerprint);
-        var requiredCount = offset + effectiveLimit + 1;
-        var columnLookup = await LoadTextSearchTargetColumnsAsync(targets, cancellationToken);
-        var items = new List<object>();
-
-        foreach (var target in targets)
+        var tables = targets.DistinctBy(t => BuildTargetKey(t.Schema, t.Table), StringComparer.OrdinalIgnoreCase).ToArray();
+        var columnLookup = await LoadTextSearchTargetColumnsAsync(tables, cancellationToken);
+        var fingerprint = ComputeSha256Hex(JsonSerializer.Serialize(new
         {
-            var remaining = requiredCount - items.Count;
-            if (remaining <= 0)
+            tool = "search_config_text.v4", _options.ConnectionName, keyword, profile, usableOnly,
+            sources = targets.Select(target => new
             {
-                break;
-            }
-
-            var usableColumn = FindUsableColumn(target, columnLookup);
-            var targetRows = await SearchConfigTextTargetAsync(
                 target,
-                terms,
-                remaining + 1,
-                usableColumn,
-                usableOnly,
-                cancellationToken);
-            if (targetRows.Count > remaining)
-            {
-                items.AddRange(targetRows.Take(remaining));
-                break;
-            }
-
-            items.AddRange(targetRows);
-        }
-
-        var page = items.Skip(offset).Take(effectiveLimit).ToArray();
-        var hasMore = items.Count > offset + page.Length;
+                missing = BuildTextSearchTargetValidation(target, columnLookup).MissingColumns,
+                usableColumn = FindUsableColumn(target, columnLookup)
+            })
+        }));
+        var offset = DecodeCursor(cursor, fingerprint);
+        var result = await CollectConfigPageAsync(targets, columnLookup, offset, effectiveLimit, (target, take) =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var usableColumn = FindUsableColumn(target, columnLookup);
+            return SearchConfigTextTargetAsync(target, terms, take, usableColumn, usableOnly, cancellationToken);
+        });
+        var page = result.Items;
+        var hasMore = result.HasMore;
+        var incomplete = result.Coverage.Any(c => c.MissingColumns.Length > 0 || c.Status != "searched");
         var nextCursor = hasMore ? EncodeCursor(offset + page.Length, fingerprint) : null;
         var hint = hasMore
-            ? "Use nextRequest.cursor, profile, or a narrower keyword."
-            : null;
+            ? "Use nextRequest.cursor for more matches. Check coverage for skipped or unavailable columns."
+            : incomplete ? "Some configuration sources were unavailable. Check coverage before excluding references." : null;
 
         return new
         {
@@ -4650,11 +4641,25 @@ public sealed partial class SqlMetadataService
             profile,
             includeTargets,
             usableOnly,
-            searchedTargetCount = targets.Length,
-            usableAwareTargetCount = targets.Count(target => FindUsableColumn(target, columnLookup) is not null),
+            configuredTargetCount = targets.Length,
+            searchedTargetCount = result.Searched.Length,
+            usableAwareTargetCount = result.Searched.Count(target => FindUsableColumn(target, columnLookup) is not null),
             searchedTargets = includeTargets
-                ? targets.Select(target => BuildTextSearchTargetSummary(target, FindUsableColumn(target, columnLookup))).ToArray()
+                ? result.Searched.Select(target => BuildTextSearchTargetSummary(target, FindUsableColumn(target, columnLookup))).ToArray()
                 : null,
+            incomplete,
+            coverage = result.Coverage.GroupBy(c => c.Profile, StringComparer.OrdinalIgnoreCase).Select(group => new
+            {
+                profile = group.Key,
+                configured = group.Count(),
+                searched = group.Count(c => c.Status is "searched" or "partial" or "limit_reached"),
+                fetched = group.Sum(c => c.Fetched),
+                returned = group.Sum(c => c.Returned),
+                hasMore = group.Sum(c => c.Fetched) > group.Sum(c => c.Consumed),
+                notSearched = group.Count(c => c.Status == "not_searched"),
+                unavailable = group.Count(c => c.Status is "missing_table_or_not_visible" or "missing_text_column" or "schema_changed"),
+                sources = group.Where(c => includeTargets || c.Status != "searched").ToArray()
+            }).ToArray(),
             items = page,
             count = page.Length,
             cursor,
@@ -6345,6 +6350,7 @@ public sealed partial class SqlMetadataService
                 "Pass at most 20 requests.");
         }
 
+        PreflightBatch(requests);
         var stopwatch = Stopwatch.StartNew();
         var tasks = requests
             .Select((request, index) => ExecuteMetadataBatchItemAsync(index, request, cancellationToken))
@@ -6384,14 +6390,10 @@ public sealed partial class SqlMetadataService
                 && !string.IsNullOrWhiteSpace(request.Name))
             {
                 (itemDatabase, resolvedSchema, resolvedName) = _options.ResolveOptionalQualifiedObject(
-                    request.Database,
+                    _connectionFactory.CurrentDatabase,
                     request.Schema,
                     request.Name,
                     _connectionFactory.CurrentDatabase);
-            }
-            else
-            {
-                itemDatabase = _options.ResolveAllowedDatabase(request.Database, _connectionFactory.CurrentDatabase);
             }
 
             using var _ = _connectionFactory.UseDatabase(itemDatabase);
@@ -7073,60 +7075,20 @@ public sealed partial class SqlMetadataService
     }
 
     private async Task<object[]> GetIncomingTextMatchesAsync(
-        string schema,
-        string name,
-        int objectId,
-        int limit,
-        CancellationToken cancellationToken)
+        string name, int objectId, int limit, CancellationToken cancellationToken)
     {
-        const string sql = """
-                           SELECT TOP (@limit)
-                               schema_name=S.name,
-                               object_name=O.name,
-                               object_type=O.type,
-                               object_type_desc=O.type_desc,
-                               definition=M.definition,
-                               modify_date=O.modify_date
-                           FROM sys.sql_modules M
-                           INNER JOIN sys.objects O ON O.object_id=M.object_id
-                           INNER JOIN sys.schemas S ON S.schema_id=O.schema_id
-                           WHERE O.object_id<>@objectId
-                               AND O.is_ms_shipped=0
-                               AND (
-                                   M.definition LIKE @schemaDotName
-                                   OR M.definition LIKE @bracketSchemaDotName
-                                   OR M.definition LIKE @name
-                                   OR M.definition LIKE @bracketName
-                               )
-                           ORDER BY O.modify_date DESC, S.name, O.name;
-                           """;
-
-        var rows = await QueryAsync(
-            sql,
-            [
-                new("@limit", SqlDbType.Int) { Value = limit },
-                new("@objectId", SqlDbType.Int) { Value = objectId },
-                new("@schemaDotName", SqlDbType.NVarChar, 4000) { Value = $"%{schema}.{name}%" },
-                new("@bracketSchemaDotName", SqlDbType.NVarChar, 4000) { Value = $"%[{schema}].[{name}]%" },
-                new("@name", SqlDbType.NVarChar, 4000) { Value = $"%{name}%" },
-                new("@bracketName", SqlDbType.NVarChar, 4000) { Value = $"%[{name}]%" }
-            ],
-            reader =>
+        // Reuse the per-catalog snapshot shared with find_usage and caller analysis.
+        // Literal matching avoids treating brackets and underscores as LIKE patterns.
+        var modules = await LoadModuleCatalogAsync(cancellationToken);
+        return modules
+            .Where(m => m.ObjectId != objectId && m.Definition.Contains(name, StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(m => m.ModifyDate).ThenBy(m => m.Schema).ThenBy(m => m.Name)
+            .Take(limit)
+            .Select(m => (object)new
             {
-                var definition = reader.GetNullableString("definition") ?? string.Empty;
-                return new
-                {
-                    schema = reader.GetString("schema_name"),
-                    name = reader.GetString("object_name"),
-                    type = ObjectTypeMapper.ToPublicType(reader.GetString("object_type")),
-                    typeDesc = reader.GetString("object_type_desc"),
-                    matchedSnippet = BuildSnippet(definition, name),
-                    modifyDate = reader.GetDateTime("modify_date")
-                };
-            },
-            cancellationToken);
-
-        return rows.Cast<object>().ToArray();
+                schema = m.Schema, name = m.Name, type = m.Type, typeDesc = m.TypeDesc,
+                matchedSnippet = BuildSnippet(m.Definition, name), modifyDate = m.ModifyDate
+            }).ToArray();
     }
 
     private async Task<UsageMatch[]> FindUsageDependencyMatchesAsync(
@@ -7674,7 +7636,9 @@ public sealed partial class SqlMetadataService
     }
 
     // The same catalog may exist on several replicas. Bind both cursor formats to the route.
-    internal string CursorDatabase => _options.DatabaseRoute(_connectionFactory.CurrentDatabase);
+    internal string CursorDatabase => _options.Policy is null
+        ? _connectionFactory.CurrentDatabase
+        : $"{_options.ConnectionName}\n{_options.Server}\n{_connectionFactory.CurrentDatabase}";
 
     private string EncodeCursor(int offset, string fingerprint)
     {
@@ -8490,80 +8454,8 @@ public sealed partial class SqlMetadataService
         bool usableOnly,
         CancellationToken cancellationToken)
     {
-        var textExpression = $"CONVERT(NVARCHAR(MAX), {QuoteIdentifier(target.TextColumn)})";
-        var keyExpression = BuildNullableTextColumnExpression(target.KeyColumn);
-        var nameExpression = BuildNullableTextColumnExpression(target.NameColumn);
-        var createdAtExpression = BuildNullableTextColumnExpression(target.CreatedAtColumn);
-        var updatedAtExpression = BuildNullableTextColumnExpression(target.UpdatedAtColumn);
-        var createdByExpression = BuildNullableTextColumnExpression(target.CreatedByColumn);
-        var updatedByExpression = BuildNullableTextColumnExpression(target.UpdatedByColumn);
-        var contentKindExpression = BuildNullableTextColumnExpression(target.ContentKindColumn);
-        var labelSelects = target.LabelColumns
-            .Select((column, index) => $"label_{index}={BuildNullableTextColumnExpression(column)}")
-            .ToArray();
-        var searchableColumns = BuildTextSearchQueryColumns(target, textExpression, keyExpression, nameExpression);
-        var usableValueExpression = BuildNullableTextColumnExpression(usableColumn);
-        var usableStateExpression = BuildUsableStateExpression(usableColumn);
-
-        var parameters = new List<SqlParameter>
-        {
-            new("@limit", SqlDbType.Int) { Value = limit },
-            new("@snippetLength", SqlDbType.Int) { Value = _options.TextSearch.SnippetLength }
-        };
-
-        var predicates = new List<string>();
-        for (var i = 0; i < terms.Count; i++)
-        {
-            var parameterName = $"@term{i}";
-            parameters.Add(new SqlParameter(parameterName, SqlDbType.NVarChar, 4000) { Value = terms[i] });
-            predicates.Add($"({string.Join(" OR ", searchableColumns.Select(column => $"CHARINDEX({parameterName}, {column.Expression}) > 0"))})");
-        }
-
-        var wherePredicate = string.Join(" OR ", predicates);
-        if (usableOnly && !string.IsNullOrWhiteSpace(usableColumn))
-        {
-            wherePredicate = $"({wherePredicate}) AND {usableStateExpression} = 1";
-        }
-
-        var qualifiedTable = $"{QuoteIdentifier(target.Schema)}.{QuoteIdentifier(target.Table)}";
-        var sql = $"""
-                   SET LOCK_TIMEOUT {_options.Limits.LockTimeoutMs};
-
-                   WITH matches AS
-                   (
-                       SELECT TOP (@limit)
-                           key_value={keyExpression},
-                           name_value={nameExpression},
-                           created_at_value={createdAtExpression},
-                           updated_at_value={updatedAtExpression},
-                           created_by_value={createdByExpression},
-                           updated_by_value={updatedByExpression},
-                           content_kind_value={contentKindExpression},
-                           usable_value={usableValueExpression},
-                           usable_state={usableStateExpression},
-                           {BuildOptionalSelectList(labelSelects)}
-                           text_value={textExpression}
-                       FROM {qualifiedTable}
-                       WHERE {wherePredicate}
-                       ORDER BY {BuildTextSearchOrderBy(target, usableColumn)}
-                   )
-                   SELECT
-                       key_value,
-                       name_value,
-                       created_at_value,
-                       updated_at_value,
-                       created_by_value,
-                       updated_by_value,
-                       content_kind_value,
-                       usable_value,
-                       usable_state,
-                       {BuildOptionalSelectList(target.LabelColumns.Select((_, index) => $"label_{index}").ToArray())}
-                       text_length=LEN(text_value),
-                       text_sample=LEFT(text_value, 4000),
-                       text_preview=LEFT(text_value, @snippetLength)
-                   FROM matches;
-                   """;
-
+        var (sql, parameters, columns) = ConfigMatchQuery(target, terms, limit, usableColumn, usableOnly,
+            _options.TextSearch.SnippetLength, _options.Limits.LockTimeoutMs);
         var rows = await QueryAsync(
             sql,
             parameters,
@@ -8580,7 +8472,10 @@ public sealed partial class SqlMetadataService
                 UsableState = reader.GetNullableInt32("usable_state"),
                 LabelValues = BuildTextSearchLabelValues(reader, target.LabelColumns),
                 TextLength = reader.GetNullableInt32("text_length"),
-                TextSample = reader.GetNullableString("text_sample") ?? string.Empty,
+                MatchedSnippet = reader.GetNullableString("matched_snippet") ?? string.Empty,
+                MatchStart = reader.GetNullableInt32("match_start"),
+                Term = terms[reader.GetInt32(reader.GetOrdinal("term_index"))],
+                Column = columns[reader.GetInt32(reader.GetOrdinal("column_index"))],
                 TextPreview = reader.GetNullableString("text_preview") ?? string.Empty
             },
             cancellationToken);
@@ -8588,15 +8483,8 @@ public sealed partial class SqlMetadataService
         return rows
             .Select(row =>
             {
-                var match = FindTextSearchMatch(
-                    terms,
-                    BuildTextSearchMatchInputs(target, row.KeyValue, row.NameValue, row.LabelValues, row.TextSample));
-                var matchedSnippet = match is null
-                    ? NormalizeSnippet(row.TextPreview)
-                    : BuildTextSearchSnippet(match.Value, match.Start, match.Length, _options.TextSearch.SnippetLength);
-                var textSnippet = match is null || string.Equals(match.Column, target.TextColumn, StringComparison.OrdinalIgnoreCase)
-                    ? null
-                    : NormalizeSnippet(row.TextPreview);
+                var matchedSnippet = NormalizeSnippet(row.MatchedSnippet);
+                var textSnippet = row.Column.Kind == "text" ? null : NormalizeSnippet(row.TextPreview);
 
                 return new
                 {
@@ -8628,7 +8516,7 @@ public sealed partial class SqlMetadataService
                         target.ContentKind,
                         target.ContentKindColumn,
                         row.ContentKindValue,
-                        row.TextSample),
+                        row.TextPreview),
                     usable = usableColumn is null
                         ? null
                         : new
@@ -8640,11 +8528,11 @@ public sealed partial class SqlMetadataService
                                 : row.UsableState == 1
                         },
                     textLength = row.TextLength,
-                    matchColumn = match?.Column,
-                    matchKind = match?.Kind,
-                    matchedTerm = match?.Term,
-                    matchStart = match?.Start,
-                    matchLength = match?.Length,
+                    matchColumn = row.Column.Column,
+                    matchKind = row.Column.Kind,
+                    matchedTerm = row.Term,
+                    matchStart = row.MatchStart,
+                    matchLength = row.Term.Length,
                     matchedSnippet,
                     textSnippet
                 };

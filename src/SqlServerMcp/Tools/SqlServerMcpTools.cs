@@ -784,7 +784,7 @@ public static class SqlServerMcpTools
     public static Task<CallToolResult> BatchMetadata(
         SqlServerToolService service,
         [Description("Independent metadata requests; each item returns its own success or error result.")] MetadataBatchRequest[] requests,
-        [Description("Optional default target database from allowedDatabases for items that do not specify database.")] string? database = null,
+        [Description("Physical database for every request. Split calls by database.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
         return service.BatchMetadataAsync(requests, cancellationToken, database);
@@ -860,7 +860,6 @@ public sealed record MetadataBatchRequest(
     bool? IncludeDetails = null,
     int? MaxTotalTokens = null,
     string[]? Fields = null,
-    string? Database = null,
     string? ColumnPattern = null,
     bool? IncludeTriggers = null,
     bool Outline = false);

@@ -167,6 +167,16 @@ public sealed class ToolRegistrationTests
         }
     }
 
+    // These tests exercise individual method bindings without a running host.
+    // V4IntegrationTests and V4ProcessTests cover the public catalog and its policies.
+    internal static void RegisterTestMethods(IMcpServerBuilder builder, SqlServerMcpOptions options)
+    {
+        Type[] types = options.Deployment.IsEnabled
+            ? [typeof(SqlServerMcpTools), typeof(SqlServerDeploymentTools)]
+            : [typeof(SqlServerMcpTools)];
+        builder.WithTools((IEnumerable<Type>)types);
+    }
+
     private static ServiceProvider BuildProvider(SqlServerMcpOptions options)
     {
         var services = new ServiceCollection();
@@ -180,7 +190,7 @@ public sealed class ToolRegistrationTests
         services.AddSingleton<ILogger>(new LoggerConfiguration().CreateLogger());
 
         var builder = services.AddMcpServer(o => o.ServerInstructions = McpHost.ServerInstructions).ConfigureToolCallFilter();
-        SqlServerDeploymentTools.ConfigureServerTools(builder, options);
+        ToolRegistrationTests.RegisterTestMethods(builder, options);
         return services.BuildServiceProvider();
     }
 

@@ -28,6 +28,9 @@ public sealed class SqlServerToolService
         _logger = logger;
     }
 
+    internal Task<CallToolResult> RunBound(string tool, Func<SqlMetadataService,Task<object>> action, bool write = false)
+        => ExecuteAsync(tool, () => action(_metadataService), database: _options.Database, readOnlyOverride: !write);
+
     public Task<CallToolResult> TestConnectionAsync(CancellationToken cancellationToken, string? database = null)
     {
         return ExecuteAsync("test_connection", () => _metadataService.TestConnectionAsync(cancellationToken), database: database);
@@ -452,14 +455,14 @@ public sealed class SqlServerToolService
         string name,
         string? direction,
         CancellationToken cancellationToken,
-        string? database = null)
+        string? database = null, bool includeTextMatches = true)
     {
         return ExecuteObjectAsync(
             "get_dependencies",
             database,
             schema,
             name,
-            (s, n) => _metadataService.GetDependenciesAsync(s, n, direction, cancellationToken));
+            (s, n) => _metadataService.GetDependenciesAsync(s, n, direction, cancellationToken, includeTextMatches));
     }
 
     public Task<CallToolResult> GetCallersAsync(
@@ -981,7 +984,8 @@ public sealed class SqlServerToolService
         SqlMetadataService.SqlInput? sqlInput = null)
     {
         var stopwatch = Stopwatch.StartNew();
-        var loggedSql = _options.Logging.LogSql ? (loggedSqlOverride ?? sql) : null;
+        var loggedSql = _options.Logging.LogSql && (loggedSqlOverride ?? sql) is { } text
+            ? SensitiveDataRedactor.Redact(text) : null;
         try
         {
             using var _ = string.IsNullOrWhiteSpace(database) ? null : _connectionFactory.UseDatabase(database);

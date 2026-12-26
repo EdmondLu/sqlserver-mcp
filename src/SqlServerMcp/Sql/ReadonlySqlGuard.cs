@@ -40,7 +40,7 @@ public sealed class ReadonlySqlGuard
             sql,
             "Only one read-only SELECT or WITH CTE query can be explained.",
             allowOpenQuery: true,
-            currentDatabase);
+            currentDatabase, SqlPermission.Select | SqlPermission.Showplan);
     }
 
     public void ValidateReadonlyBatch(string sql, string? currentDatabase = null)
@@ -105,7 +105,7 @@ public sealed class ReadonlySqlGuard
             : currentDatabase;
         var scope = TableScopeCollector.Collect(fragment);
         var objectVisitor = new GuardVisitor(
-            _options.Security,
+            _options.Security, _options.GetEffectiveAllowedDatabases(),
             allowOpenQuery: false,
             scope,
             currentDatabase: effectiveDatabase);
@@ -143,7 +143,8 @@ public sealed class ReadonlySqlGuard
             });
     }
 
-    private void ValidateReadonlySelect(string sql, string parseHint, bool allowOpenQuery, string? currentDatabase = null)
+    private void ValidateReadonlySelect(string sql, string parseHint, bool allowOpenQuery,
+        string? currentDatabase = null, SqlPermission crossDatabasePermissions = SqlPermission.Select)
     {
         if (string.IsNullOrWhiteSpace(sql))
         {
@@ -202,15 +203,15 @@ public sealed class ReadonlySqlGuard
             : currentDatabase;
         var scope = TableScopeCollector.Collect(selectStatement);
         var visitor = new GuardVisitor(
-            _options.Security,
+            _options.Security, _options.GetEffectiveAllowedDatabases(),
             allowOpenQuery,
             scope,
             remoteSql => ValidateReadonlySelect(
                 remoteSql,
                 "The OPENQUERY text must contain one read-only SELECT or WITH CTE query.",
                 allowOpenQuery: false,
-                effectiveDatabase),
-            effectiveDatabase);
+                effectiveDatabase, crossDatabasePermissions),
+            effectiveDatabase, crossDatabasePermissions);
         selectStatement.Accept(visitor);
 
         if (visitor.Errors.Count > 0)
@@ -347,19 +348,23 @@ public sealed class ReadonlySqlGuard
         };
 
         private readonly SecurityOptions _security;
+        private readonly IReadOnlyCollection<string> _allowedDatabases;
         private readonly bool _allowOpenQuery;
         private readonly TableScopeCollector _scope;
         private readonly Action<string>? _validateOpenQuery;
         private readonly string? _currentDatabase;
+        private readonly SqlPermission _crossDatabasePermissions;
 
         public GuardVisitor(
-            SecurityOptions security,
+            SecurityOptions security, IReadOnlyCollection<string> allowedDatabases,
             bool allowOpenQuery,
             TableScopeCollector scope,
             Action<string>? validateOpenQuery = null,
-            string? currentDatabase = null)
+            string? currentDatabase = null, SqlPermission crossDatabasePermissions = SqlPermission.Select)
         {
+            _crossDatabasePermissions = crossDatabasePermissions;
             _security = security;
+            _allowedDatabases = allowedDatabases;
             _allowOpenQuery = allowOpenQuery;
             _scope = scope;
             _validateOpenQuery = validateOpenQuery;
@@ -446,6 +451,12 @@ public sealed class ReadonlySqlGuard
 
         public override void ExplicitVisit(OpenQueryTableReference node)
         {
+            if (_security.CrossDatabasePolicies is not null &&
+                !_security.LinkedReadServers.Contains(node.LinkedServer?.Value, StringComparer.Ordinal))
+            {
+                Errors.Add("OPENQUERY server is not in linkedReadServers.");
+                return;
+            }
             if (!_allowOpenQuery || _validateOpenQuery is null)
             {
                 Errors.Add("OPENQUERY is allowed only in a single guarded SELECT or WITH CTE query.");
@@ -544,6 +555,15 @@ public sealed class ReadonlySqlGuard
                 if (!_security.AllowSystemDatabases && SecurityOptions.SystemDatabases.Contains(databaseName))
                 {
                     Errors.Add($"System database reference '{databaseName}' is not allowed.");
+                    return;
+                }
+                var allowed = _security.CrossDatabasePolicies is { } policies
+                    ? policies.TryGetValue(databaseName, out var other) && other.Has(_crossDatabasePermissions)
+                    : _allowedDatabases.Contains(databaseName, StringComparer.OrdinalIgnoreCase);
+                if (!allowed)
+                {
+                    HasCrossDatabaseRejection = true;
+                    Errors.Add($"Database '{databaseName}' lacks required cross-database permissions ({_crossDatabasePermissions}).");
                     return;
                 }
             }

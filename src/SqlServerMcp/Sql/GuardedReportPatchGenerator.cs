@@ -327,6 +327,7 @@ internal static partial class GuardedReportPatchGenerator
     private static string NormalizeReportType(string value)
     {
         var normalized = value.Trim().ToLowerInvariant();
+        if (normalized is "nvarchar(max)" or "varchar(max)") normalized = normalized[..^5];
         if (normalized is not ("nvarchar" or "varchar"))
         {
             throw new SqlMcpException(

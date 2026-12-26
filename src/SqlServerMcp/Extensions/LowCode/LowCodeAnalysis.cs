@@ -1,0 +1,336 @@
+using System.Globalization;
+using System.Text.Json;
+using SqlServerMcp.Configuration;
+using SqlServerMcp.Infrastructure;
+
+namespace SqlServerMcp.Extensions.LowCode;
+
+internal sealed class LowCodePage(PageType type, string id, Dictionary<string, string> labels)
+{
+    public string Framework => type.Framework;
+    public string Kind => type.Kind;
+    public string PageRef => type.Reference(id);
+    public string Id => id;
+    public Dictionary<string, string> Labels => labels;
+    public List<PageMenu> Menus { get; } = [];
+    public List<LowCodeEvidence> Evidence { get; } = [];
+}
+
+internal sealed record LowCodeEvidence(string Table, string Column, string KeyColumn, string? SourceId,
+    Dictionary<string, string> Labels, string Relationship, string Path, Via? Via,
+    string? MatchedTerm, int? MatchStart, int SnippetStart, int TextLengthUtf16, string Snippet, bool SnippetTruncated,
+    string? JsonStatus, Binding[]? Bindings, ApprovalAnalysis? Approval)
+{
+    public string Source => $"dbo.{Table}.{Column}";
+}
+
+internal sealed class SourceCoverage(string source)
+{
+    public string Source => source;
+    public string[] Columns { get; set; } = [];
+    public List<string> Missing { get; } = [];
+    public List<string> Issues { get; } = [];
+    public bool Searched { get; set; }
+    public int Rows { get; set; }
+    public bool Truncated { get; set; }
+    public string Status => !Searched ? "unavailable" : Truncated ? "truncated" :
+        Missing.Count > 0 || Issues.Count > 0 ? "partial" : "searched";
+}
+
+internal sealed record LowCodeResult(string Status, string? PageRef, string? Keyword, int Limit,
+    LowCodePage[] Pages, List<SourceCoverage> Coverage, bool Truncated, MenuCandidate[]? MenuCandidates = null)
+{
+    public bool Incomplete => Truncated || Coverage.Any(c => c.Status != "searched");
+    public bool SnippetsTruncated => Pages.Any(p => p.Evidence.Any(e => e.SnippetTruncated));
+    public string Scope => Keyword == null
+        ? "Page configuration and explicit links. Expressions are not executed."
+        : "Literal configuration matches, explicit bill type links and one visible local SQL dependency hop. " +
+          "Text matches do not prove execution. Dynamic and cross-database SQL dependencies are not resolved.";
+}
+
+// A new analysis is allocated for each call. It never caches a database layout,
+// a permission decision, or an incomplete result across bound connections.
+internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependencies,
+    Func<LowCodeCommand, CancellationToken, Task<List<LowCodeRow>>> read)
+{
+    private readonly List<SourceCoverage> _coverage = [];
+    private readonly Dictionary<string, LowCodePage> _pages = new(StringComparer.Ordinal);
+    private MenuCandidate[]? _menuCandidates;
+
+    internal async Task<LowCodeResult> RunAsync(PageSelection selection, string? keyword, int limit, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var types = selection.Types;
+        var metadata = await read(LowCodeSql.Metadata(types), token);
+        var layout = new Layout(metadata.GroupBy(row => row["tableName"]!, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.Select(row => row["columnName"]!)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase), StringComparer.OrdinalIgnoreCase));
+        var inspect = keyword == null;
+        LowCodePage? selected = null;
+        if (inspect)
+        {
+            await LocateAsync(selection, layout, token);
+            var ambiguous = _pages.Count > 1 || _coverage.Any(c => c.Truncated);
+            if (_pages.Count != 1 || ambiguous || _coverage.Any(c => c.Issues.Count > 0))
+            {
+                var status = ambiguous ? "ambiguous" :
+                    _coverage.Any(c => c.Status != "searched") ? "inconclusive" : "not_found";
+                return Result(status, null, keyword, _pages.Values.Take(limits.MaxRows).ToArray(), limits.MaxRows);
+            }
+            selected = _pages.Values.Single();
+            types = types.Where(t => t.Framework == selected.Framework && t.Kind == selected.Kind).ToArray();
+        }
+
+        Via[] modules = inspect ? [] : await DependenciesAsync(keyword!, token);
+        foreach (var type in types)
+        foreach (var source in type.Sources)
+        {
+            var coverage = Add($"{type.Prefix}/{source.Table}");
+            coverage.Columns = source.Columns.Where(c => layout.Has(source.Table, c)).ToArray();
+            var maximum = inspect ? Math.Min(limits.MaxRows, 1000) : Math.Min(limits.MaxRows, Math.Max(16, limit * 2));
+            var width = inspect ? Math.Min(limits.MaxTextLength, 4096) : Math.Min(limits.MaxTextLength, 512);
+            var readLength = inspect ? source.Table switch
+            {
+                DyncUiAdapter.Page => 1_048_576,
+                DyncUiAdapter.Chart => Math.Clamp(8_388_608 / maximum, 16_384, 262_144),
+                DepAdapter.Bill => 131_072,
+                _ => width
+            } : width;
+
+            var command = LowCodeSql.Evidence(type, source, layout, coverage.Missing,
+                selected?.Id, keyword, modules, maximum, readLength, out var path);
+            foreach (var row in await ReadAsync(command, coverage, maximum, token))
+            {
+                token.ThrowIfCancellationRequested();
+                var page = Page(type, row, coverage);
+                if (page == null)
+                    continue;
+                page.Evidence.Add(Evidence(row, source, path!, keyword, modules, width, coverage));
+            }
+        }
+
+        // Give each participating framework a first page before taking more
+        // from the same framework. A literal direct hit precedes an indirect hit.
+        var pages = _pages.Values.GroupBy(p => p.Framework).SelectMany(group => group
+            .OrderByDescending(p => p.Evidence.Any(e => e.Relationship == "direct"))
+            .ThenBy(p => p.PageRef, StringComparer.Ordinal)
+            .Select((page, rank) => (page, rank)))
+            .OrderBy(p => p.rank).ThenByDescending(p => p.page.Evidence.Any(e => e.Relationship == "direct"))
+            .Take(limit).Select(p => p.page).ToArray();
+
+        if (pages.Length > 0)
+        {
+            foreach (var batch in pages.Chunk(100))
+            {
+                var coverage = Add(LowCodeSql.Menu);
+                var command = LowCodeMenus.Query(layout, batch, limits.MaxRows, coverage.Missing);
+                foreach (var row in await ReadAsync(command, coverage, limits.MaxRows, token))
+                    LowCodeMenus.Attach(row, batch, coverage.Issues);
+            }
+        }
+        return Result(inspect ? "resolved" : "searched", selected?.PageRef, keyword, pages, limit);
+    }
+
+    private async Task LocateAsync(PageSelection selection, Layout layout, CancellationToken token)
+    {
+        var maximum = Math.Min(20, limits.MaxRows);
+        if (!selection.ByMenu)
+        {
+            foreach (var type in selection.Types)
+                await Lookup(type, null);
+            return;
+        }
+
+        var menu = Add($"{LowCodeSql.Menu}/lookup");
+        var command = LowCodeMenus.Query(layout, [], maximum, menu.Missing, selection.Key);
+        var rows = await ReadAsync(command, menu, maximum, token);
+        _menuCandidates = rows.Select(row => LowCodeMenus.Parse(row, menu.Issues)).ToArray();
+        if (_menuCandidates.Any(m => m.Targets.Length == 0))
+            menu.Issues.Add("Menu has no recognized page target");
+
+        var targets = _menuCandidates.SelectMany(m => m.Targets).Distinct().ToArray();
+        if (targets.Length > maximum)
+            menu.Truncated = true;
+        foreach (var target in targets.Take(maximum))
+        {
+            var type = selection.Types.SingleOrDefault(t => t.Kind == target.Kind);
+            if (type == null)
+            {
+                menu.Missing.Add($"{target.Kind} outside selected frameworks");
+                continue;
+            }
+            var count = await Lookup(type, target);
+            if (count == 0)
+                menu.Issues.Add($"Unresolved {target.MatchedBy} target");
+        }
+
+        async Task<int> Lookup(PageType type, MenuTarget? target)
+        {
+            var coverage = Add($"{type.Prefix}/{type.Table}/lookup");
+            var query = LowCodeSql.Locate(type, selection, layout, coverage.Missing, maximum, target);
+            var matches = await ReadAsync(query, coverage, maximum, token);
+            foreach (var row in matches)
+            {
+                var page = Page(type, row, coverage);
+                if (page != null && target != null)
+                    foreach (var candidate in _menuCandidates!.Where(m => m.Targets.Contains(target)))
+                        candidate.Attach(page, target);
+            }
+            return matches.Count;
+        }
+    }
+
+    private LowCodePage? Page(PageType type, LowCodeRow row, SourceCoverage coverage)
+    {
+        var id = row.Get("pageId");
+        if (string.IsNullOrWhiteSpace(id) || id.Length > 256 || id.Contains(':') || id.Any(char.IsControl) || id != id.Trim())
+        {
+            coverage.Issues.Add("Invalid page identity");
+            return null;
+        }
+        var reference = type.Reference(id);
+        if (!_pages.TryGetValue(reference, out var page))
+            _pages.Add(reference, page = new LowCodePage(type, id, row.Labels("p_")));
+        return page;
+    }
+
+    private async Task<Via[]> DependenciesAsync(string keyword, CancellationToken token)
+    {
+        var coverage = Add("sys.sql_expression_dependencies");
+        if (!canReadDependencies)
+        {
+            coverage.Issues.Add("VIEW DEFINITION not granted");
+            return [];
+        }
+        var rows = await ReadAsync(LowCodeSql.Dependencies(keyword), coverage, LowCodeSql.ModuleLimit, token);
+        return rows.Select(row => new Via(row["schemaName"]!, row["moduleName"]!, row["targetName"]!)).ToArray();
+    }
+
+    private SourceCoverage Add(string source)
+    {
+        var coverage = new SourceCoverage(source);
+        _coverage.Add(coverage);
+        return coverage;
+    }
+
+    private async Task<List<LowCodeRow>> ReadAsync(LowCodeCommand? command, SourceCoverage coverage,
+        int maximum, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (command == null)
+            return [];
+        try
+        {
+            var rows = await read(command, token);
+            coverage.Searched = true;
+            if (rows.Count > maximum)
+            {
+                rows.RemoveRange(maximum, rows.Count - maximum);
+                coverage.Truncated = true;
+            }
+            coverage.Rows = rows.Count;
+            return rows;
+        }
+        catch (SqlMcpException ex) when (ex.SqlErrorNumber is 207 or 208 or 229 or 297 ||
+            ex.ErrorCode is ErrorCodes.SqlTimeout or ErrorCodes.SqlLockTimeout or ErrorCodes.SqlServerPermissionRequired)
+        {
+            token.ThrowIfCancellationRequested();
+            coverage.Issues.Add(ex.ErrorCode);
+            return [];
+        }
+    }
+
+    private static LowCodeEvidence Evidence(LowCodeRow row, Source source, string path, string? keyword,
+        Via[] modules, int width, SourceCoverage coverage)
+    {
+        var column = row["sourceColumn"]!;
+        var value = row.Get("snippet") ?? "";
+        var units = int.Parse(row["textUnits"]!, CultureInfo.InvariantCulture);
+        var via = int.TryParse(row.Get("termIndex"), out var n) && n > 0 ? modules[n - 1] : null;
+        var labels = row.Labels("s_");
+        ApprovalAnalysis? approval = null;
+        if (keyword == null && source.Table == DepAdapter.Bill && column == "sAuditFinishEvent")
+        {
+            approval = DepAdapter.InspectApproval(value, units > value.Length);
+            if (approval.Status != "parsed")
+                coverage.Issues.Add($"approval_sql_{approval.Status}");
+            if (approval.Status is "clipped" or "calls_clipped")
+                coverage.Truncated = true;
+        }
+        string? jsonStatus = null;
+        Binding[]? bindings = null;
+        if (keyword == null && column == "json_config")
+        {
+            if (units > value.Length)
+                jsonStatus = "clipped";
+            else
+            {
+                try
+                {
+                    bindings = DyncUiAdapter.ParseBindings(value, labels.GetValueOrDefault("control_name"), 100, out var clipped);
+                    jsonStatus = clipped ? "bindings_clipped" : "parsed";
+                }
+                catch (JsonException)
+                {
+                    jsonStatus = "invalid_json";
+                }
+            }
+            if (jsonStatus != "parsed")
+                coverage.Issues.Add(jsonStatus);
+            if (jsonStatus is "clipped" or "bindings_clipped")
+                coverage.Truncated = true;
+        }
+        var length = Math.Min(value.Length, width);
+        if (length > 0 && char.IsHighSurrogate(value[length - 1]))
+            length--;
+        return new LowCodeEvidence(source.Table, column, source.Key, row.Get("sourceId"), labels,
+            source.Indirect || via != null ? "indirect" : "direct", path, via, via?.Name ?? keyword,
+            int.TryParse(row.Get("matchStart"), out var match) ? match : null,
+            int.Parse(row["snippetStart"]!, CultureInfo.InvariantCulture), units, value[..length], units > length,
+            jsonStatus, bindings, approval);
+    }
+
+    private LowCodeResult Result(string status, string? pageRef, string? keyword, LowCodePage[] pages, int limit)
+    {
+        LimitEvidence(pages);
+        if (keyword == null && pages.Length == 1 && pages[0].Framework == "dyncui")
+            DyncUiAdapter.LinkBindings(pages[0]);
+        var truncated = pages.Length < _pages.Count || _coverage.Any(c => c.Truncated);
+        foreach (var c in _coverage)
+        {
+            var unique = c.Issues.Distinct().ToArray();
+            c.Issues.Clear();
+            c.Issues.AddRange(unique);
+        }
+        return new(status, pageRef, keyword, limit, pages, _coverage, truncated, _menuCandidates);
+    }
+
+    private void LimitEvidence(LowCodePage[] pages)
+    {
+        if (pages.Sum(p => p.Evidence.Count) <= limits.MaxRows)
+            return;
+
+        // Keep each returned page represented, then spread its share across
+        // source tables. A large grid must not crowd out every script/event.
+        var remaining = limits.MaxRows;
+        foreach (var (index, page) in pages.OrderBy(p => p.Evidence.Count).Index())
+        {
+            var evidence = page.Evidence;
+            var take = Math.Min(evidence.Count, remaining / (pages.Length - index));
+            remaining -= take;
+            if (take >= evidence.Count)
+                continue;
+
+            var ordered = evidence.GroupBy(e => e.Table)
+                .SelectMany(group => group.Select((item, rank) => (item, rank)))
+                .OrderBy(e => e.rank).Select(e => e.item).ToArray();
+            foreach (var table in ordered.Skip(take).Select(e => e.Table).Distinct())
+            {
+                var name = $"{page.Framework}:{page.Kind}/{table}";
+                _coverage.Single(c => c.Source == name).Truncated = true;
+            }
+            evidence.Clear();
+            evidence.AddRange(ordered.Take(take));
+        }
+    }
+}

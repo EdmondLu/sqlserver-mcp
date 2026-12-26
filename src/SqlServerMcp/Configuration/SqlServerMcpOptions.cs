@@ -1,4 +1,3 @@
-using System.Text.Json;
 using System.Text.Json.Serialization;
 using SqlServerMcp.Infrastructure;
 
@@ -6,23 +5,13 @@ namespace SqlServerMcp.Configuration;
 
 public sealed class SqlServerMcpOptions
 {
+    [JsonIgnore] public DatabasePolicy? Policy { get; init; }
+    [JsonIgnore] public string ConnectionName { get; init; } = "";
+    [JsonIgnore] public bool IsOffline { get; init; }
+
     public required string Server { get; init; }
 
     public required string Database { get; init; }
-
-    // The alias is used only at the MCP boundary, never in SQL identifiers or Initial Catalog.
-    public string? RoutePrefix { get; init; }
-
-    internal string DatabaseRoute(string database)
-        => RoutePrefix is null ? database : $"{RoutePrefix}:{database}";
-
-    internal string UnwrapRoute(string value)
-    {
-        var normalized = NormalizeIdentifier(value);
-        return RoutePrefix is not null && normalized.StartsWith(RoutePrefix + ":", StringComparison.OrdinalIgnoreCase)
-            ? normalized[(RoutePrefix.Length + 1)..]
-            : value;
-    }
 
     public string[] AllowedDatabases { get; set; } = [];
 
@@ -44,90 +33,10 @@ public sealed class SqlServerMcpOptions
 
     public ResponseOptions Response { get; set; } = new();
 
-    public RuntimeOptions Runtime { get; private set; } = new();
+    public RuntimeOptions Runtime { get; internal set; } = new();
 
     [JsonIgnore]
-    public string ConfigPath { get; private set; } = string.Empty;
-
-    public static SqlServerMcpOptions Load(string configPath)
-    {
-        if (!File.Exists(configPath))
-        {
-            throw new SqlMcpException(
-                ErrorCodes.ConfigNotFound,
-                "SQL Server MCP config file was not found.",
-                configPath,
-                "Create sqlserver_mcp.json or pass --config with an absolute path.");
-        }
-
-        var json = File.ReadAllText(configPath);
-        var options = JsonSerializer.Deserialize<SqlServerMcpOptions>(
-            json,
-            new JsonSerializerOptions
-            {
-                PropertyNameCaseInsensitive = true,
-                ReadCommentHandling = JsonCommentHandling.Skip,
-                AllowTrailingCommas = true
-            });
-
-        if (options is null)
-        {
-            throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Config file is empty or invalid JSON.");
-        }
-
-        options.ConfigPath = Path.GetFullPath(configPath);
-        options.Runtime = options.Runtime.Resolve(Path.GetDirectoryName(options.ConfigPath)!);
-        options.Validate();
-        return options;
-    }
-
-    private void Validate()
-    {
-        if (string.IsNullOrWhiteSpace(Server))
-        {
-            throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Config field 'server' is required.");
-        }
-
-        if (string.IsNullOrWhiteSpace(Database))
-        {
-            throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Config field 'database' is required.");
-        }
-
-        if (string.IsNullOrWhiteSpace(CredentialTarget))
-        {
-            throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Config field 'credentialTarget' is required.");
-        }
-
-        if (!Security.AllowSystemDatabases && SecurityOptions.SystemDatabases.Contains(Database))
-        {
-            throw new SqlMcpException(
-                ErrorCodes.ConfigInvalid,
-                $"Database '{Database}' is blocked by allowSystemDatabases=false.");
-        }
-
-        AllowedDatabases = GetEffectiveAllowedDatabases();
-        if (!Security.AllowSystemDatabases)
-        {
-            var blocked = AllowedDatabases.FirstOrDefault(SecurityOptions.SystemDatabases.Contains);
-            if (blocked is not null)
-            {
-                throw new SqlMcpException(
-                    ErrorCodes.ConfigInvalid,
-                    $"Database '{blocked}' is blocked by allowSystemDatabases=false.");
-            }
-        }
-
-        Limits.Normalize();
-        TextSearch.Normalize();
-        Compare.Normalize();
-        Logging.Normalize();
-        Response ??= new ResponseOptions();
-        Response.Normalize();
-        Deployment.NormalizeAndValidate(
-            string.IsNullOrWhiteSpace(ConfigPath) ? AppContext.BaseDirectory : Path.GetDirectoryName(ConfigPath)!,
-            AllowedDatabases,
-            Security.AllowSystemDatabases);
-    }
+    public string ConfigPath { get; internal set; } = string.Empty;
 
     public string[] GetEffectiveAllowedDatabases()
     {
@@ -545,6 +454,9 @@ public sealed class SecurityOptions
     public bool AllowDmvQueries { get; set; } = true;
 
     public bool AllowServerLevelDmv { get; set; }
+
+    [JsonIgnore] internal string[] LinkedReadServers { get; init; } = [];
+    [JsonIgnore] internal IReadOnlyDictionary<string, DatabasePolicy>? CrossDatabasePolicies { get; init; }
 
     public bool AllowCrossDatabase { get; set; }
 

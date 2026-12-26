@@ -1,0 +1,267 @@
+using SqlServerMcp.Configuration;
+using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Sql;
+
+namespace SqlServerMcp.Tests;
+
+public sealed class DeploymentPermissionTests
+{
+    private static readonly string[] DeploymentPermissions =
+    [
+        "PROCEDURE", "FUNCTION", "VIEW", "TRIGGER", "TYPE",
+        "CREATE TABLE", "ALTER TABLE", "MANAGE INDEX", "DROP INDEX"
+    ];
+
+    private const string CreateProcedure = "CREATE OR ALTER PROCEDURE dbo.SampleProc AS SELECT 1;";
+    private const string CreateIndex = "CREATE INDEX IX_Sample ON dbo.Sample(Id)";
+    private const string AddTableProperty = """
+        EXEC sys.sp_addextendedproperty @name = N'Note', @value = N'Sample',
+            @level0type = N'SCHEMA', @level0name = N'dbo',
+            @level1type = N'TABLE', @level1name = N'Sample',
+            @level2type = N'INDEX', @level2name = N'IX_Sample';
+        """;
+    private const string MixedScript = """
+        CREATE TABLE dbo.Sample (Id int);
+        GO
+        IF OBJECT_ID(N'dbo.Sample', N'U') IS NOT NULL
+        BEGIN
+            ALTER TABLE dbo.Sample ADD Label int NULL;
+            CREATE INDEX IX_Label ON dbo.Sample(Label);
+        END;
+        """;
+
+    [Theory]
+    [InlineData("PROCEDURE", SqlPermission.Procedure, CreateProcedure)]
+    [InlineData("PROCEDURE", SqlPermission.Procedure, "ALTER PROCEDURE dbo.SampleProc AS SELECT 1;")]
+    [InlineData("FUNCTION", SqlPermission.Function, "CREATE OR ALTER FUNCTION dbo.F() RETURNS int AS BEGIN RETURN 1; END;")]
+    [InlineData("FUNCTION", SqlPermission.Function, "ALTER FUNCTION dbo.F() RETURNS int AS BEGIN RETURN 1; END;")]
+    [InlineData("VIEW", SqlPermission.View, "CREATE OR ALTER VIEW dbo.V AS SELECT 1 AS Id;")]
+    [InlineData("VIEW", SqlPermission.View, "ALTER VIEW dbo.V AS SELECT 1 AS Id;")]
+    [InlineData("VIEW", SqlPermission.View, "EXEC sys.sp_refreshview N'dbo.V';")]
+    [InlineData("TRIGGER", SqlPermission.Trigger, "CREATE OR ALTER TRIGGER dbo.Tr ON dbo.Sample AFTER INSERT AS BEGIN SET NOCOUNT ON; END;")]
+    [InlineData("TRIGGER", SqlPermission.Trigger, "ALTER TRIGGER dbo.Tr ON dbo.Sample AFTER INSERT AS BEGIN SET NOCOUNT ON; END;")]
+    [InlineData("TYPE", SqlPermission.TableType, "CREATE TYPE dbo.IdList AS TABLE (Id int);")]
+    [InlineData("CREATE TABLE", SqlPermission.CreateTable, "CREATE TABLE dbo.Sample (Id int);")]
+    [InlineData("ALTER TABLE", SqlPermission.AlterTable, "ALTER TABLE dbo.Sample ADD Label int NULL;")]
+    [InlineData("MANAGE INDEX", SqlPermission.ManageIndex, CreateIndex)]
+    [InlineData("MANAGE INDEX", SqlPermission.ManageIndex, CreateIndex + " WITH (DROP_EXISTING = OFF);")]
+    [InlineData("MANAGE INDEX", SqlPermission.ManageIndex, "ALTER INDEX IX_Sample ON dbo.Sample REBUILD;")]
+    [InlineData("DROP INDEX", SqlPermission.DropIndex, "DROP INDEX IX_Sample ON dbo.Sample;")]
+    public void EachOperationNeedsOnlyItsOwnGrant(string grant, SqlPermission permission, string sql)
+    {
+        var options = Target(grant);
+        Assert.Equal(permission, options.Policy!.Permissions);
+        Assert.True(options.Deployment.IsEnabled);
+        Assert.Equal(options.Database, Assert.Single(options.Deployment.WritableDatabases));
+        var batch = Assert.Single(new DdlDeploymentSqlGuard(options).ValidateAndBuildPlan(sql).Batches);
+        Assert.Single(batch.TouchedTargets);
+
+        // Both legacy switches stay on even when the specific grant is missing.
+        var others = Target(DeploymentPermissions.Where(name => name != grant).ToArray());
+        Assert.True(others.Deployment.IsEnabled);
+        Assert.True(others.Deployment.AllowAdditiveTableDdl);
+        AssertMissing(others, sql, grant);
+    }
+
+    [Theory]
+    [InlineData("PROCEDURE", "AS SELECT 1;")]
+    [InlineData("FUNCTION", "() RETURNS int AS BEGIN RETURN 1; END;")]
+    [InlineData("VIEW", "AS SELECT 1 AS Id;")]
+    [InlineData("TRIGGER", "ON dbo.Sample AFTER INSERT AS BEGIN SET NOCOUNT ON; END;")]
+    [InlineData("TYPE", "AS TABLE (Id int);")]
+    public void DropRequiresAnAuthorizedRecreationOfTheSameObject(string kind, string definition)
+    {
+        var drop = $"DROP {kind} IF EXISTS dbo.Subject;";
+        var create = $"CREATE {kind} dbo.Subject {definition}";
+        var script = $"{drop}\nGO\n{create}";
+        var options = Target(kind);
+        var plan = new DdlDeploymentSqlGuard(options).ValidateAndBuildPlan(script);
+
+        Assert.Equal(2, plan.Batches.Length);
+        var target = Assert.Single(plan.Batches[0].TouchedTargets);
+        Assert.Equal(target, Assert.Single(plan.Batches[1].TouchedTargets));
+        Assert.Equal(target, Assert.Single(plan.ModulesToSnapshot.Concat(plan.TableTypesToSnapshot)));
+
+        var unrelated = Target("CREATE TABLE");
+        AssertMissing(unrelated, create, kind);
+        AssertMissing(unrelated, script, kind);
+        AssertUnpaired(options, drop);
+        AssertUnpaired(options, $"{drop}\nGO\nCREATE {kind} dbo.OtherSubject {definition}");
+        AssertUnpaired(options, $"{create}\nGO\n{drop}");
+    }
+
+    [Fact]
+    public void SameNameWithDifferentKindDoesNotPairWithDrop()
+    {
+        const string sql = """
+            DROP PROCEDURE IF EXISTS dbo.Subject;
+            GO
+            CREATE VIEW dbo.Subject AS SELECT 1 AS Id;
+            """;
+        AssertUnpaired(Target("PROCEDURE", "VIEW"), sql);
+    }
+
+    [Theory]
+    [InlineData("ALTER TABLE", "TRIGGER", "ALTER TABLE dbo.Sample ENABLE TRIGGER Tr;")]
+    [InlineData("ALTER TABLE", "TRIGGER", "ALTER TABLE dbo.Sample DISABLE TRIGGER Tr;")]
+    [InlineData("MANAGE INDEX", "DROP INDEX", CreateIndex + " WITH (DROP_EXISTING = ON);")]
+    [InlineData("MANAGE INDEX", "DROP INDEX", CreateIndex + " WITH DROP_EXISTING;")]
+    [InlineData("MANAGE INDEX", "DROP INDEX", "ALTER INDEX IX_Sample ON dbo.Sample DISABLE;")]
+    [InlineData("MANAGE INDEX", "DROP INDEX", "ALTER INDEX ALL ON dbo.Sample DISABLE;")]
+    [InlineData("ALTER TABLE", "MANAGE INDEX", AddTableProperty)]
+    [InlineData("ALTER TABLE", "TRIGGER",
+        "EXEC sys.sp_dropextendedproperty N'Note', N'SCHEMA', N'dbo', N'TABLE', N'Sample', N'TRIGGER', N'Tr';")]
+    public void CompoundOperationsRequireBothGrants(string first, string second, string sql)
+    {
+        var guard = new DdlDeploymentSqlGuard(Target(first, second));
+        Assert.Single(guard.ValidateAndBuildPlan(sql).Batches);
+        AssertMissing(Target(first), sql, second);
+        AssertMissing(Target(second), sql, first);
+    }
+
+    [Fact]
+    public void ConditionalStatementsInLaterBatchesAreCheckedIndividually()
+    {
+        var guard = new DdlDeploymentSqlGuard(Target("CREATE TABLE", "ALTER TABLE", "MANAGE INDEX"));
+        var plan = guard.ValidateAndBuildPlan(MixedScript);
+        Assert.Equal(2, plan.Batches.Length);
+        Assert.Equal(2, plan.Batches[1].StatementKinds.Length);
+
+        AssertMissing(Target("CREATE TABLE", "MANAGE INDEX"), MixedScript, "ALTER TABLE", line: 5);
+        AssertMissing(Target("CREATE TABLE", "ALTER TABLE"), MixedScript, "MANAGE INDEX", line: 6);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MissingGrantInLastStatementRejectsEntireScriptBeforeCredentials(bool dryRun)
+    {
+        var options = Target("CREATE TABLE", "ALTER TABLE");
+        var reader = new RejectingReader();
+        var service = new SqlBackend(options, reader).Metadata;
+
+        var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
+            service.DeployTsqlScriptAsync(options.Database, null, MixedScript, dryRun, default));
+
+        Assert.Equal(0, reader.Attempts);
+        Assert.Equal(ErrorCodes.DeploymentGuardRejected, error.ErrorCode);
+        Assert.Contains("MANAGE INDEX", error.Detail);
+        Assert.Equal(6, error.LineNumber);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DataPermissionsDoNotEnableDeploymentOrPreview(bool dryRun)
+    {
+        var options = Target("INSERT", "UPDATE", "DELETE", "EXECUTE");
+        Assert.True(options.Policy!.AllowsProcedure("dbo", "SampleProc"));
+        Assert.False(options.Policy.HasAnyDeployment);
+        Assert.False(options.Deployment.IsEnabled);
+        Assert.Empty(options.Deployment.WritableDatabases);
+        AssertMissing(options, CreateProcedure, "PROCEDURE");
+
+        var reader = new RejectingReader();
+        var service = new SqlBackend(options, reader).Metadata;
+        var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
+            service.DeployTsqlScriptAsync(options.Database, null, CreateProcedure, dryRun, default));
+
+        Assert.Equal(0, reader.Attempts);
+        Assert.Equal(ErrorCodes.DeploymentNotAllowed, error.ErrorCode);
+    }
+
+    [Fact]
+    public async Task DeploymentAllowsModuleBodiesButGrantsNoDirectDataOperations()
+    {
+        var options = Target(DeploymentPermissions);
+        Assert.True(options.Deployment.IsEnabled);
+        Assert.False(options.Policy!.AllowsProcedure("dbo", "SampleProc"));
+        var reader = new RejectingReader();
+        var service = new SqlBackend(options, reader).Metadata;
+        var guard = new DdlDeploymentSqlGuard(options);
+        string[] writes =
+        [
+            "INSERT INTO dbo.Sample (Id) VALUES (1);",
+            "UPDATE dbo.Sample SET Id = 2 WHERE Id = 1;",
+            "DELETE FROM dbo.Sample WHERE Id = 2;"
+        ];
+        var body = string.Join("\n", writes);
+        Assert.Single(guard.ValidateAndBuildPlan($"CREATE PROCEDURE dbo.SampleProc AS BEGIN\n{body}\nEND;").Batches);
+
+        foreach (var sql in writes)
+        {
+            var error = await Assert.ThrowsAsync<SqlMcpException>(() => service.ExecuteDmlAsync(sql, false, default));
+            Assert.Equal(ErrorCodes.SqlGuardRejected, error.ErrorCode);
+        }
+        var call = await Assert.ThrowsAsync<SqlMcpException>(() =>
+            service.ExecuteProcedureAsync("dbo.SampleProc", null, false, default));
+        Assert.Equal(ErrorCodes.SqlGuardRejected, call.ErrorCode);
+        Assert.Equal(0, reader.Attempts);
+    }
+
+    [Theory]
+    [InlineData("INSERT INTO dbo.Sample (Id) VALUES (1);")]
+    [InlineData("UPDATE dbo.Sample SET Id = 2 WHERE Id = 1;")]
+    [InlineData("DELETE FROM dbo.Sample WHERE Id = 2;")]
+    [InlineData("EXEC dbo.SampleProc;")]
+    [InlineData("TRUNCATE TABLE dbo.Sample;")]
+    [InlineData("DROP TABLE dbo.Sample;")]
+    [InlineData("ALTER TABLE dbo.Sample DROP COLUMN Id;")]
+    public void EvenCombinedGrantsDoNotExpandTheDeploymentLanguage(string sql)
+    {
+        var options = Target([.. DeploymentPermissions, "INSERT", "UPDATE", "DELETE", "EXECUTE"]);
+        AssertRejected(options, sql);
+    }
+
+    private static SqlServerMcpOptions Target(params string[] permissions)
+    {
+        var config = new V4Config
+        {
+            ConfigVersion = 1,
+            Profiles = new()
+            {
+                ["custom"] = new() { Permissions = permissions, AllowedProcedures = ["dbo.SampleProc"] }
+            },
+            Connections = new()
+            {
+                ["sample"] = new()
+                {
+                    Server = "sample.invalid",
+                    CredentialId = "unused",
+                    Databases = new() { ["SampleDb"] = new() { Profile = "custom" } }
+                }
+            }
+        };
+
+        return Assert.Single(config.Targets(Path.Combine(Path.GetTempPath(), "deployment-permissions.json")));
+    }
+
+    private static SqlMcpException AssertRejected(SqlServerMcpOptions options, string sql)
+    {
+        var guard = new DdlDeploymentSqlGuard(options);
+        var error = Assert.Throws<SqlMcpException>(() => guard.ValidateAndBuildPlan(sql));
+        Assert.Equal(ErrorCodes.DeploymentGuardRejected, error.ErrorCode);
+        return error;
+    }
+
+    private static void AssertMissing(SqlServerMcpOptions options, string sql, string grant, int line = 1)
+    {
+        var error = AssertRejected(options, sql);
+        Assert.Equal(line, error.LineNumber);
+        Assert.Contains(grant, error.Detail);
+    }
+
+    private static void AssertUnpaired(SqlServerMcpOptions options, string sql)
+        => Assert.Contains("Unpaired DROP", AssertRejected(options, sql).Detail);
+
+    private sealed class RejectingReader : IWindowsCredentialReader
+    {
+        public int Attempts { get; private set; }
+
+        public WindowsCredential ReadGenericCredential(string target)
+        {
+            Attempts++;
+            throw new InvalidOperationException("Authorization must finish before credential lookup.");
+        }
+    }
+}

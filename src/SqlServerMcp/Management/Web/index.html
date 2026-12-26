@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <title>本地管理 · SQL Server MCP</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <noscript>请启用 JavaScript 后重新打开本机管理链接。</noscript>
+  <div id="app" hidden>
+    <aside>
+      <div class="brand">
+        <svg viewBox="0 0 40 40" width="38" height="38" fill="none" aria-hidden="true">
+          <rect width="40" height="40" rx="11" fill="currentColor"/>
+          <g stroke="white" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round">
+            <ellipse cx="18" cy="12" rx="10" ry="4"/>
+            <path d="M8 12v15c0 2.2 4.5 4 10 4m10-19v5M8 19.5c0 2.2 4.5 4 10 4h1"/>
+            <path d="m23 22 4 4-4 4m6 0h4"/>
+          </g>
+        </svg>
+        <div>SQL Server MCP<small>本地管理</small></div>
+      </div>
+      <nav aria-label="配置管理"></nav>
+      <div class="aside-bottom">
+        <div class="activation">
+          <strong>配置生效方式</strong>
+          <p id="activation"></p>
+        </div>
+        <div id="theme" role="group" aria-label="外观"></div>
+      </div>
+    </aside>
+    <main>
+      <header>
+        <div id="path"></div>
+        <div id="actions" class="actions"></div>
+      </header>
+      <div class="content">
+        <div id="feedback" aria-live="polite"></div>
+        <div id="conflict"></div>
+        <div id="page"></div>
+      </div>
+    </main>
+  </div>
+  <div id="startup" role="status"><p>正在读取本机配置…</p></div>
+  <div id="progress" role="status" hidden></div>
+  <dialog aria-labelledby="dialog-title"></dialog>
+</body>
+</html>

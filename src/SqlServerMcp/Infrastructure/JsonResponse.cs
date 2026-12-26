@@ -157,13 +157,19 @@ public static class JsonResponse
     {
         var node = JsonSerializer.SerializeToNode(result, Options);
         var payload = node as JsonObject ?? new JsonObject { ["result"] = node };
+        if (options.IsOffline)
+        {
+            RedactErrorStrings(payload, insideErrorField: false);
+            return payload;
+        }
         var actualDatabase = string.IsNullOrWhiteSpace(database) ? options.Database : database;
         payload["connectionContext"] = JsonSerializer.SerializeToNode(
             new
             {
+                connection = options.ConnectionName,
+                profile = options.Policy?.ProfileId,
                 server = options.Server,
                 database = actualDatabase,
-                databaseRoute = options.DatabaseRoute(actualDatabase),
                 // ApplicationIntent is a driver routing hint, independent of MCP authorization.
                 readOnly = readOnlyOverride ?? true,
                 applicationIntent = readOnlyOverride == false ? "ReadWrite" : options.Connection.ApplicationIntent,

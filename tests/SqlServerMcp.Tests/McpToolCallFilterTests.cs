@@ -262,7 +262,7 @@ public sealed class McpToolCallFilterTests
         services.AddSingleton<ILogger>(new LoggerConfiguration().CreateLogger());
 
         var mcpBuilder = services.AddMcpServer().ConfigureToolCallFilter();
-        SqlServerDeploymentTools.ConfigureServerTools(mcpBuilder, options);
+        ToolRegistrationTests.RegisterTestMethods(mcpBuilder, options);
 
         var provider = services.BuildServiceProvider();
         var tools = provider.GetServices<McpServerTool>().ToDictionary(t => t.ProtocolTool.Name);

@@ -1,0 +1,89 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using SqlServerMcp.Configuration;
+using SqlServerMcp.Infrastructure;
+
+namespace SqlServerMcp.Management;
+
+/// <summary>Single file, optimistic revisions, and a cross-process lock for administrative writes.</summary>
+internal sealed class ConfigStore(string path)
+{
+    public string FilePath { get; } = Path.GetFullPath(path);
+    public string VaultPath => FilePath + ".vault";
+    internal const int MaxBytes = 4 * 1024 * 1024;
+
+    public (V4Config Config, string Revision) Read(bool allowMissing = false)
+    {
+        var bytes = ReadBytes(allowMissing);
+        return bytes is null ? (V4Config.Empty(), "new") : (V4Config.Parse(bytes), Revision(bytes));
+    }
+
+    public static string Revision(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
+
+    // Hot permission revocations must be seen even when a writer preserves length and mtime.
+    public byte[]? ReadBytes(bool allowMissing = false)
+    {
+        try
+        {
+            using var input = new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            if (input.Length > MaxBytes) throw V4Config.Invalid("Configuration is too large.");
+            var bytes = new byte[(int)input.Length];
+            input.ReadExactly(bytes);
+            if (input.ReadByte() != -1) throw V4Config.Invalid("The configuration changed while reading.");
+            return bytes;
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+        {
+            if (allowMissing) return null;
+            throw new SqlMcpException(ErrorCodes.ConfigNotFound, "No configuration. Run manage to create one.");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            throw V4Config.Invalid("Cannot read the configuration. Check access and retry.");
+        }
+    }
+
+    public void Exclusive(Action action)
+    {
+        try
+        {
+            var directory = Path.GetDirectoryName(FilePath)!;
+            if (OperatingSystem.IsWindows()) Directory.CreateDirectory(directory);
+            else Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            using var gate = new FileStream(FilePath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            action();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            throw V4Config.Invalid("Configuration is busy or not writable. Refresh and retry.");
+        }
+    }
+
+    public void Save(V4Config config, string revision)
+    {
+        config.Validate();
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(config, V4Config.JsonOptions);
+        if (bytes.Length > MaxBytes) throw V4Config.Invalid("Configuration is too large.");
+        Exclusive(() =>
+        {
+            if (Read(allowMissing: true).Revision != revision)
+                throw V4Config.Invalid("Configuration changed since it was opened. Refresh before saving.");
+            var temporary = FilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
+            if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            try
+            {
+                using (var output = new FileStream(temporary, options))
+                {
+                    output.Write(bytes);
+                    output.Flush(flushToDisk: true);
+                }
+                File.Move(temporary, FilePath, overwrite: true);
+            }
+            finally
+            {
+                File.Delete(temporary);
+            }
+        });
+    }
+}

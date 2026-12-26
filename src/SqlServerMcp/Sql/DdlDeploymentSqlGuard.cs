@@ -263,6 +263,38 @@ public sealed class DdlDeploymentSqlGuard
             hasExplicitQuotedIdentifierOn);
     }
 
+    // Deployment syntax and database permissions are separate checks. Never descend
+    // into a module body to infer authority to call it. IF children re-enter this check.
+    private bool Authorized(TSqlStatement statement, SqlPermission required, List<GuardRejection> rejections)
+    {
+        if (_options.Policy is not { } policy || policy.Has(required)) return true;
+        var missing = DatabasePolicy.Names.Where(pair => (pair.Value & required) != 0 && !policy.Has(pair.Value))
+            .Select(pair => pair.Key);
+        rejections.Add(new GuardRejection(statement.StartLine, statement.StartColumn,
+            $"Deployment profile lacks {string.Join(", ", missing)}."));
+        return false;
+    }
+
+    private static SqlPermission RequiredOperation(TSqlStatement statement) => statement switch
+    {
+        ProcedureStatementBody or DropProcedureStatement => SqlPermission.Procedure,
+        FunctionStatementBody or DropFunctionStatement => SqlPermission.Function,
+        ViewStatementBody or DropViewStatement => SqlPermission.View,
+        TriggerStatementBody or DropTriggerStatement => SqlPermission.Trigger,
+        CreateTypeTableStatement or DropTypeStatement => SqlPermission.TableType,
+        CreateTableStatement => SqlPermission.CreateTable,
+        AlterTableTriggerModificationStatement => SqlPermission.AlterTable | SqlPermission.Trigger,
+        AlterTableStatement => SqlPermission.AlterTable,
+        DropIndexStatement => SqlPermission.DropIndex,
+        AlterIndexStatement { AlterIndexType: AlterIndexType.Disable } => SqlPermission.ManageIndex | SqlPermission.DropIndex,
+        CreateIndexStatement create when create.IndexOptions.OfType<IndexStateOption>().Any(option =>
+            option.OptionKind == IndexOptionKind.DropExisting && option.OptionState == OptionState.On)
+            => SqlPermission.ManageIndex | SqlPermission.DropIndex,
+        CreateIndexStatement or AlterIndexStatement => SqlPermission.ManageIndex,
+        // SET, conditional guards and the allowed metadata procedures are checked below.
+        _ => SqlPermission.None
+    };
+
     private void ValidateTopLevelStatement(
         TSqlStatement statement,
         bool insideConditionalIf,
@@ -280,6 +312,7 @@ public sealed class DdlDeploymentSqlGuard
         ref bool hasExplicitQuotedIdentifierOn,
         List<GuardRejection> rejections)
     {
+        if (!Authorized(statement, RequiredOperation(statement), rejections)) return;
         switch (statement)
         {
             case PredicateSetStatement setStmt when !insideConditionalIf:
@@ -1013,6 +1046,7 @@ public sealed class DdlDeploymentSqlGuard
                 return;
             }
 
+            if (!Authorized(statement, SqlPermission.View, rejections)) return;
             var viewTarget = new DdlTargetIdentity(DdlTargetKind.View, parsedView.Value.Schema, parsedView.Value.Name);
             batchStatementKinds.Add("EXEC sp_refreshview");
             batchTargets.Add(viewTarget);
@@ -1022,6 +1056,41 @@ public sealed class DdlDeploymentSqlGuard
 
         if (AllowedExtendedPropertyProcs.Contains(procBaseName))
         {
+            if (_options.Policy != null)
+            {
+                string? Literal(string name, int positional)
+                {
+                    var arg = procRef.Parameters.FirstOrDefault(v =>
+                        string.Equals(v.Variable?.Name, name, StringComparison.OrdinalIgnoreCase));
+                    if (arg == null && procRef.Parameters.Count > positional && procRef.Parameters[positional].Variable == null)
+                        arg = procRef.Parameters[positional];
+                    return (arg?.ParameterValue as StringLiteral)?.Value;
+                }
+
+                var offset = procBaseName.Equals("sp_dropextendedproperty", StringComparison.OrdinalIgnoreCase) ? 1 : 2;
+                var schema = Literal("@level0name", offset + 1);
+                var objectType = Literal("@level1type", offset + 2)?.ToUpperInvariant();
+                var objectName = Literal("@level1name", offset + 3);
+                var kind = objectType switch
+                {
+                    "TABLE" => SqlPermission.AlterTable, "VIEW" => SqlPermission.View,
+                    "PROCEDURE" => SqlPermission.Procedure, "FUNCTION" => SqlPermission.Function,
+                    "TYPE" => SqlPermission.TableType, _ => SqlPermission.None
+                };
+                if (kind == SqlPermission.None || string.IsNullOrWhiteSpace(objectName) ||
+                    !string.Equals(Literal("@level0type", offset), "SCHEMA", StringComparison.OrdinalIgnoreCase) ||
+                    schema == null || !IsPermittedSchema(schema))
+                {
+                    rejections.Add(new GuardRejection(statement.StartLine, statement.StartColumn,
+                        "Extended properties require an explicitly permitted schema and object."));
+                    return;
+                }
+                kind |= Literal("@level2type", offset + 4)?.ToUpperInvariant() switch
+                {
+                    "TRIGGER" => SqlPermission.Trigger, "INDEX" => SqlPermission.ManageIndex, _ => SqlPermission.None
+                };
+                if (!Authorized(statement, kind, rejections)) return;
+            }
             ValidateExtendedPropertySchemaParameter(procRef.Parameters, statement, rejections);
             batchStatementKinds.Add($"EXEC {procBaseName}");
             return;
@@ -1188,6 +1257,9 @@ public sealed class DdlDeploymentSqlGuard
         }
     }
 
+    private bool IsPermittedSchema(string schema) =>
+        _options.Policy?.AllowedSchemas.Contains(schema, StringComparer.Ordinal) ?? _options.Deployment.IsSchemaAllowed(schema);
+
     private DdlTargetIdentity? ResolveTargetObject(
         SchemaObjectName? name,
         DdlTargetKind kind,
@@ -1211,6 +1283,13 @@ public sealed class DdlDeploymentSqlGuard
             return null;
         }
 
+        // The login's default schema may differ from the configured schema.
+        if (_options.Policy != null && string.IsNullOrWhiteSpace(name.SchemaIdentifier?.Value))
+        {
+            rejections.Add(new GuardRejection(node.StartLine, node.StartColumn,
+                "Use an explicit schema.object deployment target."));
+            return null;
+        }
         var baseName = name.BaseIdentifier.Value;
         if (baseName.StartsWith("#", StringComparison.Ordinal))
         {
@@ -1224,7 +1303,7 @@ public sealed class DdlDeploymentSqlGuard
         var schema = string.IsNullOrWhiteSpace(name.SchemaIdentifier?.Value)
             ? defaultSchema
             : name.SchemaIdentifier!.Value;
-        if (!_options.Deployment.IsSchemaAllowed(schema))
+        if (!IsPermittedSchema(schema))
         {
             rejections.Add(new GuardRejection(
                 name.StartLine,
@@ -1246,7 +1325,7 @@ public sealed class DdlDeploymentSqlGuard
             .Split('.', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Select(SqlServerMcpOptions.NormalizeIdentifier)
             .ToArray();
-        if (parts.Length is 0 or > 2)
+        if (parts.Length is 0 or > 2 || (_options.Policy != null && parts.Length != 2))
         {
             rejections.Add(new GuardRejection(
                 node.StartLine,
@@ -1257,7 +1336,7 @@ public sealed class DdlDeploymentSqlGuard
 
         var schema = parts.Length == 2 ? parts[0] : defaultSchema;
         var name = parts[^1];
-        if (!_options.Deployment.IsSchemaAllowed(schema))
+        if (!IsPermittedSchema(schema))
         {
             rejections.Add(new GuardRejection(
                 node.StartLine,

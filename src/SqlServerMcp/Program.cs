@@ -2,80 +2,65 @@ using System.Text;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using ModelContextProtocol.Server;
 using Serilog;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Management;
 using SqlServerMcp.Tools;
 
 Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
-
-var configPath = CommandLineOptions.GetConfigPath(args);
-SqlServerMcpOptions options;
-SqlServerRouter router;
-
 try
 {
-    options = SqlServerMcpOptions.Load(configPath);
-    var readOnly = CommandLineOptions.GetReadOnlyConfigPaths(args).Select(SqlServerMcpOptions.Load);
-    router = new SqlServerRouter(options, readOnly, PlatformCredentialReader.Create());
-}
-catch (Exception ex)
-{
-    Console.Error.WriteLine($"CONFIG_INVALID: {ex.Message}");
-    return 2;
-}
+    var path = CommandLineOptions.GetConfigPath(args);
+    if (args.FirstOrDefault() is "manage" or "cred")
+    {
+        using var lifetime = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; lifetime.Cancel(); };
+        return await LocalCommands.RunAsync(args, path, lifetime.Token);
+    }
 
-Directory.CreateDirectory(options.Runtime.LogDirectory);
-Directory.CreateDirectory(options.Runtime.CacheDirectory);
-Directory.CreateDirectory(options.Runtime.TempDirectory);
-if (options.Deployment.IsEnabled && !string.IsNullOrWhiteSpace(options.Deployment.ResolvedBackupDirectory))
-{
-    Directory.CreateDirectory(options.Deployment.ResolvedBackupDirectory);
-}
+    if (args is not ([] or ["--config", _]))
+        throw V4Config.Invalid("Use --config <v4.json>, manage, or cred. Multiple v3 backends are no longer accepted.");
 
-Log.Logger = new LoggerConfiguration()
-    .MinimumLevel.Information()
-    .Enrich.FromLogContext()
-    .WriteTo.File(
-        Path.Combine(options.Runtime.LogDirectory, "sqlserver_mcp-.log"),
-        rollingInterval: RollingInterval.Day,
-        fileSizeLimitBytes: options.Logging.MaxFileSizeMb * 1024L * 1024L,
-        retainedFileCountLimit: options.Logging.MaxRetainedFiles,
-        rollOnFileSizeLimit: true,
-        shared: true,
-        outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level:u3}] {Message:lj} {Properties:j}{NewLine}{Exception}")
-    .CreateLogger();
+    var runtime = new RuntimeCatalog(new ConfigStore(path));
+    var catalog = runtime.Snapshot();
+    var logDirectory = Path.Combine(Path.GetDirectoryName(path)!, "logs");
+    Directory.CreateDirectory(logDirectory);
+    var logging = catalog.Config.Logging;
+    Log.Logger = new LoggerConfiguration()
+        .MinimumLevel.Information()
+        .WriteTo.File(Path.Combine(logDirectory, "sqlserver_mcp-.log"),
+            rollingInterval: RollingInterval.Day, fileSizeLimitBytes: logging.MaxFileSizeMb * 1024L * 1024L,
+            retainedFileCountLimit: logging.MaxRetainedFiles, rollOnFileSizeLimit: true, shared: true,
+            outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level:u3}] {Message:lj} {Properties:j}{NewLine}")
+        .CreateLogger();
+    Log.Information("v4 non-read-only targets: {@Targets}", catalog.WritableTargets());
 
-try
-{
     var builder = McpHost.CreateBuilder(args);
-
-    // stdout is reserved for MCP stdio protocol. All app logs go to files.
     builder.Logging.ClearProviders();
     builder.Services.AddSerilog(Log.Logger, dispose: true);
-
-    builder.Services.AddSingleton(router);
+    builder.Services.AddSingleton<Serilog.ILogger>(Log.Logger);
+    builder.Services.AddSingleton(runtime);
     builder.Services.AddScoped<SqlRequestRoute>();
     builder.Services.AddScoped(sp => sp.GetRequiredService<SqlRequestRoute>().Service);
-
-    var mcpBuilder = builder.Services
-        .AddMcpServer(o =>
-        {
-            o.ScopeRequests = true;
-            o.ServerInstructions = router.Instructions;
-        })
-        .WithStdioServerTransport()
-        .ConfigureToolCallFilter();
-    SqlServerDeploymentTools.ConfigureServerTools(mcpBuilder, options);
-
+    var mcp = builder.Services.AddMcpServer(options =>
+    {
+        options.ScopeRequests = true;
+        options.ServerInstructions = McpHost.ServerInstructions +
+            " Use list_connections to discover targets. Supply connection and database explicitly. No default or automatic fallback.";
+    }).WithStdioServerTransport().ConfigureToolCallFilter();
+    V4Tools.Register(mcp, catalog);
     await builder.Build().RunAsync();
     return 0;
 }
+catch (SqlMcpException ex)
+{
+    Console.Error.WriteLine($"{ex.ErrorCode}: {ex.Message}");
+    return 2;
+}
 catch (Exception ex)
 {
-    Log.Fatal(ex, "SQL Server MCP terminated unexpectedly");
-    Console.Error.WriteLine($"UNKNOWN_ERROR: {ex.Message}");
+    Console.Error.WriteLine($"Startup failed ({ex.GetType().Name}). Check configuration and local file permissions.");
     return 1;
 }
 finally

@@ -197,7 +197,7 @@ public sealed class AuditGapRegressionTests
                     provider,
                     tools["batch_metadata"],
                     "batch_metadata",
-                    """{"requests":[{"operation":"describe_table","name":"Orders","schema":null,"database":null}],"database":null}"""),
+                    """{"requests":[{"operation":"describe_table","name":"Orders","schema":null,"columns":null}],"database":null}"""),
                 CancellationToken.None);
             Assert.False(nestedNullResult.IsError);
             using (var doc = ParseContent(nestedNullResult))
@@ -445,14 +445,14 @@ public sealed class AuditGapRegressionTests
         singleDbGuard.ValidateReadonlyQuery("SELECT dbo.Orders.XmlCol.value('(/Root/@id)[1]', 'int') FROM dbo.Orders;");
         singleDbGuard.ValidateReadonlyQuery("SELECT XmlCol.query('/Root/Item'), XmlCol.exist('/Root/Item') FROM dbo.Orders;");
 
-        // Multi-DB instance with allowCrossDatabase=true allows same-instance non-system DBs (e.g. sibling DW databases),
+        // Multi-DB instance with allowCrossDatabase=true allows only listed same-instance databases,
         // while blocking system DBs and 4-part linked-server names.
         var multiDbGuard = new ReadonlySqlGuard(CreateOptions(database: "MainDb", allowedDatabases: ["MainDb", "AltDb"], allowCrossDatabase: true));
         multiDbGuard.ValidateReadonlyQuery("SELECT * FROM AltDb.dbo.Orders;");
         multiDbGuard.ValidateReadonlyQuery("SELECT * FROM AltDb..Orders;");
         multiDbGuard.ValidateReadonlyQuery("SELECT AltDb.dbo.ufn_Calc(1);");
-        multiDbGuard.ValidateReadonlyQuery("SELECT * FROM AnalyticsDb.dbo.dw_snapshot_orders;");
-        multiDbGuard.ValidateReadonlyQuery("SELECT AnalyticsDb.dbo.ufn_Calc(1);");
+        Assert.Throws<SqlMcpException>(() => multiDbGuard.ValidateReadonlyQuery("SELECT * FROM AnalyticsDb.dbo.dw_snapshot_orders;"));
+        Assert.Throws<SqlMcpException>(() => multiDbGuard.ValidateReadonlyQuery("SELECT AnalyticsDb.dbo.ufn_Calc(1);"));
 
         foreach (var blockedMultiSql in new[]
         {
@@ -1148,7 +1148,7 @@ public sealed class AuditGapRegressionTests
         services.AddSingleton<ILogger>(new LoggerConfiguration().CreateLogger());
 
         var mcpBuilder = services.AddMcpServer().ConfigureToolCallFilter();
-        SqlServerDeploymentTools.ConfigureServerTools(mcpBuilder, options);
+        ToolRegistrationTests.RegisterTestMethods(mcpBuilder, options);
 
         var provider = services.BuildServiceProvider();
         var tools = provider.GetServices<McpServerTool>().ToDictionary(t => t.ProtocolTool.Name);

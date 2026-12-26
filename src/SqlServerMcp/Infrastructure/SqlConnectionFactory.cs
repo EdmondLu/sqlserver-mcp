@@ -67,9 +67,30 @@ public sealed class SqlConnectionFactory
         }
     }
 
+    private string AppName(bool write)
+    {
+        var prefix = _options.Policy is null ? "Codex SqlServerMcp" : $"SqlServerMcp:{_options.ConnectionName}";
+        return write ? prefix + " Deploy" : prefix;
+    }
+
+    internal async Task<SqlConnection> OpenDataConnectionAsync(SqlPermission required, CancellationToken cancellationToken)
+    {
+        if (_options.Policy is not { } policy || (required & DatabasePolicy.DataMask) == 0 ||
+            (required & ~(DatabasePolicy.DataMask | SqlPermission.Select)) != 0 || !policy.Has(required) ||
+            CurrentDatabase != _options.Database)
+            throw new SqlMcpException(ErrorCodes.SqlGuardRejected, "Data operation is not allowed by this profile.");
+        var cs = await BuildWriteStringAsync(_options.Database, cancellationToken);
+        return await OpenWriteAsync(cs, cancellationToken);
+    }
+
     public async Task<SqlConnection> OpenReadWriteConnectionAsync(string writableDatabase, CancellationToken cancellationToken)
     {
         var connectionString = await GetReadWriteConnectionStringAsync(writableDatabase, cancellationToken);
+        return await OpenWriteAsync(connectionString, cancellationToken);
+    }
+
+    private static async Task<SqlConnection> OpenWriteAsync(string connectionString, CancellationToken cancellationToken)
+    {
         var connection = new SqlConnection(connectionString);
 
         try
@@ -130,7 +151,7 @@ public sealed class SqlConnectionFactory
                 Encrypt = _options.Connection.Encrypt,
                 TrustServerCertificate = _options.Connection.TrustServerCertificate,
                 Pooling = true,
-                ApplicationName = "Codex SqlServerMcp"
+                ApplicationName = AppName(write: false)
             };
 
             if (string.Equals(_options.Connection.ApplicationIntent, "ReadOnly", StringComparison.OrdinalIgnoreCase))
@@ -150,7 +171,11 @@ public sealed class SqlConnectionFactory
 
     public async Task<string> GetReadWriteConnectionStringAsync(string writableDatabase, CancellationToken cancellationToken)
     {
-        var targetDatabase = _options.ResolveWritableDatabase(writableDatabase);
+        return await BuildWriteStringAsync(_options.ResolveWritableDatabase(writableDatabase), cancellationToken);
+    }
+
+    private async Task<string> BuildWriteStringAsync(string targetDatabase, CancellationToken cancellationToken)
+    {
         if (_cachedReadWriteConnectionStrings.TryGetValue(targetDatabase, out var cachedConnectionString))
         {
             return cachedConnectionString;
@@ -185,7 +210,7 @@ public sealed class SqlConnectionFactory
                 TrustServerCertificate = _options.Connection.TrustServerCertificate,
                 ApplicationIntent = ApplicationIntent.ReadWrite,
                 Pooling = true,
-                ApplicationName = "Codex SqlServerMcp Deploy"
+                ApplicationName = AppName(write: true)
             };
 
             var built = builder.ConnectionString;

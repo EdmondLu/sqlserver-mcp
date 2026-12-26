@@ -1,0 +1,335 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Http;
+using SqlServerMcp.Configuration;
+using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Management;
+
+namespace SqlServerMcp.Tests;
+
+public sealed class LocalManagementWebTests
+{
+    private const int Port = 32123;
+    private const string Host = "127.0.0.1:32123";
+    private const string Origin = "http://" + Host;
+    private const string Credentials = """{"id":"sample","userName":"sample-user","password":"  synthetic-value  "}""";
+
+    private sealed class Clock : TimeProvider
+    {
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public long Ticks { get; set; }
+        public override long GetTimestamp() => Ticks;
+    }
+
+    private readonly Clock _clock = new();
+    private readonly LocalManagementStub _stub = new();
+    private readonly LocalSession _session;
+    private readonly LocalWebApi _api;
+    private string? _cookie;
+    private string? _csrf;
+
+    public LocalManagementWebTests()
+    {
+        _session = new LocalSession(_clock);
+        _api = new LocalWebApi(_stub.Actions, _session, _clock);
+    }
+
+    private async Task<HttpResponse> SendAsync(string path, string? body = null,
+        Action<DefaultHttpContext>? change = null, LocalWebApi? api = null)
+    {
+        var context = new DefaultHttpContext();
+        context.Connection.LocalIpAddress = IPAddress.Loopback;
+        context.Connection.RemoteIpAddress = IPAddress.Loopback;
+        context.Connection.LocalPort = Port;
+        var request = context.Request;
+        request.Scheme = "http";
+        request.Headers.Host = Host;
+        request.Path = path;
+        request.Method = body is null ? "GET" : "POST";
+        request.Headers["Sec-Fetch-Site"] = "same-origin";
+        if (_cookie is not null)
+        {
+            request.Headers.Cookie = _cookie;
+        }
+        if (body is not null)
+        {
+            request.Headers.Origin = Origin;
+            if (_csrf is not null)
+            {
+                request.Headers["X-CSRF-Token"] = _csrf;
+            }
+            request.ContentType = "application/json; charset=utf-8";
+            request.Body = new MemoryStream(Encoding.UTF8.GetBytes(body));
+            request.ContentLength = request.Body.Length;
+        }
+        context.Response.Body = new MemoryStream();
+        change?.Invoke(context);
+        await (api ?? _api).HandleAsync(context);
+        return context.Response;
+    }
+
+    private static string Body(HttpResponse response) =>
+        Encoding.UTF8.GetString(((MemoryStream)response.Body).ToArray());
+
+    private static JsonElement Json(HttpResponse response)
+    {
+        Assert.StartsWith("application/json", response.ContentType);
+        return JsonSerializer.Deserialize<JsonElement>(Body(response));
+    }
+
+    private static void CheckError(int status, HttpResponse response)
+    {
+        Assert.Equal(status, response.StatusCode);
+        var field = Assert.Single(Json(response).EnumerateObject());
+        Assert.Equal("error", field.Name);
+        Assert.False(string.IsNullOrEmpty(field.Value.GetString()));
+        Assert.Equal("no-store", response.Headers.CacheControl.ToString());
+    }
+
+    private async Task LoginAsync()
+    {
+        var entry = _session.EntryToken!;
+        var result = await SendAsync("/api/session", JsonSerializer.Serialize(new { token = entry }));
+        Assert.Equal(200, result.StatusCode);
+        var setCookie = Assert.Single(result.Headers.SetCookie)!;
+        Assert.Contains("httponly", setCookie, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("samesite=strict", setCookie, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("path=/api", setCookie, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("domain=", setCookie, StringComparison.OrdinalIgnoreCase);
+        _cookie = setCookie.Split(';')[0];
+        _csrf = Json(result).GetProperty("csrf").GetString()!;
+        Assert.Single(Json(result).EnumerateObject());
+        Assert.DoesNotContain(entry, setCookie);
+        Assert.DoesNotContain(entry, Body(result));
+        Assert.DoesNotContain(_csrf, setCookie);
+        Assert.DoesNotContain(_cookie.Split('=')[1], Body(result));
+    }
+
+    [Fact]
+    public async Task OnlyAuthenticatedStateReturnsCsrfAndManagementSnapshot()
+    {
+        CheckError(401, await SendAsync("/api/state"));
+        CheckError(401, await SendAsync("/api/session", """{"token":"wrong"}"""));
+        var entry = JsonSerializer.Serialize(new { token = _session.EntryToken });
+        await LoginAsync();
+        CheckError(401, await SendAsync("/api/session", entry));
+        CheckError(401, await SendAsync("/api/state", change: c => c.Request.Headers.Cookie = _cookie + "x"));
+        Assert.Equal(0, _stub.Reads);
+
+        var result = await SendAsync("/api/state");
+        Assert.Equal(200, result.StatusCode);
+        var data = Json(result);
+        Assert.Equal(6, data.EnumerateObject().Count());
+        Assert.Equal(1, data.GetProperty("config").GetProperty("configVersion").GetInt32());
+        Assert.True(data.GetProperty("builtins").TryGetProperty("readonly", out _));
+        Assert.Equal("sample", Assert.Single(data.GetProperty("credentials").EnumerateArray()).GetString());
+        Assert.Equal("r1", data.GetProperty("revision").GetString());
+        Assert.Equal("activation", data.GetProperty("activation").GetString());
+        Assert.Equal(_csrf, data.GetProperty("csrf").GetString());
+        Assert.DoesNotContain("password", Body(result), StringComparison.OrdinalIgnoreCase);
+
+        _clock.Ticks += LocalSession.SessionLifetime.Ticks;
+        CheckError(401, await SendAsync("/api/state"));
+        CheckError(401, await SendAsync("/api/credentials", Credentials));
+        Assert.Equal(1, _stub.Reads);
+        Assert.Null(_stub.Credential);
+    }
+
+    private sealed class SlowUpload(Clock clock) : MemoryStream(Encoding.UTF8.GetBytes(Credentials))
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            clock.Ticks += LocalSession.SessionLifetime.Ticks;
+            return base.ReadAsync(buffer, cancellationToken);
+        }
+    }
+
+    [Fact]
+    public async Task CredentialsAreNotChangedWhenSessionExpiresDuringUpload()
+    {
+        await LoginAsync();
+        CheckError(401, await SendAsync("/api/credentials", Credentials, c => c.Request.Body = new SlowUpload(_clock)));
+        Assert.Null(_stub.Credential);
+    }
+
+    [Fact]
+    public async Task EntryExpiresAndConcurrentRedemptionsHaveOneWinner()
+    {
+        var expired = new LocalSession(_clock);
+        _clock.Ticks += LocalSession.EntryLifetime.Ticks;
+        Assert.False(expired.TryExchange(expired.EntryToken, out _, out _));
+
+        var session = new LocalSession(_clock);
+        var token = session.EntryToken;
+        var attempts = await Task.WhenAll(Enumerable.Range(0, 32)
+            .Select(i => Task.Run(() => session.TryExchange(token, out _, out _))));
+        Assert.Single(attempts, won => won);
+        Assert.Null(session.EntryToken);
+    }
+
+    [Theory]
+    [InlineData("localhost:32123", Origin)]
+    [InlineData("127.0.0.1:32124", Origin)]
+    [InlineData("example.invalid:32123", "http://example.invalid:32123")]
+    [InlineData(Host, "http://127.0.0.1:32124")]
+    [InlineData(Host, "https://127.0.0.1:32123")]
+    [InlineData(Host, "null")]
+    [InlineData(Host, null)]
+    public async Task SessionExchangeRequiresExactHostAndOrigin(string host, string? origin)
+    {
+        var entry = JsonSerializer.Serialize(new { token = _session.EntryToken });
+        CheckError(403, await SendAsync("/api/session", entry, c =>
+        {
+            c.Request.Headers.Host = host;
+            c.Request.Headers.Origin = origin;
+            c.Request.Headers["X-Forwarded-Host"] = Host;
+        }));
+        await LoginAsync();
+    }
+
+    [Fact]
+    public async Task CookieAloneDoesNotAuthorizeCrossOriginReadsOrWrites()
+    {
+        await LoginAsync();
+        CheckError(403, await SendAsync("/api/state", change: c => c.Request.Headers.Origin = "null"));
+        CheckError(403, await SendAsync("/api/state", change: c => c.Request.Headers["Sec-Fetch-Site"] = "same-site"));
+        CheckError(403, await SendAsync("/api/state", change: c => c.Connection.RemoteIpAddress = IPAddress.IPv6Loopback));
+        CheckError(403, await SendAsync("/api/credentials", Credentials, c => c.Request.Headers.Remove("Origin")));
+        CheckError(403, await SendAsync("/api/credentials", Credentials, c => c.Request.Headers.Origin = new[] { Origin, Origin }));
+        CheckError(403, await SendAsync("/api/credentials", Credentials, c => c.Request.Headers.Remove("X-CSRF-Token")));
+        CheckError(403, await SendAsync("/api/credentials", Credentials, c => c.Request.Headers["X-CSRF-Token"] = "wrong"));
+        CheckError(403, await SendAsync("/api/credentials", Credentials, c => c.Request.Headers["X-CSRF-Token"] = new[] { _csrf, _csrf }));
+        CheckError(401, await SendAsync("/api/credentials", Credentials, c => c.Request.Headers.Remove("Cookie")));
+        Assert.Equal(0, _stub.Reads);
+        Assert.Null(_stub.Credential);
+    }
+
+    [Fact]
+    public async Task WritesForwardOnlyValidatedFieldsAndRetainPasswordWhitespace()
+    {
+        await LoginAsync();
+        using var cts = new CancellationTokenSource();
+        var config = JsonSerializer.Serialize(new { config = V4Config.Empty(), revision = "r1" }, V4Config.JsonOptions);
+        HttpResponse[] results = [
+            await SendAsync("/api/config", config),
+            await SendAsync("/api/credentials", Credentials),
+            await SendAsync("/api/test", """{"connection":"sample","database":"example"}""",
+                c => c.RequestAborted = cts.Token),
+            await SendAsync("/api/credentials/delete", """{"id":"sample"}""")
+        ];
+        foreach (var result in results)
+        {
+            Assert.Equal(200, result.StatusCode);
+            Assert.Equal("message", Assert.Single(Json(result).EnumerateObject()).Name);
+            Assert.DoesNotContain("synthetic-value", Body(result));
+        }
+        Assert.Equal("r1", _stub.Saved?.Revision);
+        Assert.Equal(1, _stub.Saved?.Config.ConfigVersion);
+        Assert.Equal(("sample", "sample-user", "  synthetic-value  "), _stub.Credential);
+        Assert.Equal(("sample", "example", cts.Token), _stub.Tested);
+        Assert.Equal("sample", _stub.Removed);
+    }
+
+    [Theory]
+    [InlineData("/api/config", """{"config":{"configVersion":1,"connections":{},"password":"hidden"},"revision":"r1"}""")]
+    [InlineData("/api/config", """{"config":{"configVersion":1,"connections":{}}}""")]
+    [InlineData("/api/config", """{"config":null,"revision":"r1"}""")]
+    [InlineData("/api/credentials", """{"id":"a","id":"b","userName":"name","password":"hidden"}""")]
+    [InlineData("/api/credentials", """{"id":"a","userName":"name","password":null}""")]
+    [InlineData("/api/credentials/delete", """{"Id":"a"}""")]
+    [InlineData("/api/credentials/delete", """{"id":""}""")]
+    [InlineData("/api/test", """{"connection":"a","database":"b","server":"hidden"}""")]
+    [InlineData("/api/test", """{"connection":"a","database":"b","password":"hidden"}""")]
+    [InlineData("/api/test", "null")]
+    [InlineData("/api/test", "{")]
+    public async Task InvalidBodiesFailClosedWithoutEchoingInput(string path, string body)
+    {
+        await LoginAsync();
+        var result = await SendAsync(path, body);
+        CheckError(400, result);
+        Assert.DoesNotContain("hidden", Body(result));
+        Assert.Null(_stub.Saved);
+        Assert.Null(_stub.Credential);
+        Assert.Null(_stub.Removed);
+        Assert.Null(_stub.Tested);
+    }
+
+    [Fact]
+    public async Task EnforcesBodyLimitsMethodMediaTypeAndEndpointAllowlist()
+    {
+        await LoginAsync();
+        CheckError(413, await SendAsync("/api/credentials", Credentials, c => c.Request.ContentLength = 50_000));
+        CheckError(415, await SendAsync("/api/credentials", Credentials, c => c.Request.ContentType = "text/plain"));
+        CheckError(415, await SendAsync("/api/credentials", Credentials, c => c.Request.Headers.ContentEncoding = "gzip"));
+        CheckError(405, await SendAsync("/api/credentials/delete"));
+        CheckError(405, await SendAsync("/api/state", "{}"));
+        CheckError(400, await SendAsync("/api/state", change: c => c.Request.QueryString = new("?token=hidden")));
+        CheckError(404, await SendAsync("/api/credentials/import", "{}"));
+        CheckError(404, await SendAsync("/mcp"));
+        CheckError(404, await SendAsync("/../sample.json"));
+        Assert.Null(_stub.Credential);
+        Assert.Equal(0, _stub.Reads);
+    }
+
+    [Fact]
+    public async Task OnlySafeManagementMessagesAreExposed()
+    {
+        await LoginAsync();
+        LocalWebApi Failing(Exception ex) => new(_stub.Actions with
+        {
+            SetCredential = (_, _, _) => throw ex
+        }, _session, _clock);
+
+        var safe = new SqlMcpException("TEST", "safe message", "synthetic-value", "private hint");
+        var result = await SendAsync("/api/credentials", Credentials, api: Failing(safe));
+        CheckError(400, result);
+        Assert.Equal("safe message", Json(result).GetProperty("error").GetString());
+        var failure = new InvalidOperationException("synthetic-value");
+        var failed = await SendAsync("/api/credentials", Credentials, api: Failing(failure));
+        CheckError(500, failed);
+        Assert.DoesNotContain("synthetic-value", Body(failed));
+    }
+
+    [Fact]
+    public async Task RateLimitsResetWithoutSleepingOrBlockingAuthenticatedReads()
+    {
+        for (var attempt = 0; attempt < 10; attempt++)
+        {
+            CheckError(401, await SendAsync("/api/session", """{"token":"bad"}"""));
+        }
+        var denied = await SendAsync("/api/session", """{"token":"bad"}""");
+        CheckError(429, denied);
+        Assert.True(denied.Headers.ContainsKey("Retry-After"));
+        _clock.Ticks += TimeSpan.FromMinutes(1).Ticks;
+        await LoginAsync();
+        const string target = """{"connection":"sample","database":"example"}""";
+        for (var test = 0; test < 12; test++)
+        {
+            Assert.Equal(200, (await SendAsync("/api/test", target)).StatusCode);
+        }
+        CheckError(429, await SendAsync("/api/test", target));
+        Assert.Equal(200, (await SendAsync("/api/state")).StatusCode);
+    }
+
+    [Theory]
+    [InlineData("/", "text/html")]
+    [InlineData("/app.js", "text/javascript")]
+    [InlineData("/styles.css", "text/css")]
+    public async Task EmbeddedAssetsHaveStrictHeadersAndNoSecrets(string path, string mediaType)
+    {
+        var response = await SendAsync(path);
+        Assert.Equal(200, response.StatusCode);
+        Assert.StartsWith(mediaType, response.ContentType);
+        Assert.Equal("no-store", response.Headers.CacheControl);
+        Assert.Equal("no-referrer", response.Headers["Referrer-Policy"]);
+        Assert.Equal("nosniff", response.Headers.XContentTypeOptions);
+        Assert.Equal("DENY", response.Headers.XFrameOptions);
+        Assert.Contains("frame-ancestors 'none'", response.Headers.ContentSecurityPolicy.ToString());
+        Assert.DoesNotContain("unsafe-inline", response.Headers.ContentSecurityPolicy.ToString());
+        Assert.False(response.Headers.ContainsKey("Access-Control-Allow-Origin"));
+        Assert.NotEmpty(Body(response));
+        Assert.DoesNotContain(_session.EntryToken!, Body(response));
+        Assert.Equal(0, _stub.Reads);
+    }
+}
