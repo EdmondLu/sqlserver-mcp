@@ -1078,12 +1078,16 @@ public sealed class AuditGapRegressionTests
             }
 
             // Per-item schema conflict isolation and normalized missing-file fields in CompareModulesToFiles
+            var missingFile = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.sql");
             var isolatedResult = await compareHandler(
                 CreateContext(
                     provider,
                     tools["compare_modules_to_files"],
                     "compare_modules_to_files",
-                    """{"modules":[{"name":"sales.P_Missing","filePath":"C:/__definitely_missing_20261116__.sql"},{"name":"sales.P_Conflict","schema":"hr","filePath":"C:/__definitely_missing_20261116__.sql"}]}"""),
+                    JsonSerializer.Serialize(new { modules = new object[] {
+                        new { name = "sales.P_Missing", filePath = missingFile },
+                        new { name = "sales.P_Conflict", schema = "hr", filePath = missingFile }
+                    } })),
                 CancellationToken.None);
             Assert.NotEqual(true, isolatedResult.IsError);
             using (var doc = ParseContent(isolatedResult))
