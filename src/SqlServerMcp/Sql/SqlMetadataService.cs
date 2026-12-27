@@ -1855,10 +1855,42 @@ public sealed partial class SqlMetadataService
                 ["U", "V", "P", "PC", "FN", "IF", "TF", "FS", "FT", "TR"],
                 cancellationToken);
 
+        var id = dbObject.ObjectId;
+        return await BuildObjectOverviewAsync(
+            dbObject, structureResolution is null ? null : BuildResolutionInfo(structureResolution),
+            () => GetStorageSummaryAsync(id, cancellationToken),
+            async () => new OverviewStructure(
+                includeColumns ? await GetColumnsAsync(id, cancellationToken) : null,
+                includeIndexes ? await GetIndexesCoreAsync(id, cancellationToken) : null,
+                await GetConstraintsCoreAsync(id, cancellationToken),
+                await GetForeignKeysCoreAsync(id, cancellationToken),
+                await GetTriggersCoreAsync(id, cancellationToken)),
+            includeDependencies ? () => StartDependencyReads(dbObject, "both", true, cancellationToken) : null,
+            cancellationToken);
+    }
+
+    internal sealed record OverviewStructure(
+        object[]? Columns, object[]? Indexes, object Constraints, object[] ForeignKeys, object[] Triggers);
+
+    internal static async Task<object> BuildObjectOverviewAsync(
+        DbObjectInfo dbObject, object? resolution,
+        Func<Task<object?>> readStorage,
+        Func<Task<OverviewStructure>> readStructure,
+        Func<DependencyReads>? readDependencies,
+        CancellationToken cancellationToken)
+    {
+        var unavailableSections = new List<object>();
         var isTableOrView = dbObject.Type is "U" or "V";
-        var storage = isTableOrView
-            ? await GetStorageSummaryAsync(dbObject.ObjectId, cancellationToken)
-            : null;
+        var storage = isTableOrView ? readStorage() : null;
+        if (storage is not null && !await IsAvailableAsync("storage", [storage]))
+            storage = null;
+
+        var structure = isTableOrView ? await readStructure() : null;
+        var dependencies = readDependencies?.Invoke();
+        if (dependencies is not null && !await IsAvailableAsync("dependencies", dependencies.Tasks))
+            dependencies = null;
+
+        cancellationToken.ThrowIfCancellationRequested();
 
         return new
         {
@@ -1869,27 +1901,41 @@ public sealed partial class SqlMetadataService
             description = dbObject.Description,
             createDate = dbObject.CreateDate,
             modifyDate = dbObject.ModifyDate,
-            resolution = structureResolution is null ? null : BuildResolutionInfo(structureResolution),
-            storage,
-            columns = includeColumns && isTableOrView
-                ? await GetColumnsAsync(dbObject.ObjectId, cancellationToken)
-                : null,
-            indexes = includeIndexes && isTableOrView
-                ? await GetIndexesCoreAsync(dbObject.ObjectId, cancellationToken)
-                : null,
-            constraints = isTableOrView
-                ? await GetConstraintsCoreAsync(dbObject.ObjectId, cancellationToken)
-                : null,
-            foreignKeys = isTableOrView
-                ? await GetForeignKeysCoreAsync(dbObject.ObjectId, cancellationToken)
-                : null,
-            triggers = isTableOrView
-                ? await GetTriggersCoreAsync(dbObject.ObjectId, cancellationToken)
-                : null,
-            dependencies = includeDependencies
-                ? await GetDependenciesAsync(dbObject.Schema, dbObject.Name, null, cancellationToken)
-                : null
+            resolution,
+            storage = storage?.Result,
+            columns = structure?.Columns,
+            indexes = structure?.Indexes,
+            constraints = structure?.Constraints,
+            foreignKeys = structure?.ForeignKeys,
+            triggers = structure?.Triggers,
+            dependencies = dependencies?.ToResult(dbObject),
+            incomplete = unavailableSections.Count != 0,
+            unavailableSections
         };
+
+        async Task<bool> IsAvailableAsync(string section, IEnumerable<Task> reads)
+        {
+            // Handle denials before WhenAll so they cannot mask a sibling failure or cancellation.
+            var errors = await Task.WhenAll(reads.Select(async read =>
+            {
+                try
+                {
+                    await read;
+                    return (int?)null;
+                }
+                catch (SqlMcpException ex) when (ex.ErrorCode == ErrorCodes.SqlServerPermissionRequired
+                    && ex.SqlErrorNumber is 229 or 262 or 297 or 300)
+                {
+                    return ex.SqlErrorNumber;
+                }
+            }));
+            cancellationToken.ThrowIfCancellationRequested();
+            if (errors.FirstOrDefault(e => e.HasValue) is not int sqlErrorNumber)
+                return true;
+
+            unavailableSections.Add(new { section, errorCode = ErrorCodes.SqlServerPermissionRequired, sqlErrorNumber });
+            return false;
+        }
     }
 
     private static string FindColumnFingerprint(string column, bool exact) =>
@@ -4176,6 +4222,14 @@ public sealed partial class SqlMetadataService
                 "direction must be incoming, outgoing, or both.");
         }
 
+        var reads = StartDependencyReads(dbObject, normalizedDirection, includeTextMatches, cancellationToken);
+        await Task.WhenAll(reads.Tasks);
+        return reads.ToResult(dbObject);
+    }
+
+    private DependencyReads StartDependencyReads(
+        DbObjectInfo dbObject, string normalizedDirection, bool includeTextMatches, CancellationToken cancellationToken)
+    {
         // Defer the potentially expensive text search for catalog-only calls.
         var outgoing = normalizedDirection is "outgoing" or "both"
             ? GetOutgoingDependenciesAsync(dbObject.ObjectId, cancellationToken) : null;
@@ -4183,12 +4237,18 @@ public sealed partial class SqlMetadataService
             ? GetIncomingDependenciesAsync(dbObject.ObjectId, cancellationToken) : null;
         var matches = incoming != null && includeTextMatches
             ? GetIncomingTextMatchesAsync(dbObject.Name, dbObject.ObjectId, 30, cancellationToken) : null;
-        await Task.WhenAll(new[] { outgoing, incoming, matches }.OfType<Task<object[]>>());
-        return new
+        return new(outgoing, incoming, matches);
+    }
+
+    internal sealed record DependencyReads(Task<object[]>? Outgoing, Task<object[]>? Incoming, Task<object[]>? Matches)
+    {
+        internal IEnumerable<Task<object[]>> Tasks => new[] { Outgoing, Incoming, Matches }.OfType<Task<object[]>>();
+
+        internal object ToResult(DbObjectInfo dbObject) => new
         {
             schema = dbObject.Schema, name = dbObject.Name, type = ObjectTypeMapper.ToPublicType(dbObject.Type),
-            outgoing = outgoing?.Result, incoming = incoming?.Result, textMatches = matches?.Result,
-            textSearchIncluded = matches != null
+            outgoing = Outgoing?.Result, incoming = Incoming?.Result, textMatches = Matches?.Result,
+            textSearchIncluded = Matches != null
         };
     }
 
@@ -12444,7 +12504,7 @@ public sealed partial class SqlMetadataService
         string[] MissingColumns,
         string? Hint);
 
-    private sealed record DbObjectInfo(
+    internal sealed record DbObjectInfo(
         int ObjectId,
         string Schema,
         string Name,

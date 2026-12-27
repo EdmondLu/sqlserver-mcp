@@ -4,6 +4,8 @@ All notable changes to this project are documented here.
 
 ## 4.0.0 - Unreleased
 
+- On an uncertain data or procedure transaction, retire its write pool before closing the connection so that a replacement transaction cannot sit idle holding locks. The result remains non-retryable.
+- Keep available object metadata when SQL Server denies optional storage statistics or dependencies. Inspect `incomplete` and `unavailableSections` to distinguish missing permissions from empty results.
 - Recognize mixed-case `sysname` in guarded diagnostics and suggest a qualified XML column expression when syntax is ambiguous. Reject empty name segments in `sp_refreshview` targets and point Query Store errors to the current object lookup tool.
 - Incorporate the dependency updates from #18–#22 on .NET 10. Upgrade SqlClient to 8.0.0, ScriptDom to 180.154.0, Hosting and Serilog.Extensions.Hosting to 11.0.1, Serilog to 4.4.2 and the coverage collector to 10.1.1. Pin Microsoft.Bcl.Cryptography to 10.0.16 for GHSA-jhxf-6qff-p2jg.
 

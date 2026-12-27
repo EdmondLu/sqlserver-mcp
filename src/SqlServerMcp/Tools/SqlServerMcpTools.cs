@@ -135,7 +135,7 @@ public static class SqlServerMcpTools
             includeTriggers);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Object card for a known table, view, procedure, function, or trigger: metadata, dates, storage estimate, columns, indexes, constraints, foreign keys, triggers, and optional dependencies.")]
+    [McpServerTool(ReadOnly = true), Description("Object card for a known table, view, procedure, function, or trigger with metadata, dates, storage estimate, columns, indexes, constraints, foreign keys, triggers, and optional dependencies. If SQL Server denies storage or dependencies, the section is null. Check incomplete and unavailableSections before inferring absence.")]
     public static Task<CallToolResult> GetObjectOverview(
         SqlServerToolService service,
         [Description("Object name (optionally schema-qualified, e.g. dbo.ObjName).")] string name,

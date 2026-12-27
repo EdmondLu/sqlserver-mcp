@@ -177,7 +177,27 @@ public sealed partial class SqlMetadataService
         var token = timeout.Token;
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(
             IsolationLevel.ReadCommitted, token);
-        return await GuardedDataTransaction.RunAsync(transaction, rollbackOnly, async () =>
+        try
+        {
+            return await GuardedDataTransaction.RunAsync(transaction, rollbackOnly, ExecuteAsync, token);
+        }
+        catch (SqlMcpException ex) when (ex.ErrorCode == ErrorCodes.TransactionOutcomeUnknown)
+        {
+            // A procedure can end our transaction and start another one. The detached
+            // SqlTransaction cannot roll that one back. A pooled session may otherwise
+            // keep its locks until checkout. Mark it for discard before disposal.
+            try
+            {
+                SqlConnection.ClearPool(connection);
+            }
+            catch (Exception cleanup)
+            {
+                Serilog.Log.Warning("Unable to retire the affected SQL write pool ({ErrorType})", cleanup.GetType().Name);
+            }
+            throw;
+        }
+
+        async Task<object> ExecuteAsync()
         {
             const string check = TransactionOutcome.ReadIdSql;
             var setup = $"SET XACT_ABORT ON; SET NOCOUNT ON; SET ANSI_NULLS ON; SET QUOTED_IDENTIFIER ON; SET LOCK_TIMEOUT {_options.Limits.LockTimeoutMs};";
@@ -197,6 +217,6 @@ public sealed partial class SqlMetadataService
 
             EnsureQueryResultBudget(result, "Reduce the data operation or the returned procedure results.");
             return result;
-        }, token);
+        }
     }
 }
