@@ -1,10 +1,10 @@
 using System.Data;
+using System.Data.Common;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using SqlServerMcp.Infrastructure;
-using SqlServerMcp.Tools;
 
 namespace SqlServerMcp.Sql;
 
@@ -109,15 +109,24 @@ public sealed partial class SqlMetadataService
 
         var totalStopwatch = Stopwatch.StartNew();
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
+        Dictionary<string, ModuleSnapshotData> beforeModules;
+        Dictionary<string, TableTypeSnapshotData> beforeTypes;
+        Dictionary<string, TableSummarySnapshotData> beforeTables;
+        string[] backupFiles = [];
+        var executedBatches = new List<object>(plan.Batches.Length);
+        DdlBatchPlan? activeBatch = null;
         try
         {
-            await ExecuteSessionBaselineAsync(connection, transaction, cancellationToken);
+            var setup = $"SET LOCK_TIMEOUT {_options.Limits.LockTimeoutMs}; SET ANSI_NULLS ON; SET QUOTED_IDENTIFIER ON;";
+            await using var state = CreateTransactionalCommand(connection, transaction, setup + TransactionOutcome.ReadIdSql);
+            if (await state.ExecuteScalarAsync(cancellationToken) is not long transactionId)
+                throw new SqlMcpException(ErrorCodes.DeploymentGuardRejected, "A committable local transaction is required.");
 
-            var beforeModules = await ReadModuleSnapshotsAsync(connection, transaction, plan.ModulesToSnapshot, cancellationToken);
-            var beforeTypes = await ReadTableTypeSnapshotsAsync(connection, transaction, plan.TableTypesToSnapshot, cancellationToken);
-            var beforeTables = await ReadTableSummarySnapshotsAsync(connection, transaction, plan.TablesToSnapshot, cancellationToken);
+            beforeModules = await ReadModuleSnapshotsAsync(connection, transaction, plan.ModulesToSnapshot, cancellationToken);
+            beforeTypes = await ReadTableTypeSnapshotsAsync(connection, transaction, plan.TableTypesToSnapshot, cancellationToken);
+            beforeTables = await ReadTableSummarySnapshotsAsync(connection, transaction, plan.TablesToSnapshot, cancellationToken);
 
-            var backupFiles = await WritePreDeploymentBackupsAsync(
+            backupFiles = await WritePreDeploymentBackupsAsync(
                 targetDatabase,
                 resolvedFilePath,
                 encodingName,
@@ -127,72 +136,67 @@ public sealed partial class SqlMetadataService
                 beforeTables,
                 cancellationToken);
 
-            var executedBatches = new List<object>(plan.Batches.Length);
             foreach (var batch in plan.Batches)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var batchWatch = Stopwatch.StartNew();
-                try
+                activeBatch = batch;
+                await using var batchCmd = CreateTransactionalCommand(connection, transaction, batch.SqlText);
+                await batchCmd.ExecuteNonQueryAsync(cancellationToken);
+                activeBatch = null;
+                batchWatch.Stop();
+                executedBatches.Add(new
                 {
-                    await using var batchCmd = CreateTransactionalCommand(connection, transaction, batch.SqlText);
-                    await batchCmd.ExecuteNonQueryAsync(cancellationToken);
-                    batchWatch.Stop();
-                    executedBatches.Add(new
-                    {
-                        batch.BatchIndex,
-                        batch.StartLine,
-                        batch.StatementKinds,
-                        targets = batch.TouchedTargets.Select(t => t.QualifiedName).ToArray(),
-                        elapsedMs = batchWatch.ElapsedMilliseconds
-                    });
-                }
-                catch (SqlException ex)
-                {
-                    batchWatch.Stop();
-                    await SafeRollbackAsync(transaction);
-                    var fileLine = ex.LineNumber > 0 ? batch.StartLine + ex.LineNumber - 1 : batch.StartLine;
-                    var errorCode = ex.Number switch
-                    {
-                        -2 => ErrorCodes.SqlTimeout,
-                        1222 => ErrorCodes.SqlLockTimeout,
-                        _ => SqlServerToolService.ClassifySqlError(ex.Number)
-                    };
-                    throw new SqlMcpException(
-                        errorCode,
-                        $"Batch {batch.BatchIndex}/{plan.Batches.Length} failed (all prior batches were rolled back): {ex.Message}",
-                        $"SQL Error {ex.Number} at file line {fileLine} (batch {batch.BatchIndex} line {ex.LineNumber}): {ex.Message}",
-                        "All DDL changes in this deployment call were atomically rolled back. Fix the reported SQL error and retry.",
-                        ex,
-                        ex.Number,
-                        fileLine,
-                        errorDetails: new
-                        {
-                            stage = "batch_execution",
-                            failedBatchIndex = batch.BatchIndex,
-                            totalBatches = plan.Batches.Length,
-                            batchStartLine = batch.StartLine,
-                            batchLineNumber = ex.LineNumber,
-                            fileLineNumber = fileLine,
-                            statementKinds = batch.StatementKinds,
-                            transactionRolledBack = true,
-                            backupFiles
-                        });
-                }
+                    batch.BatchIndex,
+                    batch.StartLine,
+                    batch.StatementKinds,
+                    targets = batch.TouchedTargets.Select(t => t.QualifiedName).ToArray(),
+                    elapsedMs = batchWatch.ElapsedMilliseconds
+                });
             }
 
-            var tranCount = await GetTransactionCountAsync(connection, transaction, cancellationToken);
-            if (tranCount != 1)
-            {
-                await SafeRollbackAsync(transaction);
-                throw new SqlMcpException(
-                    ErrorCodes.DeploymentGuardRejected,
-                    $"Unexpected transaction state (@@TRANCOUNT={tranCount}) after executing batches; deployment was rolled back.");
-            }
+            state.CommandText = TransactionOutcome.ReadIdSql;
+            if (transaction.Connection is null || !transactionId.Equals(await state.ExecuteScalarAsync(cancellationToken)))
+                throw TransactionOutcome.Changed(ErrorCodes.DeploymentGuardRejected);
 
-            await transaction.CommitAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        catch (SqlException ex) when (activeBatch is not null)
+        {
+            var failure = await TransactionOutcome.TryRollbackAsync(transaction);
+            var fileLine = ex.LineNumber > 0 ? activeBatch.StartLine + ex.LineNumber - 1 : activeBatch.StartLine;
+            var batchError = new SqlMcpException(
+                TransactionOutcome.Classify(ex),
+                $"Batch {activeBatch.BatchIndex}/{plan.Batches.Length} failed: {ex.Message}",
+                $"SQL Error {ex.Number} at file line {fileLine} (batch {activeBatch.BatchIndex} line {ex.LineNumber}): {ex.Message}",
+                failure is null ? "The deployment transaction was rolled back. Review the reported SQL error." : null,
+                ex,
+                ex.Number,
+                fileLine,
+                errorDetails: new
+                {
+                    stage = "batch_execution",
+                    failedBatchIndex = activeBatch.BatchIndex,
+                    totalBatches = plan.Batches.Length,
+                    batchStartLine = activeBatch.StartLine,
+                    batchLineNumber = ex.LineNumber,
+                    fileLineNumber = fileLine,
+                    statementKinds = activeBatch.StatementKinds,
+                    transactionRolledBack = failure is null ? true : (bool?)null,
+                    backupFiles
+                });
+            throw failure is null ? batchError : TransactionOutcome.Unknown("rollback", batchError, failure);
+        }
+        catch (Exception ex)
+        {
+            await TransactionOutcome.RollbackAsync(transaction, ex);
+            throw;
+        }
+
+        return await CommitAndInspectDeploymentAsync(transaction, targetDatabase, scriptSha256, backupFiles, async () =>
+        {
             totalStopwatch.Stop();
             ClearDatabaseMetadataCaches(targetDatabase);
-
             var afterModules = await ReadModuleSnapshotsAsync(connection, transaction: null, plan.ModulesToSnapshot, cancellationToken);
             var afterTypes = await ReadTableTypeSnapshotsAsync(connection, transaction: null, plan.TableTypesToSnapshot, cancellationToken);
             var afterTables = await ReadTableSummarySnapshotsAsync(connection, transaction: null, plan.TablesToSnapshot, cancellationToken);
@@ -290,15 +294,32 @@ public sealed partial class SqlMetadataService
                 deploymentElapsedMs = totalStopwatch.ElapsedMilliseconds,
                 summary = $"Committed {plan.Batches.Length} batch(es) to '{targetDatabase}' in {totalStopwatch.ElapsedMilliseconds} ms."
             };
-        }
-        catch (SqlMcpException)
+        });
+    }
+
+    internal static async Task<object> CommitAndInspectDeploymentAsync(
+        DbTransaction transaction, string database, string scriptSha256, string[] backupFiles, Func<Task<object>> inspect)
+    {
+        await TransactionOutcome.CommitAsync(transaction);
+        try
         {
-            throw;
+            return await inspect();
         }
-        catch (Exception)
+        catch (Exception ex)
         {
-            await SafeRollbackAsync(transaction);
-            throw;
+            // Snapshot reads can fail or be cancelled after the server acknowledged COMMIT.
+            return new
+            {
+                ok = true,
+                dryRun = false,
+                transactionCommitted = true,
+                retryable = false,
+                database,
+                source = new { scriptSha256 },
+                backupFiles,
+                warning = "Deployment committed, but post-commit checks failed. Do not retry the deployment. Inspect the target separately.",
+                errorDetails = new { stage = "post_commit_check", message = ex.Message }
+            };
         }
     }
 
@@ -324,7 +345,13 @@ public sealed partial class SqlMetadataService
 
         var actualDb = reader.GetString(0);
         var updateability = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
-        if (!actualDb.Equals(targetDatabase, StringComparison.OrdinalIgnoreCase))
+        VerifyDeploymentTarget(targetDatabase, actualDb, updateability);
+    }
+
+    internal static void VerifyDeploymentTarget(string targetDatabase, string actualDb, string updateability)
+    {
+        // Match the explicit catalog key used for authorization, including on case-sensitive servers.
+        if (!actualDb.Equals(targetDatabase, StringComparison.Ordinal))
         {
             throw new SqlMcpException(
                 ErrorCodes.DeploymentNotAllowed,
@@ -339,16 +366,6 @@ public sealed partial class SqlMetadataService
         }
     }
 
-    private async Task ExecuteSessionBaselineAsync(
-        SqlConnection connection,
-        SqlTransaction transaction,
-        CancellationToken cancellationToken)
-    {
-        var sql = $"SET LOCK_TIMEOUT {_options.Limits.LockTimeoutMs}; SET ANSI_NULLS ON; SET QUOTED_IDENTIFIER ON;";
-        await using var cmd = CreateTransactionalCommand(connection, transaction, sql);
-        await cmd.ExecuteNonQueryAsync(cancellationToken);
-    }
-
     private SqlCommand CreateTransactionalCommand(SqlConnection connection, SqlTransaction? transaction, string sql)
     {
         var command = connection.CreateCommand();
@@ -357,31 +374,6 @@ public sealed partial class SqlMetadataService
         command.CommandType = CommandType.Text;
         command.CommandTimeout = Math.Max(_options.Limits.CommandTimeoutSeconds, 30);
         return command;
-    }
-
-    private async Task<int> GetTransactionCountAsync(
-        SqlConnection connection,
-        SqlTransaction transaction,
-        CancellationToken cancellationToken)
-    {
-        await using var cmd = CreateTransactionalCommand(connection, transaction, "SELECT @@TRANCOUNT;");
-        var scalar = await cmd.ExecuteScalarAsync(cancellationToken);
-        return Convert.ToInt32(scalar, System.Globalization.CultureInfo.InvariantCulture);
-    }
-
-    private static async Task SafeRollbackAsync(SqlTransaction transaction)
-    {
-        try
-        {
-            if (transaction.Connection is not null)
-            {
-                await transaction.RollbackAsync(CancellationToken.None);
-            }
-        }
-        catch
-        {
-            // Connection may already be closed or transaction already rolled back by SQL Server.
-        }
     }
 
     private async Task<Dictionary<string, ModuleSnapshotData>> ReadModuleSnapshotsAsync(

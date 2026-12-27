@@ -1056,42 +1056,14 @@ public sealed class DdlDeploymentSqlGuard
 
         if (AllowedExtendedPropertyProcs.Contains(procBaseName))
         {
-            if (_options.Policy != null)
+            var required = ExtendedPropertyPermissions(procBaseName, procRef.Parameters);
+            if (required == SqlPermission.None)
             {
-                string? Literal(string name, int positional)
-                {
-                    var arg = procRef.Parameters.FirstOrDefault(v =>
-                        string.Equals(v.Variable?.Name, name, StringComparison.OrdinalIgnoreCase));
-                    if (arg == null && procRef.Parameters.Count > positional && procRef.Parameters[positional].Variable == null)
-                        arg = procRef.Parameters[positional];
-                    return (arg?.ParameterValue as StringLiteral)?.Value;
-                }
-
-                var offset = procBaseName.Equals("sp_dropextendedproperty", StringComparison.OrdinalIgnoreCase) ? 1 : 2;
-                var schema = Literal("@level0name", offset + 1);
-                var objectType = Literal("@level1type", offset + 2)?.ToUpperInvariant();
-                var objectName = Literal("@level1name", offset + 3);
-                var kind = objectType switch
-                {
-                    "TABLE" => SqlPermission.AlterTable, "VIEW" => SqlPermission.View,
-                    "PROCEDURE" => SqlPermission.Procedure, "FUNCTION" => SqlPermission.Function,
-                    "TYPE" => SqlPermission.TableType, _ => SqlPermission.None
-                };
-                if (kind == SqlPermission.None || string.IsNullOrWhiteSpace(objectName) ||
-                    !string.Equals(Literal("@level0type", offset), "SCHEMA", StringComparison.OrdinalIgnoreCase) ||
-                    schema == null || !IsPermittedSchema(schema))
-                {
-                    rejections.Add(new GuardRejection(statement.StartLine, statement.StartColumn,
-                        "Extended properties require an explicitly permitted schema and object."));
-                    return;
-                }
-                kind |= Literal("@level2type", offset + 4)?.ToUpperInvariant() switch
-                {
-                    "TRIGGER" => SqlPermission.Trigger, "INDEX" => SqlPermission.ManageIndex, _ => SqlPermission.None
-                };
-                if (!Authorized(statement, kind, rejections)) return;
+                rejections.Add(new GuardRejection(statement.StartLine, statement.StartColumn,
+                    "Extended properties require valid literal arguments, a permitted schema and a supported object hierarchy."));
+                return;
             }
-            ValidateExtendedPropertySchemaParameter(procRef.Parameters, statement, rejections);
+            if (!Authorized(statement, required, rejections)) return;
             batchStatementKinds.Add($"EXEC {procBaseName}");
             return;
         }
@@ -1102,53 +1074,62 @@ public sealed class DdlDeploymentSqlGuard
             $"Top-level EXEC '{procBaseName}' is forbidden; only sys.sp_refreshview and sys.sp_addextendedproperty / sp_updateextendedproperty / sp_dropextendedproperty are allowed."));
     }
 
-    private void ValidateExtendedPropertySchemaParameter(
-        IList<ExecuteParameter> parameters,
-        TSqlFragment node,
-        List<GuardRejection> rejections)
+    private SqlPermission ExtendedPropertyPermissions(string procedure, IList<ExecuteParameter> parameters)
     {
-        string? level0Type = null;
-        string? level0Name = null;
-        var usesNamed = parameters.Any(param => param.Variable is not null);
-        if (usesNamed)
+        // Positional arguments can precede named ones. DROP has no @value slot.
+        string[] signature = procedure.Equals("sp_dropextendedproperty", StringComparison.OrdinalIgnoreCase)
+            ? ["@name", "@level0type", "@level0name", "@level1type", "@level1name", "@level2type", "@level2name"]
+            : ["@name", "@value", "@level0type", "@level0name", "@level1type", "@level1name", "@level2type", "@level2name"];
+        if (parameters.Count > signature.Length) return SqlPermission.None;
+
+        var arguments = new Dictionary<string, ScalarExpression>(StringComparer.OrdinalIgnoreCase);
+        var named = false;
+        for (var i = 0; i < parameters.Count; i++)
         {
-            foreach (var param in parameters)
+            var parameter = parameters[i];
+            var key = parameter.Variable?.Name;
+            if (key != null)
             {
-                var paramName = param.Variable?.Name;
-                if (string.Equals(paramName, "@level0type", StringComparison.OrdinalIgnoreCase)
-                    && param.ParameterValue is StringLiteral l0Type)
-                {
-                    level0Type = l0Type.Value;
-                }
-                else if (string.Equals(paramName, "@level0name", StringComparison.OrdinalIgnoreCase)
-                         && param.ParameterValue is StringLiteral l0Name)
-                {
-                    level0Name = l0Name.Value;
-                }
+                named = true;
+                if (!signature.Contains(key, StringComparer.OrdinalIgnoreCase)) return SqlPermission.None;
             }
-        }
-        else
-        {
-            var offset = parameters.Count > 0 && parameters[0].ParameterValue is StringLiteral ? 0 : -1;
-            var typeIndex = parameters.Count >= 4 && parameters.Count <= 8
-                ? (parameters.Count is 7 ? 1 : 2)
-                : -1;
-            if (offset == 0 && typeIndex >= 0 && typeIndex + 1 < parameters.Count)
-            {
-                level0Type = (parameters[typeIndex].ParameterValue as StringLiteral)?.Value;
-                level0Name = (parameters[typeIndex + 1].ParameterValue as StringLiteral)?.Value;
-            }
+            else if (named) return SqlPermission.None;
+            if (!arguments.TryAdd(key ?? signature[i], parameter.ParameterValue)) return SqlPermission.None;
         }
 
-        if (string.Equals(level0Type, "SCHEMA", StringComparison.OrdinalIgnoreCase)
-            && !string.IsNullOrWhiteSpace(level0Name)
-            && !_options.Deployment.IsSchemaAllowed(level0Name))
+        string? Text(string key) => (arguments.GetValueOrDefault(key) as StringLiteral)?.Value;
+        // SQL comparisons pad with spaces. Never treat a padded child type as an absent level.
+        string? Kind(string key) => Text(key)?.TrimEnd(' ').ToUpperInvariant();
+
+        if (string.IsNullOrWhiteSpace(Text("@name")) || Kind("@level0type") != "SCHEMA"
+            || Text("@level0name") is not { } schema || !IsPermittedSchema(schema)
+            || string.IsNullOrWhiteSpace(Text("@level1name")))
+            return SqlPermission.None;
+
+        var parent = Kind("@level1type");
+        var permission = parent switch
         {
-            rejections.Add(new GuardRejection(
-                node.StartLine,
-                node.StartColumn,
-                $"Extended property target schema '{level0Name}' is not in deployment.allowedSchemas."));
-        }
+            "TABLE" => SqlPermission.AlterTable,
+            "VIEW" => SqlPermission.View,
+            "PROCEDURE" => SqlPermission.Procedure,
+            "FUNCTION" => SqlPermission.Function,
+            "TYPE" => SqlPermission.TableType,
+            _ => SqlPermission.None
+        };
+        if (arguments.GetValueOrDefault("@level2type") is null or NullLiteral or DefaultLiteral
+            && arguments.GetValueOrDefault("@level2name") is null or NullLiteral or DefaultLiteral)
+            return permission;
+
+        if (string.IsNullOrWhiteSpace(Text("@level2name"))) return SqlPermission.None;
+        return (parent, Kind("@level2type")) switch
+        {
+            ("TABLE" or "VIEW", "INDEX") => permission | SqlPermission.ManageIndex,
+            ("TABLE" or "VIEW", "TRIGGER") => permission | SqlPermission.Trigger,
+            ("TABLE" or "VIEW" or "FUNCTION", "COLUMN") => permission,
+            ("TABLE", "CONSTRAINT") => permission,
+            ("PROCEDURE" or "FUNCTION", "PARAMETER") => permission,
+            _ => SqlPermission.None
+        };
     }
 
     private void ValidateConditionalIfStatement(

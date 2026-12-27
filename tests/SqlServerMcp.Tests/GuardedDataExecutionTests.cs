@@ -133,19 +133,149 @@ public sealed class GuardedDataExecutionTests
     }
 
     [Fact]
-    public async Task FailurePreservesOriginalErrorAndPreviewRequiresConfirmedRollback()
+    public async Task FailedRollbackRetainsOriginalFailureAndWarnsAgainstRetry()
     {
-        var failed = new RecordingTransaction { FailRollback = true };
-        var original = new InvalidOperationException("execution failed");
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            GuardedDataTransaction.RunAsync(failed, false, () => throw original, default));
-        Assert.Same(original, error);
-        Assert.Equal(["rollback"], failed.Events);
+        var transaction = new RecordingTransaction { FailRollback = true };
+        var original = new SqlMcpException(ErrorCodes.SqlGuardRejected, "execution failed", "limit exceeded",
+            sqlErrorNumber: 207, lineNumber: 2, errorDetails: new { failedBatchIndex = 2 });
+        var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
+            GuardedDataTransaction.RunAsync(transaction, false, () => throw original, default));
 
-        var preview = new RecordingTransaction { FailRollback = true };
-        await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            GuardedDataTransaction.RunAsync(preview, true, () => Task.FromResult<object>(42), default));
-        Assert.Equal(["rollback"], preview.Events);
+        var details = AssertUnknown(error, "rollback");
+        Assert.Same(original, error.InnerException);
+        Assert.Contains(original.Message, error.Message);
+        Assert.Equal(original.Detail, error.Detail);
+        Assert.Equal(original.LineNumber, error.LineNumber);
+        Assert.Equal(original.SqlErrorNumber, error.SqlErrorNumber);
+        Assert.Equal("rollback failed", details.GetProperty("rollbackError").GetString());
+        Assert.Equal(original.ErrorCode, details.GetProperty("originalErrorCode").GetString());
+        Assert.Equal(2, details.GetProperty("originalErrorDetails").GetProperty("failedBatchIndex").GetInt32());
+        Assert.Equal(["rollback"], transaction.Events);
+    }
+
+    [Fact]
+    public async Task PreviewRequiresConfirmedRollback()
+    {
+        var transaction = new RecordingTransaction { FailRollback = true };
+        var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
+            GuardedDataTransaction.RunAsync(transaction, true, () => Task.FromResult<object>(42), default));
+        AssertUnknown(error, "rollback");
+        Assert.Equal("rollback failed", error.InnerException?.Message);
+        Assert.Equal(["rollback"], transaction.Events);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CommitFailureIsAmbiguousEvenIfCleanupSucceeds(bool failRollback)
+    {
+        var transaction = new RecordingTransaction { FailCommit = true, FailRollback = failRollback };
+        var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
+            GuardedDataTransaction.RunAsync(transaction, false, () => Task.FromResult<object>(42), default));
+        AssertUnknown(error, "commit");
+        Assert.Equal("commit failed", error.InnerException?.Message);
+        Assert.Equal(["commit", "rollback"], transaction.Events);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DetachedTransactionCannotConfirmRollback(bool preview)
+    {
+        var transaction = new RecordingTransaction { Detached = true };
+        var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
+            GuardedDataTransaction.RunAsync(transaction, preview, () => Task.FromResult<object>(42), default));
+        AssertUnknown(error, "transaction_state");
+        Assert.Empty(transaction.Events);
+    }
+
+    [Fact]
+    public async Task CancellationWithFailedRollbackDoesNotBecomeAnOrdinaryTimeout()
+    {
+        var transaction = new RecordingTransaction { FailRollback = true };
+        var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
+            GuardedDataTransaction.RunAsync(transaction, false, () => throw new OperationCanceledException(), default));
+
+        var details = AssertUnknown(error, "rollback");
+        Assert.IsType<OperationCanceledException>(error.InnerException);
+        Assert.Equal(ErrorCodes.SqlTimeout, details.GetProperty("originalErrorCode").GetString());
+        Assert.Equal(["rollback"], transaction.Events);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CleanupCannotConfirmOutcomeOfReplacedTransaction(bool failRollback)
+    {
+        var transaction = new RecordingTransaction { FailRollback = failRollback };
+        var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
+            GuardedDataTransaction.RunAsync(transaction, false,
+                () => throw TransactionOutcome.Changed(ErrorCodes.SqlGuardRejected), default));
+        var details = AssertUnknown(error, "transaction_state");
+        Assert.Equal(ErrorCodes.SqlGuardRejected, details.GetProperty("originalErrorCode").GetString());
+        Assert.Equal(["rollback"], transaction.Events);
+    }
+
+    [Fact]
+    public async Task UnconfirmedDeploymentCommitSkipsInspection()
+    {
+        var transaction = new RecordingTransaction { FailCommit = true };
+        var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
+            SqlMetadataService.CommitAndInspectDeploymentAsync(transaction, "SampleDb", "sample-hash", [], () =>
+            {
+                transaction.Events.Add("inspect");
+                return Task.FromResult<object>(42);
+            }));
+
+        AssertUnknown(error, "commit");
+        Assert.Equal(["commit", "rollback"], transaction.Events);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FailedDeploymentInspectionReportsCommitWithoutRetry(bool cancelled)
+    {
+        var transaction = new RecordingTransaction();
+        Exception failure = cancelled ? new OperationCanceledException() : new InvalidOperationException("snapshot failed");
+        var result = await SqlMetadataService.CommitAndInspectDeploymentAsync(
+            transaction, "SampleDb", "sample-hash", ["sample.before.sql"], () =>
+            {
+                transaction.Events.Add("inspect");
+                return Task.FromException<object>(failure);
+            });
+        Assert.Equal(["commit", "inspect"], transaction.Events);
+        var options = new SqlServerMcpOptions
+        {
+            Server = "offline.invalid", Database = "SampleDb", CredentialTarget = "unused",
+            Response = new ResponseOptions { Format = ResponseOptions.StructuredOnly }
+        };
+        var reply = JsonResponse.SuccessResult("deploy_tsql_script", result, options, null, 1, readOnlyOverride: false);
+        Assert.False(reply.IsError);
+        Assert.NotNull(reply.StructuredContent);
+        var response = reply.StructuredContent.Value;
+
+        Assert.True(response.GetProperty("ok").GetBoolean());
+        Assert.True(response.GetProperty("transactionCommitted").GetBoolean());
+        Assert.False(response.GetProperty("retryable").GetBoolean());
+        Assert.Contains("Do not retry", response.GetProperty("warning").GetString());
+        Assert.Equal("SampleDb", response.GetProperty("database").GetString());
+        Assert.Equal("sample-hash", response.GetProperty("source").GetProperty("scriptSha256").GetString());
+        Assert.Equal("sample.before.sql", response.GetProperty("backupFiles")[0].GetString());
+        Assert.Equal(failure.Message, response.GetProperty("errorDetails").GetProperty("message").GetString());
+    }
+
+    private static JsonElement AssertUnknown(SqlMcpException error, string stage)
+    {
+        Assert.Equal("TRANSACTION_OUTCOME_UNKNOWN", error.ErrorCode);
+        Assert.Contains("Do not retry", error.Hint);
+        Assert.NotEmpty(error.Suggestions);
+        var details = JsonSerializer.SerializeToElement(error.ErrorDetails, JsonResponse.Options);
+        Assert.Equal("unknown", details.GetProperty("transactionOutcome").GetString());
+        Assert.Equal(stage, details.GetProperty("stage").GetString());
+        Assert.False(details.GetProperty("rollbackConfirmed").GetBoolean());
+        Assert.False(details.GetProperty("retryable").GetBoolean());
+        return details;
     }
 
     [Theory]
@@ -219,9 +349,17 @@ public sealed class GuardedDataExecutionTests
     {
         internal readonly List<string> Events = [];
         internal bool FailRollback { get; init; }
+        internal bool FailCommit { get; init; }
+        internal bool Detached { get; init; }
         public override IsolationLevel IsolationLevel => IsolationLevel.ReadCommitted;
-        protected override DbConnection? DbConnection => null;
-        public override void Commit() => Events.Add("commit");
+        private readonly SqlConnection _connection = new();
+        protected override DbConnection? DbConnection => Detached ? null : _connection;
+
+        public override void Commit()
+        {
+            Events.Add("commit");
+            if (FailCommit) throw new InvalidOperationException("commit failed");
+        }
 
         public override void Rollback()
         {

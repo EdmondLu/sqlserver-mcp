@@ -30,7 +30,7 @@ public sealed class ReadonlySqlGuard
         ValidateReadonlySelect(
             sql,
             "Only one read-only SELECT or WITH CTE query is supported.",
-            allowOpenQuery: true,
+            isRemote: false,
             currentDatabase);
     }
 
@@ -39,7 +39,7 @@ public sealed class ReadonlySqlGuard
         ValidateReadonlySelect(
             sql,
             "Only one read-only SELECT or WITH CTE query can be explained.",
-            allowOpenQuery: true,
+            isRemote: false,
             currentDatabase, SqlPermission.Select | SqlPermission.Showplan);
     }
 
@@ -103,11 +103,9 @@ public sealed class ReadonlySqlGuard
         var effectiveDatabase = string.IsNullOrWhiteSpace(currentDatabase)
             ? _options.Database
             : currentDatabase;
-        var scope = TableScopeCollector.Collect(fragment);
         var objectVisitor = new GuardVisitor(
             _options.Security, _options.GetEffectiveAllowedDatabases(),
-            allowOpenQuery: false,
-            scope,
+            isRemote: false,
             currentDatabase: effectiveDatabase);
         fragment.Accept(objectVisitor);
         var allErrors = batchVisitor.Errors.Concat(objectVisitor.Errors).Distinct().ToArray();
@@ -143,7 +141,7 @@ public sealed class ReadonlySqlGuard
             });
     }
 
-    private void ValidateReadonlySelect(string sql, string parseHint, bool allowOpenQuery,
+    private void ValidateReadonlySelect(string sql, string parseHint, bool isRemote,
         string? currentDatabase = null, SqlPermission crossDatabasePermissions = SqlPermission.Select)
     {
         if (string.IsNullOrWhiteSpace(sql))
@@ -201,15 +199,13 @@ public sealed class ReadonlySqlGuard
         var effectiveDatabase = string.IsNullOrWhiteSpace(currentDatabase)
             ? _options.Database
             : currentDatabase;
-        var scope = TableScopeCollector.Collect(selectStatement);
         var visitor = new GuardVisitor(
             _options.Security, _options.GetEffectiveAllowedDatabases(),
-            allowOpenQuery,
-            scope,
+            isRemote,
             remoteSql => ValidateReadonlySelect(
                 remoteSql,
                 "The OPENQUERY text must contain one read-only SELECT or WITH CTE query.",
-                allowOpenQuery: false,
+                isRemote: true,
                 effectiveDatabase, crossDatabasePermissions),
             effectiveDatabase, crossDatabasePermissions);
         selectStatement.Accept(visitor);
@@ -263,110 +259,47 @@ public sealed class ReadonlySqlGuard
         };
     }
 
-    private sealed class TableScopeCollector : TSqlFragmentVisitor
+    private static IEnumerable<TableReferenceWithAlias> EnumerateTopLevelTables(TableReference source) => source switch
     {
-        public HashSet<string> Aliases { get; } = new(StringComparer.OrdinalIgnoreCase);
+        JoinTableReference join => EnumerateTopLevelTables(join.FirstTableReference)
+            .Concat(EnumerateTopLevelTables(join.SecondTableReference)),
+        JoinParenthesisTableReference group => EnumerateTopLevelTables(group.Join),
+        TableReferenceWithAlias table => [table],
+        _ => []
+    };
 
-        public HashSet<string> BareTableNames { get; } = new(StringComparer.OrdinalIgnoreCase);
-
-        public HashSet<string> TwoPartTableNames { get; } = new(StringComparer.OrdinalIgnoreCase);
-
-        public static TableScopeCollector Collect(TSqlFragment fragment)
-        {
-            var collector = new TableScopeCollector();
-            fragment.Accept(collector);
-            return collector;
-        }
-
-        public override void ExplicitVisit(NamedTableReference node)
-        {
-            if (!string.IsNullOrWhiteSpace(node.Alias?.Value))
-            {
-                Aliases.Add(node.Alias.Value);
-            }
-
-            var baseName = node.SchemaObject?.BaseIdentifier?.Value;
-            if (!string.IsNullOrWhiteSpace(baseName))
-            {
-                BareTableNames.Add(baseName);
-                var schemaName = node.SchemaObject?.SchemaIdentifier?.Value;
-                if (!string.IsNullOrWhiteSpace(schemaName))
-                {
-                    TwoPartTableNames.Add($"{schemaName}.{baseName}");
-                }
-            }
-
-            base.ExplicitVisit(node);
-        }
-
-        public override void ExplicitVisit(VariableTableReference node)
-        {
-            if (!string.IsNullOrWhiteSpace(node.Alias?.Value))
-            {
-                Aliases.Add(node.Alias.Value);
-            }
-
-            if (!string.IsNullOrWhiteSpace(node.Variable?.Name))
-            {
-                Aliases.Add(node.Variable.Name);
-            }
-
-            base.ExplicitVisit(node);
-        }
-
-        public override void ExplicitVisit(TableReferenceWithAlias node)
-        {
-            if (!string.IsNullOrWhiteSpace(node.Alias?.Value))
-            {
-                Aliases.Add(node.Alias.Value);
-            }
-
-            base.ExplicitVisit(node);
-        }
-
-        public override void ExplicitVisit(CommonTableExpression node)
-        {
-            if (!string.IsNullOrWhiteSpace(node.ExpressionName?.Value))
-            {
-                Aliases.Add(node.ExpressionName.Value);
-                BareTableNames.Add(node.ExpressionName.Value);
-            }
-
-            base.ExplicitVisit(node);
-        }
-    }
+    private static string? ExposedName(TableReferenceWithAlias source) =>
+        source.Alias?.Value ?? (source as NamedTableReference)?.SchemaObject.BaseIdentifier?.Value;
 
     private sealed class GuardVisitor : TSqlFragmentVisitor
     {
-        private static readonly HashSet<string> ServerLevelDmvPrefixes = new(StringComparer.OrdinalIgnoreCase)
-        {
+        private static readonly string[] ServerLevelDmvPrefixes =
+        [
             "sys.dm_exec_",
             "sys.dm_os_",
             "sys.dm_server_",
             "sys.dm_io_",
             "sys.dm_tran_"
-        };
+        ];
 
         private readonly SecurityOptions _security;
         private readonly IReadOnlyCollection<string> _allowedDatabases;
-        private readonly bool _allowOpenQuery;
-        private readonly TableScopeCollector _scope;
+        private readonly bool _isRemote;
         private readonly Action<string>? _validateOpenQuery;
         private readonly string? _currentDatabase;
         private readonly SqlPermission _crossDatabasePermissions;
+        private FromClause? _from;
 
         public GuardVisitor(
             SecurityOptions security, IReadOnlyCollection<string> allowedDatabases,
-            bool allowOpenQuery,
-            TableScopeCollector scope,
+            bool isRemote,
             Action<string>? validateOpenQuery = null,
             string? currentDatabase = null, SqlPermission crossDatabasePermissions = SqlPermission.Select)
         {
             _crossDatabasePermissions = crossDatabasePermissions;
             _security = security;
             _allowedDatabases = allowedDatabases;
-            _allowOpenQuery = allowOpenQuery;
-            _scope = scope;
+            _isRemote = isRemote;
             _validateOpenQuery = validateOpenQuery;
             _currentDatabase = currentDatabase;
         }
@@ -375,92 +308,146 @@ public sealed class ReadonlySqlGuard
 
         public bool HasCrossDatabaseRejection { get; private set; }
 
-        public override void ExplicitVisit(NamedTableReference node)
+        public override void Visit(TableReference node)
         {
-            ValidateSchemaObject(node.SchemaObject);
+            // Every admitted source must expose its objects as SchemaObjectName children
+            // or have a dedicated check below. Never treat an unknown rowset as local.
+            switch (node)
+            {
+                case NamedTableReference or VariableTableReference or SchemaObjectFunctionTableReference
+                    or QueryDerivedTable or InlineDerivedTable or QualifiedJoin or UnqualifiedJoin
+                    or JoinParenthesisTableReference or OdbcQualifiedJoinTableReference
+                    or PivotedTableReference or UnpivotedTableReference
+                    or OpenJsonTableReference or OpenXmlTableReference or OpenQueryTableReference
+                    or ChangeTableChangesTableReference or ChangeTableVersionTableReference
+                    or FullTextTableReference or SemanticTableReference:
+                case GlobalFunctionTableReference f when
+                    f.Name.Value.Equals("STRING_SPLIT", StringComparison.OrdinalIgnoreCase)
+                    || f.Name.Value.Equals("GENERATE_SERIES", StringComparison.OrdinalIgnoreCase):
+                case VariableMethodCallTableReference { MethodName.Value: "nodes" }:
+                    break;
+                case DataModificationTableReference:
+                    Errors.Add("Nested data modification is not allowed, including DML with OUTPUT as a table source.");
+                    break;
+                case AdHocTableReference:
+                    RejectExternalDataSource("OPENDATASOURCE");
+                    break;
+                case OpenRowsetTableReference or BulkOpenRowset or InternalOpenRowset or OpenRowsetCosmos:
+                    RejectExternalDataSource("OPENROWSET");
+                    break;
+                default:
+                    Errors.Add($"Unsupported table source: {node.GetType().Name}.");
+                    break;
+            }
+            base.Visit(node);
+        }
+
+        public override void ExplicitVisit(SchemaObjectName node)
+        {
+            ValidateIdentifier(node.Identifiers);
             base.ExplicitVisit(node);
         }
 
-        public override void ExplicitVisit(CreateIndexStatement node)
+        public override void ExplicitVisit(UserDataTypeReference node)
         {
-            ValidateSchemaObject(node.OnName);
+            // ScriptDom also classifies SQL Server's built-in sysname alias as a UDT.
+            if (node.Name.Identifiers is not ([{ Value: "sysname" }] or [{ Value: "sys" }, { Value: "sysname" }]))
+                Errors.Add("User-defined data types are not allowed.");
             base.ExplicitVisit(node);
         }
 
-        public override void ExplicitVisit(SchemaObjectFunctionTableReference node)
+        public override void ExplicitVisit(UserDefinedTypeCallTarget node) =>
+            Errors.Add("User-defined type methods are not allowed.");
+
+        public override void ExplicitVisit(UserDefinedTypePropertyAccess node) =>
+            Errors.Add("User-defined type properties are not allowed.");
+
+        public override void ExplicitVisit(PartitionFunctionCall node)
         {
-            ValidateSchemaObject(node.SchemaObject);
+            if (node.DatabaseName is { } database)
+                ValidateMultipartReference([database.Value, "$PARTITION", node.FunctionName.Value]);
             base.ExplicitVisit(node);
+        }
+
+        public override void ExplicitVisit(ColumnReferenceExpression node)
+        {
+            // The last component is the column, not part of its object qualifier.
+            if (node.MultiPartIdentifier?.Identifiers is { Count: >= 4 } ids)
+                ValidateMultipartReference(ids.SkipLast(1).Select(i => i.Value).ToArray());
+            base.ExplicitVisit(node);
+        }
+
+        public override void ExplicitVisit(SelectStarExpression node)
+        {
+            if (node.Qualifier?.Identifiers is { Count: >= 3 } ids)
+                ValidateIdentifier(ids);
+            base.ExplicitVisit(node);
+        }
+
+        public override void ExplicitVisit(PivotedTableReference node)
+        {
+            ValidateIdentifier(node.AggregateFunctionIdentifier.Identifiers);
+            base.ExplicitVisit(node);
+        }
+
+        public override void ExplicitVisit(QuerySpecification node)
+        {
+            var previous = _from;
+            _from = node.FromClause;
+            base.ExplicitVisit(node);
+            _from = previous;
         }
 
         public override void ExplicitVisit(FunctionCall node)
         {
-            if (node.CallTarget is MultiPartIdentifierCallTarget multiPart
-                && multiPart.MultiPartIdentifier?.Identifiers is { Count: > 0 } ids)
+            if (node.CallTarget is MultiPartIdentifierCallTarget target &&
+                target.MultiPartIdentifier.Identifiers is { Count: > 0 } ids &&
+                !IsStandaloneXmlMethod(node, ids))
             {
-                var fnName = node.FunctionName?.Value ?? string.Empty;
-                var isXmlColumnMethod = fnName is "value" or "query" or "exist" or "modify";
-                var display = string.Join(".", ids.Select(id => id.Value).Concat([fnName]));
-
-                if (ids.Count >= 4)
-                {
-                    Errors.Add($"Server-qualified / linked-server object reference '{display}' is not allowed.");
-                }
-                else if (ids.Count == 3)
-                {
-                    var p0 = ids[0].Value;
-                    var p1 = ids[1].Value;
-                    var p2 = ids[2].Value;
-                    var isScopedXmlCall = isXmlColumnMethod
-                        && !string.IsNullOrWhiteSpace(p0)
-                        && !string.IsNullOrWhiteSpace(p1)
-                        && !string.IsNullOrWhiteSpace(p2)
-                        && _scope.TwoPartTableNames.Contains($"{p0}.{p1}");
-                    if (!isScopedXmlCall)
-                    {
-                        ValidateMultipartReference(p0, p1, p2, fnName, 4, display);
-                    }
-                }
-                else if (ids.Count == 2)
-                {
-                    var p0 = ids[0].Value;
-                    var p1 = ids[1].Value;
-                    var isScopedXmlCall = isXmlColumnMethod
-                        && !string.IsNullOrWhiteSpace(p0)
-                        && !string.IsNullOrWhiteSpace(p1)
-                        && (_scope.Aliases.Contains(p0) || _scope.BareTableNames.Contains(p0));
-                    if (!isScopedXmlCall)
-                    {
-                        ValidateMultipartReference(null, p0, p1, fnName, 3, display);
-                    }
-                }
-                else if (ids.Count == 1)
-                {
-                    ValidateMultipartReference(null, null, ids[0].Value, fnName, 2, display);
-                }
+                ValidateMultipartReference([.. ids.Select(i => i.Value), node.FunctionName.Value]);
             }
-
+            else if (node.CallTarget is ExpressionCallTarget &&
+                     node.FunctionName.Value is not ("value" or "query" or "exist"))
+            {
+                Errors.Add("Only read-only XML methods are supported on expressions.");
+            }
             base.ExplicitVisit(node);
         }
 
-        public override void ExplicitVisit(AdHocTableReference node)
+        private bool IsStandaloneXmlMethod(FunctionCall call, IList<Identifier> ids)
         {
-            RejectExternalDataSource("OPENDATASOURCE");
-            base.ExplicitVisit(node);
+            // A multipart XML method and a database-qualified UDF have the same AST.
+            // Never infer an exemption for policy-bound v4 targets or remote SQL.
+            // The standalone validator retains scoped XML compatibility for direct callers.
+            if (_security.CrossDatabasePolicies is not null || _isRemote || _from is null ||
+                call.FunctionName.Value is not ("value" or "query" or "exist") ||
+                call.Parameters.Count != (call.FunctionName.Value == "value" ? 2 : 1) ||
+                call.Parameters.Any(p => p is not StringLiteral))
+                return false;
+
+            return _from.TableReferences.SelectMany(EnumerateTopLevelTables).Any(source => ids.Count switch
+            {
+                2 => ExposedName(source) == ids[0].Value,
+                3 => source is NamedTableReference { Alias: null } table &&
+                    table.SchemaObject.SchemaIdentifier?.Value == ids[0].Value &&
+                    table.SchemaObject.BaseIdentifier.Value == ids[1].Value,
+                _ => false
+            });
         }
 
         public override void ExplicitVisit(OpenQueryTableReference node)
         {
-            if (_security.CrossDatabasePolicies is not null &&
+            // Validate each sibling source independently. A remote query cannot open another link.
+            if (_isRemote || _validateOpenQuery is null)
+            {
+                Errors.Add("OPENQUERY is allowed only in a single local SELECT or WITH CTE query.");
+                return;
+            }
+            // V4 always supplies a policy map, even when the link allow-list is empty.
+            if ((_security.CrossDatabasePolicies is not null || _security.LinkedReadServers.Length != 0) &&
                 !_security.LinkedReadServers.Contains(node.LinkedServer?.Value, StringComparer.Ordinal))
             {
                 Errors.Add("OPENQUERY server is not in linkedReadServers.");
-                return;
-            }
-            if (!_allowOpenQuery || _validateOpenQuery is null)
-            {
-                Errors.Add("OPENQUERY is allowed only in a single guarded SELECT or WITH CTE query.");
-                base.ExplicitVisit(node);
                 return;
             }
 
@@ -477,74 +464,60 @@ public sealed class ReadonlySqlGuard
             base.ExplicitVisit(node);
         }
 
-        public override void ExplicitVisit(OpenRowsetTableReference node)
-        {
-            RejectExternalDataSource("OPENROWSET");
-            base.ExplicitVisit(node);
-        }
-
-        public override void ExplicitVisit(BulkOpenRowset node)
-        {
-            RejectExternalDataSource("OPENROWSET(BULK)");
-            base.ExplicitVisit(node);
-        }
-
         public override void ExplicitVisit(NextValueForExpression node)
         {
             Errors.Add("NEXT VALUE FOR is not allowed because advancing a sequence has persistent side effects.");
             base.ExplicitVisit(node);
         }
 
-        private void ValidateSchemaObject(SchemaObjectName name)
+        private void ValidateIdentifier(IList<Identifier> ids) =>
+            ValidateMultipartReference(ids.Select(i => i.Value).ToArray());
+
+        private void ValidateMultipartReference(string[] parts)
         {
-            if (name.Identifiers.Count == 0)
+            if (parts.Length == 0 || string.IsNullOrWhiteSpace(parts[^1]))
             {
+                Errors.Add("Missing object name.");
                 return;
             }
 
-            var display = string.Join(".", name.Identifiers.Select(identifier => identifier.Value));
-            ValidateMultipartReference(
-                name.ServerIdentifier?.Value,
-                name.DatabaseIdentifier?.Value,
-                name.SchemaIdentifier?.Value,
-                name.BaseIdentifier?.Value ?? string.Empty,
-                name.Identifiers.Count,
-                display);
-        }
-
-        private void ValidateMultipartReference(
-            string? serverName,
-            string? databaseName,
-            string? schemaName,
-            string baseName,
-            int partCount,
-            string display)
-        {
+            var display = string.Join(".", parts);
+            var baseName = parts[^1];
+            var schemaName = parts.Length >= 2 ? parts[^2] : null;
             if (baseName.StartsWith("##", StringComparison.Ordinal))
             {
                 Errors.Add($"Global temporary object '{baseName}' is not allowed; only local #temp state is permitted in guarded SQL.");
                 return;
             }
 
-            if (serverName is not null || partCount >= 4)
+            if (parts.Length >= 4)
             {
                 Errors.Add($"Server-qualified / linked-server object reference '{display}' is not allowed.");
                 return;
             }
 
-            if (databaseName is not null || partCount == 3)
+            if (parts.Length == 3)
             {
+                var databaseName = parts[0];
                 if (string.IsNullOrWhiteSpace(databaseName))
                 {
                     Errors.Add($"Malformed database-qualified object reference '{display}' is not allowed.");
                     return;
                 }
 
-                if (!_security.AllowCrossDatabase)
+                // An explicitly approved link has its own catalog and login mapping.
+                // The local policy dictionary only describes the originating connection.
+                var linkedCatalog = _isRemote && _security.LinkedReadServers.Length != 0;
+                if ((_isRemote || !_security.AllowSystemDatabases) &&
+                    SecurityOptions.SystemDatabases.Contains(databaseName.Trim()))
+                {
+                    Errors.Add($"System database reference '{databaseName}' is not allowed.");
+                    return;
+                }
+                if (!linkedCatalog && !_security.AllowCrossDatabase)
                 {
                     HasCrossDatabaseRejection = true;
-                    var isSameDb = !string.IsNullOrWhiteSpace(_currentDatabase)
-                        && string.Equals(databaseName, _currentDatabase, StringComparison.OrdinalIgnoreCase);
+                    var isSameDb = string.Equals(databaseName, _currentDatabase, StringComparison.Ordinal);
                     var sameDbNote = isSameDb
                         ? $" (matches current database '{_currentDatabase}'; omit database prefix and use schema.object)"
                         : string.Empty;
@@ -552,15 +525,7 @@ public sealed class ReadonlySqlGuard
                     return;
                 }
 
-                if (!_security.AllowSystemDatabases && SecurityOptions.SystemDatabases.Contains(databaseName))
-                {
-                    Errors.Add($"System database reference '{databaseName}' is not allowed.");
-                    return;
-                }
-                var allowed = _security.CrossDatabasePolicies is { } policies
-                    ? policies.TryGetValue(databaseName, out var other) && other.Has(_crossDatabasePermissions)
-                    : _allowedDatabases.Contains(databaseName, StringComparer.OrdinalIgnoreCase);
-                if (!allowed)
+                if (!linkedCatalog && !HasDatabasePermission(databaseName))
                 {
                     HasCrossDatabaseRejection = true;
                     Errors.Add($"Database '{databaseName}' lacks required cross-database permissions ({_crossDatabasePermissions}).");
@@ -577,6 +542,11 @@ public sealed class ReadonlySqlGuard
                 ValidateDmv(twoPartName);
             }
         }
+
+        private bool HasDatabasePermission(string databaseName) =>
+            _security.CrossDatabasePolicies is { } policies
+                ? policies.TryGetValue(databaseName, out var other) && other.Has(_crossDatabasePermissions)
+                : _allowedDatabases.Contains(databaseName, StringComparer.Ordinal);
 
         private void ValidateDmv(string twoPartName)
         {
@@ -596,7 +566,8 @@ public sealed class ReadonlySqlGuard
                 return;
             }
 
-            if (!_security.AllowServerLevelDmv && ServerLevelDmvPrefixes.Any(twoPartName.StartsWith))
+            if (!_security.AllowServerLevelDmv && ServerLevelDmvPrefixes.Any(prefix =>
+                    twoPartName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
             {
                 Errors.Add($"Server-level DMV query '{twoPartName}' is not allowed by config.");
             }
@@ -613,6 +584,20 @@ public sealed class ReadonlySqlGuard
         private WithCtesAndXmlNamespaces? _currentWithCtes;
 
         public List<string> Errors { get; } = [];
+
+        public override void Visit(TableReferenceWithAlias node)
+        {
+            if (node.Alias?.Value.StartsWith('#') == true)
+                Errors.Add("Table aliases cannot shadow local #temp targets.");
+            base.Visit(node);
+        }
+
+        public override void ExplicitVisit(CommonTableExpression node)
+        {
+            if (node.ExpressionName.Value.StartsWith('#'))
+                Errors.Add("CTE names cannot shadow local #temp targets.");
+            base.ExplicitVisit(node);
+        }
 
         public override void ExplicitVisit(UpdateStatement node)
         {
@@ -836,24 +821,15 @@ public sealed class ReadonlySqlGuard
                 return false;
             }
 
-            if (fromClause is not null)
-            {
-                var aliasMatches = fromClause.TableReferences
-                    .SelectMany(EnumerateTopLevelTables)
-                    .Where(table => GetAlias(table)?.Equals(targetName, StringComparison.OrdinalIgnoreCase) == true)
-                    .ToArray();
-                if (aliasMatches.Length == 1)
-                {
-                    return IsTempOrTableVarOrSingleLayerTempCte(aliasMatches[0], ctes);
-                }
+            if (fromClause is null)
+                return IsSingleLayerTempCte(targetName, ctes);
 
-                if (aliasMatches.Length > 1)
-                {
-                    return false;
-                }
-            }
-
-            return IsSingleLayerTempCte(targetName, ctes);
+            // Bind only to a unique source in this FROM. Falling back to a similarly
+            // named CTE can authorize a different target under another collation.
+            var matches = fromClause.TableReferences.SelectMany(EnumerateTopLevelTables)
+                .Where(source => ExposedName(source) == targetName)
+                .ToArray();
+            return matches is [var match] && IsTempOrTableVarOrSingleLayerTempCte(match, ctes);
         }
 
         private static bool IsTempOrTableVarOrSingleLayerTempCte(
@@ -878,7 +854,7 @@ public sealed class ReadonlySqlGuard
             }
 
             var matches = ctes.CommonTableExpressions
-                .Where(cte => string.Equals(cte.ExpressionName?.Value, cteName, StringComparison.OrdinalIgnoreCase))
+                .Where(cte => string.Equals(cte.ExpressionName?.Value, cteName, StringComparison.Ordinal))
                 .ToArray();
             if (matches.Length != 1)
             {
@@ -893,48 +869,6 @@ public sealed class ReadonlySqlGuard
             }
 
             return IsTempOrTableVariableTarget(querySpec.FromClause.TableReferences[0]);
-        }
-
-        private static string? GetAlias(TableReference reference)
-        {
-            return reference switch
-            {
-                NamedTableReference named => named.Alias?.Value,
-                VariableTableReference tableVar => tableVar.Alias?.Value,
-                _ => null
-            };
-        }
-
-        private static IEnumerable<TableReference> EnumerateTopLevelTables(TableReference reference)
-        {
-            switch (reference)
-            {
-                case NamedTableReference named:
-                    yield return named;
-                    break;
-                case VariableTableReference tableVar:
-                    yield return tableVar;
-                    break;
-                case JoinTableReference join:
-                    foreach (var table in EnumerateTopLevelTables(join.FirstTableReference))
-                    {
-                        yield return table;
-                    }
-
-                    foreach (var table in EnumerateTopLevelTables(join.SecondTableReference))
-                    {
-                        yield return table;
-                    }
-
-                    break;
-                case JoinParenthesisTableReference parenthesized:
-                    foreach (var table in EnumerateTopLevelTables(parenthesized.Join))
-                    {
-                        yield return table;
-                    }
-
-                    break;
-            }
         }
     }
 

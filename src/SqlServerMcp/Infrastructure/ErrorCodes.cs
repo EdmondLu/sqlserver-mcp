@@ -10,6 +10,7 @@ public static class ErrorCodes
     public const string SqlConnectionFailed = "SQL_CONNECTION_FAILED";
     public const string SqlTimeout = "SQL_TIMEOUT";
     public const string SqlLockTimeout = "SQL_LOCK_TIMEOUT";
+    public const string TransactionOutcomeUnknown = "TRANSACTION_OUTCOME_UNKNOWN";
     public const string SqlGuardRejected = "SQL_GUARD_REJECTED";
     public const string DeploymentNotAllowed = "DEPLOYMENT_NOT_ALLOWED";
     public const string DeploymentGuardRejected = "DEPLOYMENT_GUARD_REJECTED";

@@ -48,31 +48,17 @@ internal static class GuardedDataTransaction
             cancellationToken.ThrowIfCancellationRequested();
             result = await work();
             cancellationToken.ThrowIfCancellationRequested();
-            if (!rollbackOnly)
-            {
-                // Cancellation is observed up to the commit decision. Do not cancel finalization.
-                await transaction.CommitAsync(CancellationToken.None);
-            }
         }
-        catch
+        catch (Exception ex)
         {
-            try
-            {
-                await transaction.RollbackAsync(CancellationToken.None);
-            }
-            catch (Exception ex) when (ex is InvalidOperationException or DbException)
-            {
-                // XACT_ABORT or a lost connection may already have ended the transaction.
-                // Preserve the original failure and never report a successful rollback here.
-            }
+            await TransactionOutcome.RollbackAsync(transaction, ex);
             throw;
         }
 
         if (rollbackOnly)
-        {
-            // A preview is successful only after the server acknowledges the rollback.
-            await transaction.RollbackAsync(CancellationToken.None);
-        }
+            await TransactionOutcome.RollbackAsync(transaction);
+        else
+            await TransactionOutcome.CommitAsync(transaction);
         return result;
     }
 }

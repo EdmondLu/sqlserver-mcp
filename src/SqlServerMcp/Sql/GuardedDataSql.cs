@@ -60,12 +60,12 @@ internal static class GuardedDataSql
             };
 
             ValidateWrite(command.Write, policy.RequireWhere);
-            var visitor = new SourceVisitor(command.Write);
+            var visitor = new SourceVisitor(command.Write, policy);
             statement.Accept(visitor);
             required |= command.Operation | visitor.Required;
-            var target = ResolveTarget((DataModificationStatement)statement, command.Write);
-            // Execute exactly one validated statement per command, preserving literals and comments.
-            plan[i] = new GuardedDataStatement(sql.Substring(statement.StartOffset, statement.FragmentLength),
+            var target = ResolveTarget((DataModificationStatement)statement, command.Write, out var aliasCheck);
+            // Preserve the original DML, including literals and comments, after any alias check.
+            plan[i] = new GuardedDataStatement(aliasCheck + sql.Substring(statement.StartOffset, statement.FragmentLength),
                 statement.StartLine, command.Operation, target);
         }
 
@@ -78,17 +78,31 @@ internal static class GuardedDataSql
         return new GuardedDataPlan(plan, required);
     }
 
-    private static string ResolveTarget(DataModificationStatement statement, DataModificationSpecification write)
+    private static string ResolveTarget(DataModificationStatement statement, DataModificationSpecification write,
+        out string aliasCheck)
     {
+        aliasCheck = string.Empty;
         var name = ((NamedTableReference)write.Target).SchemaObject;
         if (name.Identifiers.Count == 1 && write is UpdateDeleteSpecificationBase { FromClause: { } from })
         {
             // Look only at aliases in the outer FROM. A nested subquery can reuse an alias.
-            var matches = from.TableReferences.SelectMany(OuterSources)
-                .Where(source => source.Alias?.Value == name.BaseIdentifier.Value).ToArray();
+            var target = name.BaseIdentifier.Value;
+            var candidates = from.TableReferences.SelectMany(OuterSources)
+                .Where(source => string.Equals(source.Alias?.Value, target, StringComparison.OrdinalIgnoreCase)).ToArray();
+            var matches = candidates.Length > 1
+                ? candidates.Where(source => source.Alias.Value == target).ToArray()
+                : candidates;
             if (matches is not [NamedTableReference table])
             {
                 throw Reject(write, "A joined write needs schema.table or a unique alias of a local table.");
+            }
+            var alias = table.Alias.Value;
+            if (alias != target)
+            {
+                // On a case-sensitive catalog the target could bind to a different, unqualified
+                // table. Check the actual identifier collation before running the unchanged DML.
+                aliasCheck = $"IF N'{target.Replace("'", "''")}' COLLATE CATALOG_DEFAULT <> N'{alias.Replace("'", "''")}' "
+                    + "THROW 51000, 'Write target and FROM alias must match in this database.', 1;\n";
             }
             name = table.SchemaObject;
         }
@@ -180,8 +194,24 @@ internal static class GuardedDataSql
     private static SqlMcpException Reject(TSqlFragment node, string reason)
         => new(ErrorCodes.SqlGuardRejected, reason, lineNumber: node.StartLine);
 
-    private sealed class SourceVisitor(DataModificationSpecification write) : TSqlFragmentVisitor
+    private sealed class SourceVisitor(DataModificationSpecification write, DatabasePolicy policy) : TSqlFragmentVisitor
     {
+        // SQL Server compatibility views can also resolve without the sys schema or via dbo.
+        // Use exact names so ordinary tables such as dbo.SystemEvents stay ordinary reads.
+        private static readonly HashSet<string> CompatibilityCatalogs = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "syscolumns", "syscomments", "sysconstraints", "sysdepends", "sysfilegroups", "sysfiles",
+            "sysforeignkeys", "sysfulltextcatalogs", "sysindexes", "sysindexkeys", "sysmembers",
+            "sysobjects", "syspermissions", "sysprotects", "sysreferences", "systypes", "sysusers"
+        };
+
+        private static readonly HashSet<string> ServerCompatibilityViews = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "sysaltfiles", "syscacheobjects", "syscharsets", "sysconfigures", "syscurconfigs", "sysdatabases",
+            "sysdevices", "syslanguages", "syslockinfo", "syslogins", "sysmessages", "sysoledbusers",
+            "sysopentapes", "sysperfinfo", "sysprocesses", "sysremotelogins", "sysservers"
+        };
+
         private static readonly HashSet<string> AllowedFunctions = new(StringComparer.OrdinalIgnoreCase)
         {
             "ABS", "AVG", "CEILING", "CHECKSUM", "CONCAT", "CONCAT_WS", "COUNT", "COUNT_BIG",
@@ -237,19 +267,36 @@ internal static class GuardedDataSql
         private void ValidateTable(NamedTableReference table)
         {
             var name = table.SchemaObject;
-            var systemSchema = string.Equals(name.SchemaIdentifier?.Value, "sys", StringComparison.OrdinalIgnoreCase);
-            var catalogSource = table != write.Target &&
-                (string.Equals(name.BaseIdentifier?.Value, "all_objects", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(name.BaseIdentifier?.Value, "objects", StringComparison.OrdinalIgnoreCase));
             if (name.Identifiers.Count is < 1 or > 2
                 || name.Identifiers.Any(i => string.IsNullOrWhiteSpace(i.Value) || i.Value.Length > 128
                     || i.Value.StartsWith('#') || i.Value.Trim() != i.Value)
-                || (systemSchema && !catalogSource)
                 || string.Equals(name.SchemaIdentifier?.Value, "INFORMATION_SCHEMA", StringComparison.OrdinalIgnoreCase)
                 || table.TableHints.Count != 0)
             {
                 throw Reject(table, "Use local user tables or aliases without database prefixes or table hints.");
             }
+
+            var schema = name.SchemaIdentifier?.Value;
+            var source = name.BaseIdentifier.Value;
+            if (string.Equals(schema, "sys", StringComparison.OrdinalIgnoreCase))
+            {
+                if (table == write.Target || !(source.Equals("all_objects", StringComparison.OrdinalIgnoreCase)
+                    || source.Equals("objects", StringComparison.OrdinalIgnoreCase)))
+                    throw Reject(table, "Only sys.objects and sys.all_objects are supported as DML sources.");
+            }
+            else
+            {
+                if (table == write.Target || (schema != null && !schema.Equals("dbo", StringComparison.OrdinalIgnoreCase)))
+                    return;
+                if (ServerCompatibilityViews.Contains(source))
+                    throw Reject(table, "Server compatibility views are not supported as DML sources.");
+                if (!CompatibilityCatalogs.Contains(source)) return;
+            }
+
+            // OpenDataConnectionAsync accepts only data operations and SELECT. Check the
+            // additional catalog permission here, before any connection is requested.
+            if (!policy.Has(SqlPermission.ViewDefinition))
+                throw Reject(table, "Reading a catalog in DML requires VIEW DEFINITION.");
         }
     }
 }

@@ -179,7 +179,7 @@ public sealed partial class SqlMetadataService
             IsolationLevel.ReadCommitted, token);
         return await GuardedDataTransaction.RunAsync(transaction, rollbackOnly, async () =>
         {
-            const string check = "SELECT CASE WHEN @@TRANCOUNT = 1 AND XACT_STATE() = 1 THEN CURRENT_TRANSACTION_ID() END;";
+            const string check = TransactionOutcome.ReadIdSql;
             var setup = $"SET XACT_ABORT ON; SET NOCOUNT ON; SET ANSI_NULLS ON; SET QUOTED_IDENTIFIER ON; SET LOCK_TIMEOUT {_options.Limits.LockTimeoutMs};";
             await using var state = CreateCommand(connection, setup + check);
             state.Transaction = transaction;
@@ -192,8 +192,7 @@ public sealed partial class SqlMetadataService
             state.CommandText = check;
             if (transaction.Connection == null || !transactionId.Equals(await state.ExecuteScalarAsync(token)))
             {
-                throw new SqlMcpException(ErrorCodes.SqlGuardRejected,
-                    "The transaction ended or changed unexpectedly. Verify the outcome before retrying.");
+                throw TransactionOutcome.Changed(ErrorCodes.SqlGuardRejected);
             }
 
             EnsureQueryResultBudget(result, "Reduce the data operation or the returned procedure results.");

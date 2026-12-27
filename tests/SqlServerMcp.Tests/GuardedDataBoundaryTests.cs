@@ -1,5 +1,6 @@
 using System.Data;
 using Microsoft.Data.SqlClient;
+using Microsoft.SqlServer.TransactSql.ScriptDom;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
@@ -53,6 +54,47 @@ public sealed class GuardedDataBoundaryTests
         Assert.Equal(SqlPermission.Insert | SqlPermission.Select, plan.Required);
     }
 
+    [Theory]
+    [InlineData("INSERT dbo.Sample SELECT TOP (10) object_id FROM sys.all_objects")]
+    [InlineData("UPDATE dbo.Sample SET Qty = (SELECT COUNT(*) FROM [sys].[objects]) WHERE Id = 1")]
+    [InlineData("WITH src AS (SELECT id FROM sysobjects) INSERT dbo.Sample SELECT id FROM src")]
+    [InlineData("DELETE dbo.Sample WHERE Id IN (SELECT id FROM dbo.[SysComments])")]
+    public void CatalogReadsRequireViewDefinitionBeforeOpeningADataConnection(string sql)
+    {
+        var error = Assert.Throws<SqlMcpException>(() => Plan(sql, true));
+        Assert.Equal(ErrorCodes.SqlGuardRejected, error.ErrorCode);
+        Assert.Contains("VIEW DEFINITION", error.Message);
+
+        var plan = Plan(sql, true, "SELECT", "VIEW DEFINITION", "INSERT", "UPDATE", "DELETE");
+        Assert.Equal(SqlPermission.Select | Assert.Single(plan.Statements).Operation, plan.Required);
+        Assert.Throws<SqlMcpException>(() => Plan(sql, true, "VIEW DEFINITION", "INSERT", "UPDATE", "DELETE"));
+    }
+
+    [Theory]
+    [InlineData("sys.dm_exec_sessions")]
+    [InlineData("sys.sql_modules")]
+    [InlineData("INFORMATION_SCHEMA.TABLES")]
+    [InlineData("sysprocesses")]
+    [InlineData("dbo.syscacheobjects")]
+    public void CatalogGrantDoesNotEnableDiagnosticOrOtherSystemSources(string source)
+    {
+        var error = Assert.Throws<SqlMcpException>(() =>
+            Plan($"INSERT dbo.Sample SELECT COUNT(*) FROM {source}", true, "SELECT", "VIEW DEFINITION", "INSERT"));
+        Assert.Equal(ErrorCodes.SqlGuardRejected, error.ErrorCode);
+    }
+
+    [Theory]
+    [InlineData("dbo.objects")]
+    [InlineData("dbo.all_objects")]
+    [InlineData("demo.syscomments")]
+    [InlineData("demo.sysprocesses")]
+    [InlineData("dbo.SystemEvents")]
+    public void OrdinaryTablesKeepNormalReadPermissions(string source)
+    {
+        var plan = Plan($"INSERT dbo.Sample SELECT COUNT(*) FROM {source}", true, "SELECT", "INSERT");
+        Assert.Equal(SqlPermission.Select | SqlPermission.Insert, plan.Required);
+    }
+
     [Fact]
     public void BatchPreservesLiteralsAndCountsEachOperationOnce()
     {
@@ -97,7 +139,45 @@ public sealed class GuardedDataBoundaryTests
     }
 
     [Theory]
+    [InlineData("UPDATE T SET Qty = 1 FROM dbo.Sample AS t WHERE t.Id = 1")]
+    [InlineData("DELETE T FROM dbo.Sample AS t WHERE t.Id = 1")]
+    public void CaseOnlyAliasMatchChecksCatalogCollationBeforeWriting(string sql)
+    {
+        var statement = Assert.Single(Plan(sql, true).Statements);
+        Assert.Equal("[dbo].[Sample]", statement.Target);
+        Assert.StartsWith("IF N'T' COLLATE CATALOG_DEFAULT <> N't' THROW ", statement.Sql);
+        Assert.EndsWith(sql, statement.Sql);
+    }
+
+    [Fact]
+    public void QuotedAliasCheckKeepsExactlyOneWriteBeforeTheRowCount()
+    {
+        const string sql = "DELETE [T's] FROM dbo.Sample AS [t's] WHERE [t's].Id = 1";
+        var statement = Assert.Single(Plan(sql, true).Statements);
+        using var command = new SqlCommand();
+        SqlMetadataService.ConfigureCountedDml(command, statement);
+
+        var parser = new TSql180Parser(initialQuotedIdentifiers: true);
+        var script = Assert.IsType<TSqlScript>(parser.Parse(new StringReader(command.CommandText), out var errors));
+        Assert.Empty(errors);
+        Assert.Collection(Assert.Single(script.Batches).Statements,
+            check => Assert.IsType<ThrowStatement>(Assert.IsType<IfStatement>(check).ThenStatement),
+            write => Assert.IsType<DeleteStatement>(write),
+            count => Assert.IsType<SetVariableStatement>(count));
+    }
+
+    [Fact]
+    public void CaseDistinctAliasesPreferTheExactOuterTarget()
+    {
+        const string sql = "DELETE T FROM dbo.Seed t JOIN dbo.Sample T ON t.Id = T.Id WHERE t.Id = 1";
+        var statement = Assert.Single(Plan(sql, true).Statements);
+        Assert.Equal("[dbo].[Sample]", statement.Target);
+        Assert.Equal(sql, statement.Sql);
+    }
+
+    [Theory]
     [InlineData("UPDATE t SET Qty = 1 FROM dbo.Sample a WHERE a.Id = 2")]
+    [InlineData("DELETE Ab FROM dbo.Sample aB JOIN dbo.Seed AB ON aB.Id = AB.Id WHERE AB.Id = 1")]
     [InlineData("UPDATE t SET Qty = 1 FROM dbo.Sample t JOIN dbo.Other t ON 1=1 WHERE t.Id = 1")]
     [InlineData("DELETE t FROM (SELECT Id FROM dbo.Sample) t WHERE t.Id = 1")]
     [InlineData("WITH sample AS (SELECT * FROM dbo.Sample) DELETE sample WHERE Id = 2")]

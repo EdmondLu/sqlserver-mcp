@@ -6,6 +6,18 @@ namespace SqlServerMcp.Tests;
 
 public sealed class DeploymentPermissionTests
 {
+    [Fact]
+    public void DeploymentRequiresTheExactAuthorizedDatabaseAndWritableState()
+    {
+        SqlMetadataService.VerifyDeploymentTarget("Sample", "Sample", "READ_WRITE");
+        foreach (var (database, state) in new[] { ("sample", "READ_WRITE"), ("Sample", "READ_ONLY"), ("Sample", "") })
+        {
+            var error = Assert.Throws<SqlMcpException>(() =>
+                SqlMetadataService.VerifyDeploymentTarget("Sample", database, state));
+            Assert.Equal(ErrorCodes.DeploymentNotAllowed, error.ErrorCode);
+        }
+    }
+
     private static readonly string[] DeploymentPermissions =
     [
         "PROCEDURE", "FUNCTION", "VIEW", "TRIGGER", "TYPE",
@@ -111,12 +123,55 @@ public sealed class DeploymentPermissionTests
     [InlineData("ALTER TABLE", "MANAGE INDEX", AddTableProperty)]
     [InlineData("ALTER TABLE", "TRIGGER",
         "EXEC sys.sp_dropextendedproperty N'Note', N'SCHEMA', N'dbo', N'TABLE', N'Sample', N'TRIGGER', N'Tr';")]
+    [InlineData("ALTER TABLE", "MANAGE INDEX",
+        "EXEC sys.sp_updateextendedproperty N'Note', 1, N'SCHEMA', N'dbo', N'TABLE', N'Sample', N'index  ', N'IX';")]
+    [InlineData("VIEW", "TRIGGER",
+        "EXEC sys.sp_dropextendedproperty N'Note', N'SCHEMA', N'dbo', @level2name=N'Tr', @level1name=N'V', @level2type=N'TRIGGER ', @level1type=N'VIEW';")]
     public void CompoundOperationsRequireBothGrants(string first, string second, string sql)
     {
         var guard = new DdlDeploymentSqlGuard(Target(first, second));
         Assert.Single(guard.ValidateAndBuildPlan(sql).Batches);
         AssertMissing(Target(first), sql, second);
         AssertMissing(Target(second), sql, first);
+    }
+
+    [Theory]
+    [InlineData("ALTER TABLE", "N'TABLE', N'Sample', N'COLUMN', N'Id'")]
+    [InlineData("ALTER TABLE", "N'TABLE', N'Sample', N'CONSTRAINT', N'CK_Sample'")]
+    [InlineData("VIEW", "N'VIEW', N'V', @level2type=NULL, @level2name=DEFAULT")]
+    [InlineData("PROCEDURE", "N'PROCEDURE', N'P', @level2name=N'@id', @level2type=N'PARAMETER'")]
+    [InlineData("FUNCTION", "N'FUNCTION', N'F'")]
+    [InlineData("ALTER TABLE", "N'TABLE ', N'Sample', N'COLUMN ', N'Id'")]
+    public void ExtendedPropertyChildrenCanInheritTheirParentGrant(string grant, string target)
+    {
+        var guard = new DdlDeploymentSqlGuard(Target(grant));
+        Assert.Single(guard.ValidateAndBuildPlan(
+            $"EXEC sys.sp_addextendedproperty N'Note', NULL, N'SCHEMA', N'dbo', {target};").Batches);
+    }
+
+    [Theory]
+    [InlineData("N'UNKNOWN', N'Child'")]
+    [InlineData("N'PARAMETER', N'@p'")]
+    [InlineData("N'INDEX', NULL")]
+    [InlineData("N'COLUMN'")]
+    [InlineData("1, N'Child'")]
+    [InlineData("@level2name=N'Child'")]
+    [InlineData("@level2type=N'COLUMN', @level2name=N'Id', @LEVEL2TYPE=N'INDEX'")]
+    [InlineData("@level1type=N'VIEW'")]
+    [InlineData("@value=N'invalid'")]
+    public void ExtendedPropertyRejectsUnknownLevelsAndInvalidBindingsEvenWithAllGrants(string tail)
+    {
+        AssertRejected(Target(DeploymentPermissions),
+            $"EXEC sys.sp_dropextendedproperty N'Note', N'SCHEMA', N'dbo', N'TABLE', N'Sample', {tail};");
+    }
+
+    [Theory]
+    [InlineData("N'SCHEMA', N'other', N'TABLE', N'Sample'")]
+    [InlineData("N'UNKNOWN', N'dbo', N'TABLE', N'Sample'")]
+    [InlineData("N'SCHEMA', N'dbo', N'UNKNOWN', N'Sample', N'INDEX', N'IX'")]
+    public void ExtendedPropertyRequiresAKnownParentInAnAllowedSchema(string target)
+    {
+        AssertRejected(Target(DeploymentPermissions), $"EXEC sys.sp_addextendedproperty N'Note', 1, {target};");
     }
 
     [Fact]
@@ -168,6 +223,23 @@ public sealed class DeploymentPermissionTests
 
         Assert.Equal(0, reader.Attempts);
         Assert.Equal(ErrorCodes.DeploymentNotAllowed, error.ErrorCode);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CatalogSeedBatchChecksDefinitionGrantBeforeConnectionLookup(bool dryRun)
+    {
+        const string sql = "INSERT dbo.Sample VALUES (1); INSERT dbo.Sample SELECT TOP (1) object_id FROM sys.objects;";
+        var reader = new RejectingReader();
+        var limited = new SqlBackend(Target("INSERT", "SELECT"), reader).Metadata;
+        var error = await Assert.ThrowsAsync<SqlMcpException>(() => limited.ExecuteDmlAsync(sql, dryRun, default));
+        Assert.Equal(ErrorCodes.SqlGuardRejected, error.ErrorCode);
+        Assert.Equal(0, reader.Attempts);
+
+        var allowed = new SqlBackend(Target("INSERT", "SELECT", "VIEW DEFINITION"), reader).Metadata;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => allowed.ExecuteDmlAsync(sql, dryRun, default));
+        Assert.Equal(1, reader.Attempts);
     }
 
     [Fact]
