@@ -11,8 +11,11 @@ All notable changes to this project are documented here.
 - Target .NET 10 on Windows and macOS. Build and run from source using the [v4 guide](README.md) and [synthetic configuration](docs/examples/v4.sample.json).
 - **Breaking change.** Use one JSON file with `configVersion: 1` and named peer connections. Replace repeated `--read-only-config` flags and prefixed database routes with explicit `connection` and `database` arguments. Supply both target pairs for `compare_modules` and split metadata batches by target.
 - Add offline `list_connections`, per-database profiles for 16 operations, optional low-code and FastReport groups, and separate checks for cross-database reads and deployment statements.
-- Add guarded `execute_dml` and `execute_procedure`. Both execute and request rollback by default. Deployment remains opt-in per database and `deploy_tsql_script` requires explicit `dryRun: true` for a preview.
+- Add guarded `execute_dml` and `execute_procedure`. Both execute and request rollback by default. Unconfirmed transaction outcomes are marked non-retryable. A failed inspection after a confirmed deployment reports the commit and a warning.
 - Add local `manage` and `cred` commands, an encrypted credential vault and one-time import from the local system store. Policy and credential changes can take effect on the next call. Changes to connection IDs, tool groups or logging require a restart and client tool refresh.
+- Check nested SQL sources, deployment sub-operations and catalog access. Validate each linked read against its own remote context. Reject conflicting batch arguments before opening a connection.
+- Keep in-flight calls on their configuration snapshot. Detect equal-size vault changes and report pending restarts through `list_connections`. Preserve response formats on early errors.
+- Restore outgoing table dependencies, retain targets in follow-up requests and flag incomplete low-code results. Build self-contained Windows x64 and macOS ARM64 packages after both platform test jobs.
 
 ## 3.1.0 - Unreleased
 

@@ -6,32 +6,52 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    runs-on: windows-latest
+  test:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
-      - run: dotnet test SqlServerMcp.sln --nologo
-      - name: Publish
-        shell: pwsh
+      - run: dotnet test SqlServerMcp.sln -c Release --nologo
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: node --test tests/SqlServerMcp.Tests/ManagementWeb.test.mjs
+
+  release:
+    needs: test
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Publish self-contained packages
+        shell: bash
         run: |
-          dotnet publish src\SqlServerMcp\SqlServerMcp.csproj -c Release -r win-x64 --self-contained false -o artifacts\publish
-          Copy-Item docs\sqlserver_mcp.example.json artifacts\publish\sqlserver_mcp.example.json
-          New-Item -ItemType Directory -Force artifacts\publish\docs\examples | Out-Null
-          Copy-Item docs\examples\v4.sample.json artifacts\publish\docs\examples
-          Copy-Item docs\v4-acceptance.md artifacts\publish\docs
-          Copy-Item SECURITY.md,CONTRIBUTING.md,CHANGELOG.md artifacts\publish
-          Copy-Item LICENSE artifacts\publish\LICENSE
-          Copy-Item README.md artifacts\publish\README.md
-          Copy-Item README.zh-CN.md artifacts\publish\README.zh-CN.md
-          Compress-Archive -Path artifacts\publish\* -DestinationPath artifacts\sqlserver-mcp-win-x64.zip
+          mkdir artifacts
+          for rid in win-x64 osx-arm64; do
+            out="artifacts/$rid"
+            dotnet publish src/SqlServerMcp/SqlServerMcp.csproj -c Release -r "$rid" --self-contained true -o "$out"
+            mkdir -p "$out/docs/examples"
+            cp docs/examples/v4.sample.json "$out/docs/examples/"
+            cp docs/v4-acceptance.md "$out/docs/"
+            cp docs/sqlserver_mcp.example.json SECURITY.md CONTRIBUTING.md CHANGELOG.md LICENSE README.md README.zh-CN.md "$out/"
+            (cd "$out" && zip -qr "../sqlserver-mcp-$rid.zip" .)
+          done
       - name: Create GitHub release
-        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create $env:GITHUB_REF_NAME artifacts\sqlserver-mcp-win-x64.zip --title $env:GITHUB_REF_NAME --generate-notes
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            artifacts/sqlserver-mcp-win-x64.zip artifacts/sqlserver-mcp-osx-arm64.zip \
+            --title "$GITHUB_REF_NAME" --generate-notes

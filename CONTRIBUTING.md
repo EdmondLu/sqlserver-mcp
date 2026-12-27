@@ -4,12 +4,13 @@ Use a focused branch and synthetic fixtures. Read the [v4 usage guide](README.md
 
 ## Build and test
 
-Use the .NET 10 SDK on Windows or macOS. Both projects target `net10.0`. Run these commands from the repository root.
+Use the .NET 10 SDK and Node.js 24 on Windows or macOS. Both projects target `net10.0`. Run these commands from the repository root.
 
 ```sh
 dotnet restore SqlServerMcp.sln
 dotnet build SqlServerMcp.sln --no-restore
 dotnet test SqlServerMcp.sln --no-build
+node --test tests/SqlServerMcp.Tests/ManagementWeb.test.mjs
 ```
 
 For a focused pass after building, use `dotnet test SqlServerMcp.sln --no-build --filter FullyQualifiedName~V4IntegrationTests`. For parallel builds, pass the same dedicated `--artifacts-path` to restore, build and test. Adjust the DLL path below if you change the output layout.

@@ -57,9 +57,11 @@ The server accepts one UTF-8 JSON file via `--config`. Unknown fields and duplic
 
 | Change | When it applies |
 | --- | --- |
-| Profile, database list, extensions, server, driver, credential, limits or response format | The process checks file timestamps and sizes at the next tool call. In-flight calls keep their snapshot. |
-| Add, remove or rename a connection ID, change `toolGroups` or `logging` | Restart the MCP process and refresh the client's tool list. Calls can return `CONFIG_INVALID` until then. |
+| Profile, database list, extensions, server, driver, credential, limits or response format | The next tool call checks content hashes of the configuration and encrypted vault. In-flight calls keep their snapshot. |
+| Add, remove or rename a connection ID, change `toolGroups` or `logging` | `list_connections` returns `restartRequired: true` and the reasons, withholding the target list. Other tools return `CONFIG_INVALID`. Restart MCP and refresh the client's tool list. |
 | `reload_connection` with an existing `connection` | Refreshes the selected connection and others sharing its credential, including cached credentials, pools and metadata. It cannot apply changes that require restart. |
+
+Compare `savedRevision` and `effectiveRevision` (also returned as `revision`) in `list_connections`. These identify the configuration file only. Rotating a credential alone leaves both unchanged.
 
 ## Pick the right tool
 
@@ -109,7 +111,9 @@ No built-in profile grants `EXECUTE`. To allow procedure calls, add `EXECUTE` to
 
 **Cross-database reads** are opt-in. In guarded SQL use `schema.object` by default. A three-part reference requires `allowCrossDatabase` on the starting profile and a database listed with `SELECT` on that same connection. Four-part references are rejected. `OPENQUERY` has a separate `linkedReadServers` allow-list. SQL text cannot select another MCP connection. Direct writes, procedure calls and deployment stay on the explicitly selected database.
 
-**Set the mode explicitly.** Only use the following tools on approved targets. All three require authorization even in preview or rollback mode.
+Use the exact case of database and linked server names. Each approved `OPENQUERY` source accepts a single read-only query. Remote database access depends on the linked login mapping. For ambiguous XML column methods use `(t.doc).value(...)` or an explicit XML cast.
+
+**Set the mode explicitly.** Only use the following tools on approved targets. All three require authorization even in preview or rollback mode. Transaction checks use `CURRENT_TRANSACTION_ID()` on SQL Server 2016 or later.
 
 | Tool | Default behavior | Scope |
 | --- | --- | --- |
@@ -118,6 +122,8 @@ No built-in profile grants `EXECUTE`. To allow procedure calls, add `EXECUTE` to
 | `deploy_tsql_script` | **Preview by default.** Set `dryRun: false` explicitly to apply changes. Keep `dryRun: true` to inspect the target without executing DDL or writing backups. | Provide exactly one of `script` or `filePath`. Execution captures available before-images and runs the `GO` batches in one transaction. |
 
 Deployment rejects standalone module/type drops, `DROP TABLE`, `TRUNCATE TABLE`, `DROP COLUMN`, top-level data changes and arbitrary `EXEC`. Review even paired replacements and permitted column, constraint, trigger and index changes. Procedures, triggers and ownership chains can cause indirect writes. Rollback cannot recall external messages, restore allocated identity values or undo work already committed by a procedure. See [Security](SECURITY.md) before enabling writes.
+
+**Avoid automatic retries.** For `TRANSACTION_OUTCOME_UNKNOWN`, check database state and external effects first. If deployment returns `transactionCommitted: true` with a post-commit warning, the change was committed. Run the verification separately.
 
 For data changes supply either `sql` or an absolute `sqlFile` ending in .sql. Target a local user table in the selected database. Call procedures with a schema-qualified name and named parameters. Check indirect effects in an isolated environment before committing changes.
 
