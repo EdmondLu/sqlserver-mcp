@@ -43,6 +43,7 @@ internal sealed class SourceCoverage(string source)
     public bool Truncated { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Dictionary<string, string>? BindingStatus { get; set; }
+    internal HashSet<string> AmbiguousEditorFields { get; } = new(StringComparer.Ordinal);
     public string Status => !Searched ? "unavailable" : Truncated ? "truncated" :
         Missing.Count > 0 || Issues.Count > 0 ? "partial" : "searched";
 }
@@ -141,7 +142,7 @@ internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependenc
                 selected?.Id, keyword, modules, maximum, readLength, out var path);
             var rows = await ReadAsync(command, coverage, maximum, token, optional: true);
             var charts = inspect && bindingFields != null && source.Table == DyncUiAdapter.Chart &&
-                coverage.Status == "searched" ? DyncUiAdapter.IndexCharts(rows) : null;
+                coverage.Status == "searched" ? DyncUiAdapter.IndexCharts(rows, bindingFields, coverage.AmbiguousEditorFields) : null;
             foreach (var row in rows)
             {
                 token.ThrowIfCancellationRequested();
@@ -194,8 +195,12 @@ internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependenc
                 source.Issues.Add("no_json_config");
             var matched = page.Evidence.Where(e => e.Table == table)
                 .SelectMany(e => e.Bindings ?? []).Select(b => b.Field).ToHashSet(StringComparer.Ordinal);
-            var unmatched = source.Status == "searched" ? "no_matching_binding" : "inconclusive";
-            source.BindingStatus = fields.ToDictionary(f => f, f => matched.Contains(f) ? "matched" : unmatched,
+            // Editor ambiguity affects only the referenced fields, even when focus drops the editor rows.
+            var complete = source.Status == "searched";
+            if (source.AmbiguousEditorFields.Count > 0)
+                source.Issues.Add("ambiguous_editor");
+            source.BindingStatus = fields.ToDictionary(f => f, f => matched.Contains(f) ? "matched" :
+                complete && !source.AmbiguousEditorFields.Contains(f) ? "no_matching_binding" : "inconclusive",
                 StringComparer.Ordinal);
         }
     }
@@ -381,7 +386,7 @@ internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependenc
                 try
                 {
                     bindings = DyncUiAdapter.ParseBindings(value, labels.GetValueOrDefault("control_name"),
-                        DyncUiAdapter.BindingLimit, out var clipped, bindingFields, charts);
+                        DyncUiAdapter.BindingLimit, out var clipped, bindingFields, charts, coverage.AmbiguousEditorFields);
                     jsonStatus = bindings == null ? "unsupported_json" : clipped ? "bindings_clipped" : "parsed";
                 }
                 catch (JsonException)

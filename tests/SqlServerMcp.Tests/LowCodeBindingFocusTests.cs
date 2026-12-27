@@ -163,6 +163,63 @@ public sealed class LowCodeBindingFocusTests
         Assert.Equal([true, false], all.Where(b => b.Property == "disabled").Select(b => b.Value.GetBoolean()));
     }
 
+    [Theory]
+    [InlineData("focused")]
+    [InlineData("full")]
+    public async Task FieldStatusDistinguishesSharedEditorsFromUnrelatedFieldsInEachCopy(string detailLevel)
+    {
+        const string design = """
+            [{"control_name":"a","json_config":{"_$hs_change":"edit"}},
+             {"control_name":"grid","json_config":{"columnsConfig":[
+               {"control_name":"a","prop":"x","hidden":true},{"control_name":"a","prop":"y"}]}}]
+            """;
+        var grid = Control("grid", """{"columnsConfig":[{"control_name":"a","prop":"x"}]}""");
+        var child = Control("a", """{"_$hs_change":"edit"}""");
+        var result = await Inspect(design, ["x", "y", "absent"], [child, grid, child], [Script("edit", "1")],
+            detailLevel: detailLevel);
+        var page = Coverage(result, DyncUiAdapter.Page);
+        var chart = Coverage(result, DyncUiAdapter.Chart);
+        Assert.Equal("matched", page.BindingStatus!["x"]);
+        Assert.Equal("inconclusive", page.BindingStatus["y"]);
+        Assert.Equal("inconclusive", chart.BindingStatus!["x"]);
+        Assert.Equal("no_matching_binding", chart.BindingStatus["y"]);
+        foreach (var source in new[] { page, chart })
+        {
+            Assert.Contains("ambiguous_editor", source.Issues);
+            Assert.Equal("no_matching_binding", source.BindingStatus!["absent"]);
+        }
+        Assert.True(result.Incomplete);
+        var evidence = Assert.Single(result.Pages).Evidence;
+        Assert.Equal("hidden", Assert.Single(evidence.SelectMany(e => e.Bindings ?? [])).Property);
+        if (detailLevel == "full")
+        {
+            Assert.Equal(design, Assert.Single(evidence, e => e.Table == DyncUiAdapter.Page).Snippet);
+            Assert.Equal(3, evidence.Count(e => e.Table == DyncUiAdapter.Chart));
+            Assert.Contains(evidence, e => e.Table == DyncUiAdapter.Code);
+        }
+        else
+            Assert.DoesNotContain(evidence, e => e.Table == DyncUiAdapter.Code);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" ")]
+    public async Task FocusKeepsDisabledNameWithoutAReliableRowId(string? id)
+    {
+        var body = Script("edit", "1");
+        body["sourceId"] = id;
+        var name = Hit("name", "edit(row)");
+        name["sourceId"] = id;
+        name["s_name"] = "edit(row)";
+        name["s_usable"] = "0";
+        var result = await Inspect("""{"field":"x","disabled":"edit"}""", ["x"], scripts: [body, name]);
+        var evidence = Assert.Single(result.Pages).Evidence;
+        Assert.Null(Assert.Single(evidence.SelectMany(e => e.Bindings ?? [])).MatchingScriptId);
+        Assert.Contains(evidence, e => e.Column == "script" && e.Labels["usable"] == "1");
+        Assert.Contains(evidence, e => e.Column == "name" && e.Labels["usable"] == "0");
+    }
+
     [Fact]
     public async Task AmbiguousOrIncompleteEditorMappingsNeverInferAField()
     {
@@ -178,6 +235,8 @@ public sealed class LowCodeBindingFocusTests
         {
             var result = await Inspect(design, ["x"], rows, maxRows: rows.Contains(more) ? 2 : 500);
             Assert.Empty(result.Pages.Single().Evidence.SelectMany(e => e.Bindings ?? []));
+            Assert.Equal("inconclusive", Coverage(result, DyncUiAdapter.Page).BindingStatus!["x"]);
+            Assert.Equal("inconclusive", Coverage(result, DyncUiAdapter.Chart).BindingStatus!["x"]);
         }
     }
 

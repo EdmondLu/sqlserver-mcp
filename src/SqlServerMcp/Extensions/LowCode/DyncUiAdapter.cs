@@ -90,7 +90,8 @@ internal static class DyncUiAdapter
             .OfType<string>().Where(m => m.Length > 0).ToHashSet(StringComparer.Ordinal);
         var rows = page.Evidence.Where(e => e.Table == Code && e.Labels.ContainsKey("name") &&
             methods.Contains(MethodName(e))).ToArray();
-        var bodies = rows.Where(e => e.Column == "script").Select(e => (e.SourceId, e.Labels["name"])).ToHashSet();
+        var bodies = rows.Where(e => e.Column == "script" && !string.IsNullOrWhiteSpace(e.SourceId))
+            .Select(e => (e.SourceId, e.Labels["name"])).ToHashSet();
         return new HashSet<LowCodeEvidence>(rows.Where(e => e.Column == "script" ||
             !bodies.Contains((e.SourceId, e.Labels["name"]))), ReferenceEqualityComparer.Instance);
     }
@@ -126,7 +127,7 @@ internal static class DyncUiAdapter
     // and only follow a one-to-one control_name in that copy of this page.
     internal sealed class ControlIndex
     {
-        private readonly Dictionary<string, string?> _columns = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, List<string?>> _columns = new(StringComparer.Ordinal);
         private readonly Dictionary<string, int> _controls = new(StringComparer.Ordinal);
 
         public void Add(string? name, JsonElement config)
@@ -139,20 +140,36 @@ internal static class DyncUiAdapter
             foreach (var column in columns.EnumerateArray())
             {
                 var id = Text(column, "control_name");
-                if (!string.IsNullOrWhiteSpace(id) && !_columns.TryAdd(id, Text(column, "prop")))
-                    _columns[id] = null;
+                if (string.IsNullOrWhiteSpace(id))
+                    continue;
+                if (!_columns.TryGetValue(id, out var props))
+                    _columns[id] = props = [];
+                props.Add(Text(column, "prop"));
             }
         }
 
-        public string? Find(string? name) => name != null && _controls.GetValueOrDefault(name) == 1
-            ? _columns.GetValueOrDefault(name) : null;
+        public string? Find(string? name) => name != null && _controls.GetValueOrDefault(name) == 1 &&
+            _columns.GetValueOrDefault(name) is [var field] ? field : null;
+
+        public void CollectAmbiguities(IReadOnlySet<string> fields, HashSet<string> ambiguous)
+        {
+            foreach (var (name, props) in _columns)
+            {
+                if (!_controls.TryGetValue(name, out var count) || (count == 1 && props.Count == 1))
+                    continue;
+                foreach (var prop in props)
+                    if (prop != null && fields.Contains(prop))
+                        ambiguous.Add(prop);
+            }
+        }
     }
 
     private static string? Text(JsonElement element, string name) =>
         element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out var value) &&
         value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
-    internal static ControlIndex? IndexCharts(IEnumerable<LowCodeRow> rows)
+    internal static ControlIndex? IndexCharts(IEnumerable<LowCodeRow> rows, IReadOnlySet<string> fields,
+        HashSet<string> ambiguous)
     {
         var index = new ControlIndex();
         foreach (var row in rows)
@@ -167,13 +184,14 @@ internal static class DyncUiAdapter
             }
             catch (JsonException) { return null; } // The evidence pass reports this row.
         }
+        index.CollectAmbiguities(fields, ambiguous);
         return index;
     }
 
     // Return the original binding, never evaluate JavaScript or merge the design
     // copy with the runtime control. A method string is not a boolean.
     internal static Binding[]? ParseBindings(string json, string? control, int limit, out bool truncated,
-        IReadOnlySet<string>? fields = null, ControlIndex? charts = null)
+        IReadOnlySet<string>? fields, ControlIndex? charts, HashSet<string> ambiguous)
     {
         using var doc = JsonDocument.Parse(json);
         if (fields != null && doc.RootElement.ValueKind is not (JsonValueKind.Array or JsonValueKind.Object))
@@ -188,6 +206,7 @@ internal static class DyncUiAdapter
             foreach (var item in doc.RootElement.EnumerateArray())
                 if (item.ValueKind == JsonValueKind.Object && item.TryGetProperty("json_config", out var config))
                     design.Add(Text(item, "control_name"), config);
+            design.CollectAmbiguities(fields, ambiguous);
         }
         var found = new List<Binding>();
         Visit(doc.RootElement, "$", control, charts?.Find(control));
