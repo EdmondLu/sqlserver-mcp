@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Infrastructure;
 
@@ -33,6 +34,8 @@ internal sealed class SourceCoverage(string source)
     public bool Searched { get; set; }
     public int Rows { get; set; }
     public bool Truncated { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, string>? BindingStatus { get; set; }
     public string Status => !Searched ? "unavailable" : Truncated ? "truncated" :
         Missing.Count > 0 || Issues.Count > 0 ? "partial" : "searched";
 }
@@ -42,6 +45,11 @@ internal sealed record LowCodeResult(string Status, string? PageRef, string? Key
 {
     public bool Incomplete => Truncated || Coverage.Any(c => c.Status != "searched");
     public bool SnippetsTruncated => Pages.Any(p => p.Evidence.Any(e => e.SnippetTruncated));
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? BindingHint => Coverage.Any(c => c.Issues.Contains("bindings_clipped"))
+        ? "Retry inspect_lowcode_page with fields set to a short list of exact, case-sensitive field names. " +
+          $"Each JSON configuration returns at most {DyncUiAdapter.BindingLimit} matching bindings."
+        : null;
     public string Scope => Keyword == null
         ? "Page configuration and explicit links. Expressions are not executed."
         : "Literal configuration matches, explicit bill type links and one visible local SQL dependency hop. " +
@@ -57,9 +65,11 @@ internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependenc
     private readonly Dictionary<string, LowCodePage> _pages = new(StringComparer.Ordinal);
     private MenuCandidate[]? _menuCandidates;
 
-    internal async Task<LowCodeResult> RunAsync(PageSelection selection, string? keyword, int limit, CancellationToken token)
+    internal async Task<LowCodeResult> RunAsync(PageSelection selection, string? keyword, int limit, CancellationToken token,
+        string[]? fields = null)
     {
         token.ThrowIfCancellationRequested();
+        var bindingFields = DyncUiAdapter.BindingFields(fields);
         var types = selection.Types;
         var metadata = await read(LowCodeSql.Metadata(types), token);
         var layout = new Layout(metadata.GroupBy(row => row["tableName"]!, StringComparer.OrdinalIgnoreCase)
@@ -82,9 +92,14 @@ internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependenc
         }
 
         Via[] modules = inspect ? [] : await DependenciesAsync(keyword!, token);
+        var hasScriptUsable = layout.Has(DyncUiAdapter.Code, "usable");
         foreach (var type in types)
-        foreach (var source in type.Sources)
+        foreach (var definition in type.Sources)
         {
+            // Optional on legacy layouts. Required labels would mark otherwise
+            // complete script evidence as partial and suppress all name links.
+            var source = definition.Table == DyncUiAdapter.Code && hasScriptUsable
+                ? definition with { Labels = [.. definition.Labels, "usable"] } : definition;
             var coverage = Add($"{type.Prefix}/{source.Table}");
             coverage.Columns = source.Columns.Where(c => layout.Has(source.Table, c)).ToArray();
             var maximum = inspect ? Math.Min(limits.MaxRows, 1000) : Math.Min(limits.MaxRows, Math.Max(16, limit * 2));
@@ -99,13 +114,16 @@ internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependenc
 
             var command = LowCodeSql.Evidence(type, source, layout, coverage.Missing,
                 selected?.Id, keyword, modules, maximum, readLength, out var path);
-            foreach (var row in await ReadAsync(command, coverage, maximum, token, optional: true))
+            var rows = await ReadAsync(command, coverage, maximum, token, optional: true);
+            var charts = inspect && bindingFields != null && source.Table == DyncUiAdapter.Chart &&
+                coverage.Status == "searched" ? DyncUiAdapter.IndexCharts(rows) : null;
+            foreach (var row in rows)
             {
                 token.ThrowIfCancellationRequested();
                 var page = Page(type, row, coverage);
                 if (page == null)
                     continue;
-                page.Evidence.Add(Evidence(row, source, path!, keyword, modules, width, coverage));
+                page.Evidence.Add(Evidence(row, source, path!, keyword, modules, width, coverage, bindingFields, charts));
             }
         }
 
@@ -120,7 +138,33 @@ internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependenc
 
         foreach (var batch in pages.Chunk(100))
             await AttachMenusAsync(layout, batch, token);
+        LimitEvidence(pages, bindingFields != null);
+        if (selected?.Framework == "dyncui")
+            CompleteBindings(selected, hasScriptUsable, bindingFields);
         return Result(inspect ? "resolved" : "searched", selected?.PageRef, keyword, pages, limit);
+    }
+
+    private void CompleteBindings(LowCodePage page, bool hasScriptUsable, IReadOnlySet<string>? fields)
+    {
+        SourceCoverage CoverageFor(string table) => _coverage.Single(c => c.Source == $"{page.Framework}:{page.Kind}/{table}");
+
+        // A missing overload can make a method look unique after either row cap.
+        if (CoverageFor(DyncUiAdapter.Code).Status == "searched")
+            DyncUiAdapter.LinkBindings(page, hasScriptUsable);
+        if (fields == null)
+            return;
+
+        foreach (var table in new[] { DyncUiAdapter.Page, DyncUiAdapter.Chart })
+        {
+            var source = CoverageFor(table);
+            if (source.Searched && source.Rows == 0)
+                source.Issues.Add("no_json_config");
+            var matched = page.Evidence.Where(e => e.Table == table)
+                .SelectMany(e => e.Bindings ?? []).Select(b => b.Field).ToHashSet(StringComparer.Ordinal);
+            var unmatched = source.Status == "searched" ? "no_matching_binding" : "inconclusive";
+            source.BindingStatus = fields.ToDictionary(f => f, f => matched.Contains(f) ? "matched" : unmatched,
+                StringComparer.Ordinal);
+        }
     }
 
     // CHARINDEX is only a prefilter. A short number may occur in hundreds
@@ -272,7 +316,7 @@ internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependenc
     }
 
     private static LowCodeEvidence Evidence(LowCodeRow row, Source source, string path, string? keyword,
-        Via[] modules, int width, SourceCoverage coverage)
+        Via[] modules, int width, SourceCoverage coverage, IReadOnlySet<string>? bindingFields, DyncUiAdapter.ControlIndex? charts)
     {
         var column = row["sourceColumn"]!;
         var value = row.Get("snippet") ?? "";
@@ -298,8 +342,9 @@ internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependenc
             {
                 try
                 {
-                    bindings = DyncUiAdapter.ParseBindings(value, labels.GetValueOrDefault("control_name"), 100, out var clipped);
-                    jsonStatus = clipped ? "bindings_clipped" : "parsed";
+                    bindings = DyncUiAdapter.ParseBindings(value, labels.GetValueOrDefault("control_name"),
+                        DyncUiAdapter.BindingLimit, out var clipped, bindingFields, charts);
+                    jsonStatus = bindings == null ? "unsupported_json" : clipped ? "bindings_clipped" : "parsed";
                 }
                 catch (JsonException)
                 {
@@ -323,11 +368,6 @@ internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependenc
 
     private LowCodeResult Result(string status, string? pageRef, string? keyword, LowCodePage[] pages, int limit)
     {
-        LimitEvidence(pages);
-        // A missing overload can make a method look unique after either row cap.
-        if (keyword == null && pages.Length == 1 && pages[0].Framework == "dyncui" &&
-            _coverage.Any(c => c.Source == $"dyncui:page/{DyncUiAdapter.Code}" && c.Status == "searched"))
-            DyncUiAdapter.LinkBindings(pages[0]);
         var truncated = pages.Length < _pages.Count || _coverage.Any(c => c.Truncated);
         foreach (var c in _coverage)
         {
@@ -338,7 +378,7 @@ internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependenc
         return new(status, pageRef, keyword, limit, pages, _coverage, truncated, _menuCandidates);
     }
 
-    private void LimitEvidence(LowCodePage[] pages)
+    private void LimitEvidence(LowCodePage[] pages, bool focused)
     {
         if (pages.Sum(p => p.Evidence.Count) <= limits.MaxRows)
             return;
@@ -355,7 +395,9 @@ internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependenc
                 continue;
 
             var ordered = evidence.GroupBy(e => e.Table)
-                .SelectMany(group => group.Select((item, rank) => (item, rank)))
+                .SelectMany(group => (focused && group.Key == DyncUiAdapter.Chart
+                    ? group.OrderByDescending(e => e.Bindings?.Length > 0)
+                    : group.AsEnumerable()).Select((item, rank) => (item, rank)))
                 .OrderBy(e => e.rank).Select(e => e.item).ToArray();
             foreach (var table in ordered.Skip(take).Select(e => e.Table).Distinct())
             {

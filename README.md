@@ -95,6 +95,12 @@ To compare a synthetic module on two connections, pass the following to `compare
 - **Low-code pages.** Keep `core`, add `lowcode` to `toolGroups` and enable `dep`, `dyncui` or both in the database's `extensions`. Pass a `pageRef` from `trace_lowcode_references` to `inspect_lowcode_page`. These tools, `search_config_text` and `verify_config_patch_file` require `SELECT` and `VIEW DEFINITION`.
 - **FastReport.** Add `fastreport` to `toolGroups` for offline inspection, comparison, fragment replacement and patch generation. Generating a patch neither executes it nor verifies printing.
 
+### Verify low-code configuration
+
+Check a menu's resolved `pageRef` against the application and page. DEP supports inline parameters and separate menu parameter tables. If a form lacks a direct bill type key, the adapter can pair `FormNo` and `BillTypeNo` on the same menu. Review the evidence path and enabled flags. Static procedure calls do not establish which branch runs.
+
+For `bindings_clipped`, call `inspect_lowcode_page` again with `"fields": ["amount", "quantity"]`. Supply 1–32 exact, case-sensitive names. Each JSON document is filtered before the 100-binding limit. Check `coverage[].bindingStatus` for both the page and individual controls. The tool follows unique `control_name` references to separate column editors and their change handlers independently in each copy. Static bindings cannot establish runtime editability. Source size limits still apply. Page scripts are never executed.
+
 ## Permissions and transactions
 
 The v4 JSON format uses **`configVersion: 1`**. Unlisted databases are unavailable. A listed database with `{}` uses `readonly`. Built-in profiles are reserved. Use the exact uppercase strings below in a custom profile's `permissions` array under `profiles`. Tags, descriptions and driver `applicationIntent` have no authorization effect. SQL Server checks the actual login independently.

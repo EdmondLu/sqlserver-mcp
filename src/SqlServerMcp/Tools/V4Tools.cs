@@ -177,10 +177,15 @@ internal static class V4Tools
             ? SqlServerMcpTools.ExplainQueryPlan(service, sql, true, database, cancellationToken, sqlFile, timeoutSeconds, templateValues, sessionContext)
             : SqlServerMcpTools.ExplainQueryPlanSummary(service, sql, database, cancellationToken, sqlFile, timeoutSeconds, templateValues, sessionContext);
 
-    [McpServerTool(ReadOnly = true), Description("Inspect a DEP form/query or DyncUI page using a pageRef from trace_lowcode_references, menu:<code/route/name>, dep:form:<number>, dep:query:<number>, or dyncui:<pageName>.")]
+    [McpServerTool(ReadOnly = true), Description("Inspect a DEP form/query or DyncUI page using a pageRef from " +
+        "trace_lowcode_references, menu:<code/route/name>, dep:form:<number>, dep:query:<number>, or dyncui:<pageName>. " +
+        "For bindings_clipped, retry with fields to narrow DyncUI bindings. Static links do not prove runtime behavior.")]
     public static Task<CallToolResult> InspectLowcodePage(SqlServerToolService service, string pageRef, string? framework = null,
-        CancellationToken cancellationToken = default) => service.RunBound("inspect_lowcode_page",
-            m => m.InspectLowcodePageAsync(pageRef, framework, cancellationToken));
+        CancellationToken cancellationToken = default,
+        [Description("1-32 exact, case-sensitive DyncUI field names (up to 256 characters each). " +
+            "Filters bindings before the limit of 100 per configuration. Check bindingStatus separately for page and controls.")]
+        string[]? fields = null) => service.RunBound("inspect_lowcode_page",
+            m => m.InspectLowcodePageAsync(pageRef, framework, cancellationToken, fields));
 
     [McpServerTool(ReadOnly = true), Description("Trace a table, field or procedure to enabled DEP/DyncUI pages. Follow pageRef and check incomplete before concluding no references.")]
     public static Task<CallToolResult> TraceLowcodeReferences(SqlServerToolService service, string keyword, string? framework = null,

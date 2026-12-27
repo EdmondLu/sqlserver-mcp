@@ -7,11 +7,12 @@ namespace SqlServerMcp.Sql;
 
 public sealed partial class SqlMetadataService
 {
-    public Task<object> InspectLowcodePageAsync(string pageRef, string? framework, CancellationToken cancellationToken)
+    public Task<object> InspectLowcodePageAsync(string pageRef, string? framework, CancellationToken cancellationToken,
+        string[]? fields = null)
     {
         if (string.IsNullOrWhiteSpace(pageRef))
             throw new SqlMcpException(ErrorCodes.ConfigInvalid, "pageRef is required.");
-        return AnalyzeLowCodeAsync(pageRef, null, framework, 1, cancellationToken);
+        return AnalyzeLowCodeAsync(pageRef, null, framework, 1, cancellationToken, fields);
     }
 
     public Task<object> TraceLowcodeReferencesAsync(string keyword, string? framework, int limit, CancellationToken cancellationToken)
@@ -22,13 +23,15 @@ public sealed partial class SqlMetadataService
     }
 
     private async Task<object> AnalyzeLowCodeAsync(string? pageRef, string? keyword, string? framework,
-        int limit, CancellationToken cancellationToken)
+        int limit, CancellationToken cancellationToken, string[]? fields = null)
     {
         var policy = _options.Policy;
         var selection = PageSelection.Resolve(policy?.Extensions ?? [], framework, pageRef);
         var analysis = new LowCodeAnalysis(_options.Limits, policy?.Has(SqlPermission.ViewDefinition) == true, Read);
-        var result = await analysis.RunAsync(selection, keyword, limit, cancellationToken);
-        EnsureQueryResultBudget(result, "Reduce limit or select a single low-code framework.");
+        var result = await analysis.RunAsync(selection, keyword, limit, cancellationToken, fields);
+        EnsureQueryResultBudget(result, keyword == null && result.Pages.Any(p => p.Framework == "dyncui")
+            ? "Use fields to narrow the DyncUI bindings returned by inspect_lowcode_page."
+            : "Reduce limit or select a single low-code framework.");
         return result;
 
         Task<List<LowCodeRow>> Read(LowCodeCommand command, CancellationToken token) =>

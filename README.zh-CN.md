@@ -93,6 +93,12 @@ dotnet sqlserver_mcp.dll manage --config local.json
 - **追踪低代码页面。** 保留 `core` 核心工具组，在 `toolGroups` 中加入 `lowcode`，并在目标库的 `extensions` 中选择 `dep`、`dyncui` 或两者。已知菜单时可向 `inspect_lowcode_page` 传入 `menu:<编码、路由或名称>`。也可把 `trace_lowcode_references` 反查得到的 `pageRef` 传给 `inspect_lowcode_page` 查看页面。这两项和配置检索 `search_config_text`、补丁核验 `verify_config_patch_file` 都需要 `SELECT` 和 `VIEW DEFINITION` 权限。
 - **处理 FastReport 报表。** 在 `toolGroups` 中加入 `fastreport` 可离线检查报表、比较内容、替换片段和生成补丁。生成补丁不会执行写入，也无法证明打印效果。
 
+### 如何核实低代码配置
+
+从菜单找到页面后，用返回的 `pageRef` 回查，核对同一应用、页面和菜单。DEP 支持内嵌参数与独立菜单参数表。若表单缺少直接单据类型键，可通过同一菜单上的 `FormNo` 和 `BillTypeNo` 查找审批完成事件。留意证据的 `path`、菜单标识和启用状态。静态过程清单只反映可解析的调用，不表明某个分支一定执行。
+
+大型动态页面出现 `bindings_clipped` 时，可重新调用 `inspect_lowcode_page` 并传 `"fields": ["amount", "quantity"]`。使用 1 至 32 个区分大小写的准确字段名。每份 JSON 先筛选再取最多 100 条绑定。请分别核对整页和控件的 `coverage[].bindingStatus`。工具在两份配置中分别按唯一的 `control_name` 查找列的独立编辑控件，并标出能关联到的变更方法。字段筛选不改变原文读取上限。工具不执行页面脚本，静态绑定无法证明字段在运行时一定可编辑。
+
 ## 权限与事务
 
 v4 配置的格式版本为 **`configVersion: 1`**。未列出的库不可访问。已列出但仅填 `{}` 的库使用 `readonly`。内置模板名保留，自定义模板放入 `profiles`，其中的 `permissions` 数组按下表的大写字符串填写。标签、说明和驱动路由意图 `applicationIntent` 不参与授权。SQL Server 独立检查实际登录账号的权限。

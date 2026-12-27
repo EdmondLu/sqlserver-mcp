@@ -91,4 +91,5 @@ internal sealed class Layout(Dictionary<string, HashSet<string>> tables)
     }
 }
 
-internal sealed record SourceJoin(string Sql, string Path, bool HasItem = false, bool HasItemUsable = false);
+internal sealed record SourceJoin(string Sql, string Path, bool HasItem = false, bool HasItemUsable = false,
+    bool ViaMenu = false);

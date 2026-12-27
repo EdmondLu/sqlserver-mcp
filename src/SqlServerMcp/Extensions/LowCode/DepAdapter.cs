@@ -1,4 +1,6 @@
+using System.Text;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
+using SqlServerMcp.Configuration;
 
 namespace SqlServerMcp.Extensions.LowCode;
 
@@ -46,12 +48,39 @@ internal static class DepAdapter
     {
         if (clipped)
             return new("clipped", []);
-        var tree = new TSql180Parser(true).Parse(new StringReader(script), out var errors);
+        var parser = new TSql180Parser(true);
+        var sql = NormalizeSlots(parser, script);
+        var tree = parser.Parse(new StringReader(sql), out var errors);
         if (errors.Count > 0)
             return new("unparsed", []);
         var visitor = new ApprovalVisitor();
         tree.Accept(visitor);
-        return new(visitor.Calls.Count > 50 ? "calls_clipped" : "parsed", visitor.Calls.Take(50).ToArray());
+        return new(visitor.Calls.Count > 50 ? "calls_clipped" : "parsed", visitor.Calls.Take(50).ToArray(),
+            sql != script);
+    }
+
+    // DEP fills :[name] at runtime. Parse a copy with variable tokens instead.
+    // Strings and comments stay intact. This text is never sent to SQL Server.
+    private static string NormalizeSlots(TSqlParser parser, string script)
+    {
+        if (!script.Contains(":[", StringComparison.Ordinal)) return script;
+        var tokens = parser.GetTokenStream(new StringReader(script), out var errors);
+        if (errors.Count != 0) return script;
+        var output = new StringBuilder();
+        var start = 0;
+        for (var i = 0; i + 1 < tokens.Count; i++)
+        {
+            var colon = tokens[i];
+            if (colon.TokenType != TSqlTokenType.Colon || (colon.Offset > 0 && script[colon.Offset - 1] == ':'))
+                continue;
+            var key = tokens[i + 1];
+            if (key.Offset != colon.Offset + 1 || key.Text is not { Length: > 2 } text ||
+                text[0] != '[' || text[^1] != ']' || !V4Config.SimpleIdentifier(text[1..^1]))
+                continue;
+            output.Append(script, start, colon.Offset - start).Append("@dep_").Append(i);
+            start = key.Offset + text.Length;
+        }
+        return start == 0 ? script : output.Append(script, start, script.Length - start).ToString();
     }
 
     private sealed class ApprovalVisitor : TSqlFragmentVisitor
@@ -76,12 +105,11 @@ internal static class DepAdapter
                              ("bill_type_guid", "uGUID"), ("bill_type_id", "iIden") })
                 {
                     if (layout.Has(Form, left) && layout.Has(Bill, right))
-                        return new SourceJoin($"JOIN dbo.[{Bill}] s ON CONVERT(nvarchar(max),p.[{left}]) = " +
+                        return new SourceJoin($"JOIN dbo.[{Bill}] s ON CONVERT(nvarchar(max),p.[{left}]) COLLATE DATABASE_DEFAULT = " +
                             $"CONVERT(nvarchar(max),s.[{right}]) AND NULLIF(LTRIM(RTRIM(CONVERT(nvarchar(max),p.[{left}]))),N'') IS NOT NULL",
                             $"{Form}.{left} -> {Bill}.{right}");
                 }
-                missing.Add($"{Form} -> {Bill} (bill type key)");
-                return null;
+                return ApprovalViaMenu(layout, missing);
 
             case Filter:
                 if (layout.Available(table, ["source_id", "source_type"], missing).Length != 2)
@@ -114,7 +142,40 @@ internal static class DepAdapter
         return new SourceJoin($"JOIN dbo.[{table}] s ON s.[{foreignKey}]=p.[id]",
             $"{type.Table}.id -> {table}.{foreignKey}");
     }
+
+    private static SourceJoin? ApprovalViaMenu(Layout layout, List<string> missing)
+    {
+        // Shared business tables are not unique identifiers. Only pair a page's
+        // FormNo with the BillTypeNo declared by the very same menu.
+        if (!layout.Has(Form, "no") || !layout.Has(Bill, "sBillTypeNo") ||
+            layout.Available(LowCodeSql.Menu, ["id", "page_id"], missing).Length != 2 ||
+            layout.Available("sm_menu_parameter", ["menu_id", "param_id", "param_value"], missing).Length != 3 ||
+            layout.Available("sm_page_parameter", ["id", "page_id", "param_code"], missing).Length != 3 ||
+            layout.Available("sm_page_default_parameter", ["id", "param_code"], missing).Length != 2)
+        {
+            missing.Add($"{Form} -> {Bill} (bill type key or menu parameters)");
+            return null;
+        }
+
+        var scope = layout.Has("sm_page_parameter", "menu_id")
+            ? "AND (fp.[menu_id] IS NULL OR fp.[menu_id]=bm.[id])" : "";
+        return new SourceJoin($"""
+            JOIN dbo.[sm_menu] bm ON EXISTS (
+                SELECT 1 FROM dbo.[sm_menu_parameter] fm
+                JOIN dbo.[sm_page_parameter] fp ON fp.[id]=fm.[param_id] AND fp.[page_id]=bm.[page_id] {scope}
+                WHERE fm.[menu_id]=bm.[id] AND fp.[param_code]=N'FormNo'
+                  AND fm.[param_value] COLLATE DATABASE_DEFAULT=CONVERT(nvarchar(max),p.[no])
+                  AND NULLIF(LTRIM(RTRIM(fm.[param_value])),N'') IS NOT NULL)
+            JOIN dbo.[{Bill}] s ON EXISTS (
+                SELECT 1 FROM dbo.[sm_menu_parameter] mb
+                JOIN dbo.[sm_page_default_parameter] dp ON dp.[id]=mb.[param_id]
+                WHERE mb.[menu_id]=bm.[id] AND dp.[param_code]=N'BillTypeNo'
+                  AND mb.[param_value] COLLATE DATABASE_DEFAULT=s.[sBillTypeNo]
+                  AND NULLIF(LTRIM(RTRIM(mb.[param_value])),N'') IS NOT NULL)
+            """, $"{Form}.no -> sm_menu_parameter.FormNo -> sm_menu.id -> sm_menu_parameter.BillTypeNo -> {Bill}.sBillTypeNo",
+            ViaMenu: true);
+    }
 }
 
 internal sealed record ProcedureCall(string Name, int Line);
-internal sealed record ApprovalAnalysis(string Status, ProcedureCall[] StaticCalls);
+internal sealed record ApprovalAnalysis(string Status, ProcedureCall[] StaticCalls, bool TemplateParameters = false);

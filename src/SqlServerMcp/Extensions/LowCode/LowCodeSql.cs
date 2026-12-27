@@ -25,7 +25,10 @@ internal static class LowCodeSql
 
     internal static LowCodeCommand Metadata(PageType[] types)
     {
-        var tables = types.SelectMany(type => type.Tables).Append(Menu).Distinct()
+        var tables = types.SelectMany(type => type.Tables)
+            .Concat([Menu, "sm_menu_parameter", "sm_page_parameter", "sm_page"])
+            .Concat(types.Any(t => t.Table == DepAdapter.Form) ? ["sm_page_default_parameter"] : Array.Empty<string>())
+            .Distinct()
             .Select((table, index) => Text($"@t{index}", table)).ToArray();
         return new($"""
             SELECT t.name AS tableName, c.name AS columnName
@@ -119,6 +122,18 @@ internal static class LowCodeSql
         var pageColumns = PageColumns(type, layout, missing);
         var context = layout.Available(table, source.Labels, missing)
             .Select(c => $"CONVERT(nvarchar(256),{alias}.[{c}]) AS [s_{c}]").ToList();
+        if (table == DepAdapter.Bill)
+        {
+            foreach (var col in new[] { "sRelatedTableName", "sRelatedFieldName", "bUsable", "iVersion" })
+                if (layout.Has(table, col))
+                    context.Add($"CONVERT(nvarchar(256),s.[{col}]) AS [s_{col}]");
+            if (join.ViaMenu)
+            {
+                context.Add("CONVERT(nvarchar(256),bm.[id]) AS s_menuId");
+                if (layout.Has(Menu, "menu_code")) context.Add("bm.[menu_code] AS s_menuCode");
+                if (layout.Has(Menu, "usable")) context.Add("bm.[usable] AS s_menuUsable");
+            }
+        }
         if (join.HasItemUsable)
             context.Add("CONVERT(nvarchar(32),i.[usable]) AS [s_item_usable]");
         if (join.HasItem)
