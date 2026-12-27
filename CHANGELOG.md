@@ -4,6 +4,8 @@ All notable changes to this project are documented here.
 
 ## 4.0.0 - Unreleased
 
+- Incorporate the dependency updates from #18–#22 on .NET 10. Upgrade SqlClient to 8.0.0, ScriptDom to 180.154.0, Hosting and Serilog.Extensions.Hosting to 11.0.1, Serilog to 4.4.2 and the coverage collector to 10.1.1. Pin Microsoft.Bcl.Cryptography to 10.0.16 for GHSA-jhxf-6qff-p2jg.
+
 - Deployment now previews by default. Explicitly set `dryRun: false` to apply an authorized change. DML and procedure rollback modes run real statements and can have external effects.
 
 - Target .NET 10 on Windows and macOS. Build and run from source using the [v4 guide](README.md) and [synthetic configuration](docs/examples/v4.sample.json).
