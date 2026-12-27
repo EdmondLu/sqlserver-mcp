@@ -32,7 +32,7 @@ internal static class LowCodeMenus
         page.Labels.GetValueOrDefault(page.Kind switch { "query" => "query_no", "form" => "no", _ => "page_name" });
 
     internal static LowCodeCommand? Query(Layout layout, LowCodePage[] pages, int limit, List<string> missing,
-        string? lookup = null)
+        string? lookup = null, int skip = 0)
     {
         var route = layout.Has(Table, "menu_route");
         var args = ParameterColumns.Where(c => layout.Has(Table, c)).ToList();
@@ -64,23 +64,36 @@ internal static class LowCodeMenus
         }
         else
         {
-            var keys = pages.Select(MenuKey).Where(k => !string.IsNullOrWhiteSpace(k)).Distinct().ToArray();
-            if (keys.Length == 0 || args.Count == 0)
+            var keys = new HashSet<string>();
+            foreach (var page in pages)
+            {
+                var key = MenuKey(page);
+                if (string.IsNullOrWhiteSpace(key))
+                    continue;
+                keys.Add(key);
+                if (page.Framework == "dyncui")
+                    keys.Add(Uri.EscapeDataString(key));
+            }
+            if (keys.Count == 0 || args.Count == 0)
                 return null;
-            parameters.AddRange(keys.Select((key, i) => LowCodeSql.Text($"@k{i}", key!)));
+            // Escaping a 256-character page name can exceed the usual 512 units.
+            parameters.AddRange(keys.Select((key, i) => new SqlParameter($"@k{i}", SqlDbType.NVarChar, 4000) { Value = key }));
             var needles = string.Join(",", parameters.Select(p => $"({p.ParameterName})"));
             var filter = string.Join(" OR ", args.Select(c => $"CHARINDEX(k.needle,CONVERT(nvarchar(max),m.[{c}]))>0"));
             predicate = $"EXISTS (SELECT 1 FROM (VALUES {needles}) AS k(needle) WHERE {filter})";
         }
 
-        var columns = properties.Concat(args).Select(c => $"LEFT(CONVERT(nvarchar(max),m.[{c}]),4001) AS [{c}]");
-        var order = properties.Length > 0 ? $"m.[{properties[0]}]" : $"CONVERT(nvarchar(max),m.[{args[0]}])";
+        var fields = properties.Concat(args).ToArray();
+        var columns = fields.Select(c => $"LEFT(CONVERT(nvarchar(max),m.[{c}]),4001) AS [{c}]");
+        var order = properties.Contains("id") ? "m.[id]" : string.Join(", ", fields.Select(c =>
+            $"CONVERT(nvarchar(max),m.[{c}]) COLLATE Latin1_General_100_BIN2"));
+        parameters.Add(new SqlParameter("@skip", SqlDbType.Int) { Value = skip });
         parameters.Add(new SqlParameter("@take", SqlDbType.Int) { Value = limit + 1 });
         return new LowCodeCommand($"""
-            SELECT TOP (@take) {string.Join(", ", columns)}
+            SELECT {string.Join(", ", columns)}
             FROM dbo.[{Table}] m
             WHERE {predicate}
-            ORDER BY {order};
+            ORDER BY {order} OFFSET @skip ROWS FETCH NEXT @take ROWS ONLY;
             """, parameters.ToArray());
     }
 
@@ -156,9 +169,10 @@ internal static class LowCodeMenus
         }
     }
 
-    internal static void Attach(LowCodeRow row, LowCodePage[] pages, List<string> issues)
+    internal static void Attach(LowCodeRow row, LowCodePage[] pages, SourceCoverage coverage, int limit)
     {
-        var menu = Parse(row, issues);
+        var menu = Parse(row, coverage.Issues);
+        var matched = false;
         foreach (var target in menu.Targets)
         foreach (var page in pages)
         {
@@ -167,7 +181,15 @@ internal static class LowCodeMenus
             if (target.AppCode != null &&
                 !target.AppCode.Equals(page.Labels.GetValueOrDefault("app_code"), StringComparison.OrdinalIgnoreCase))
                 continue;
+            if (coverage.Rows == limit)
+            {
+                coverage.Truncated = true;
+                return;
+            }
+            matched = true;
             menu.Attach(page, target);
         }
+        if (matched)
+            coverage.Rows++;
     }
 }

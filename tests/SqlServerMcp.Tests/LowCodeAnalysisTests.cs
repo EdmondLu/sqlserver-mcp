@@ -498,6 +498,164 @@ public sealed class LowCodeAnalysisTests
             Run(selection, null, _ => throw new OperationCanceledException()));
     }
 
+    [Fact]
+    public async Task ReverseMenuIncludesEscapedPageNameAndChecksDecodedApplication()
+    {
+        var name = new string('例', 80) + " /sample";
+        var encoded = Uri.EscapeDataString(name);
+        var result = await Run(PageSelection.Resolve(["dyncui"], null, "dyncui:page:id:p"), null, command =>
+        {
+            if (command.Sql.Contains("sys.tables"))
+                return Schema(("pbWebDyncUI", "id app_code page_name usable"), ("sm_menu", "id menu_route"));
+            if (command.Sql.Contains("=@key"))
+                return [new() { ["pageId"] = "p", ["p_app_code"] = "Test App", ["p_page_name"] = name }];
+            Assert.DoesNotContain(encoded, command.Sql);
+            Assert.Contains(command.Parameters, p => encoded.Equals(p.Value) && (p.Size == -1 || p.Size >= encoded.Length));
+            return [
+                new() { ["id"] = "wrong", ["menu_route"] = $"/DyncUI/Single/Other/{encoded}" },
+                new() { ["id"] = "right", ["menu_route"] = $"/DyncUI/Single/Test%20App/{encoded}?view=1" }
+            ];
+        });
+        Assert.Equal("right", Assert.Single(Assert.Single(result.Pages).Menus).Id);
+    }
+
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(2, false)]
+    public async Task ReverseMenuAppliesBudgetToExactTargetsAcrossCandidatePages(int maxRows, bool truncated)
+    {
+        var candidates = Enumerable.Range(10, 600).Select(i =>
+            new LowCodeRow { ["menu_params"] = $"queryNo=1{i}" }).ToList();
+        candidates.Add(new() { ["menu_params"] = "formNo=1" });
+        candidates.Add(new() { ["id"] = "a", ["menu_params"] = """{"queryNo":1}""" });
+        candidates.Add(new() { ["id"] = "b", ["menu_params"] = "queryNo=1&other=2" });
+        var result = await Run(PageSelection.Resolve(["dep"], null, "dep:query:id:q"), null, command =>
+        {
+            if (command.Sql.Contains("sys.tables"))
+                return Schema(("pb_web_query", "id query_no"), ("sm_menu", "id menu_params"));
+            if (command.Sql.Contains("=@key")) return [new() { ["pageId"] = "q", ["p_query_no"] = "1" }];
+            Assert.Contains("OFFSET @skip ROWS FETCH NEXT @take ROWS ONLY", command.Sql);
+            var take = (int)command.Parameters.Single(p => p.ParameterName == "@take").Value;
+            var skip = (int)command.Parameters.Single(p => p.ParameterName == "@skip").Value;
+            return candidates.Skip(skip).Take(take).ToList();
+        }, maxRows: maxRows);
+        Assert.Equal(maxRows, Assert.Single(result.Pages).Menus.Count);
+        Assert.Equal(truncated, result.Truncated);
+        Assert.Equal(maxRows, result.Coverage.Single(c => c.Source == "sm_menu").Rows);
+    }
+
+    [Fact]
+    public async Task BroadMenuPrefilterStopsAndReportsUnsearchedCandidates()
+    {
+        var reads = 0;
+        var result = await Run(PageSelection.Resolve(["dep"], null, "dep:query:id:q"), null, command =>
+        {
+            if (command.Sql.Contains("sys.tables"))
+                return Schema(("pb_web_query", "id query_no"), ("sm_menu", "menu_route"));
+            if (command.Sql.Contains("=@key")) return [new() { ["pageId"] = "q", ["p_query_no"] = "1" }];
+            Assert.InRange(++reads, 1, 32);
+            var take = (int)command.Parameters.Single(p => p.ParameterName == "@take").Value;
+            return Enumerable.Repeat(new LowCodeRow { ["menu_route"] = "/search?queryNo=12" }, take).ToList();
+        });
+        Assert.Empty(Assert.Single(result.Pages).Menus);
+        Assert.True(result.Truncated);
+        Assert.Equal("truncated", result.Coverage.Single(c => c.Source == "sm_menu").Status);
+    }
+
+    [Fact]
+    public async Task CancellationDuringLastMenuReadPropagatesEvenOnAnEmptyBatch()
+    {
+        using var cancel = new CancellationTokenSource();
+        var analysis = new LowCodeAnalysis(new LimitOptions(), true, (command, _) =>
+        {
+            if (command.Sql.Contains("sys.tables"))
+                return Task.FromResult(Schema(("pb_web_query", "id query_no"), ("sm_menu", "id menu_route")));
+            if (command.Sql.Contains("=@key"))
+                return Task.FromResult<List<LowCodeRow>>([new() { ["pageId"] = "q", ["p_query_no"] = "1" }]);
+            cancel.Cancel();
+            return Task.FromResult<List<LowCodeRow>>([]);
+        });
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            analysis.RunAsync(PageSelection.Resolve(["dep"], null, "dep:query:id:q"), null, 1, cancel.Token));
+    }
+
+    [Fact]
+    public void DependencyLimitCountsModulesAcrossDifferentMatchingTargets()
+    {
+        var command = LowCodeSql.Dependencies("sample");
+        ParseSql(command.Sql);
+        Assert.Matches(@"GROUP BY s\.name, m\.name\s+ORDER BY", command.Sql);
+        Assert.Contains("MIN(", command.Sql);
+        Assert.Equal(LowCodeSql.ModuleLimit + 1, command.Parameters.Single(p => p.ParameterName == "@take").Value);
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task ClippingScriptRowsNeverMakesAnOverloadUnique(int maxRows)
+    {
+        var result = await Run(PageSelection.Resolve(["dyncui"], null, "Editor"), null, command =>
+        {
+            if (command.Sql.Contains("sys.tables"))
+                return Schema(("pbWebDyncUI", "id app_code page_name json_config usable"),
+                    ("pbWebChartConfig", "id dync_ui_id json_config control_name version"),
+                    ("pbWebDyncCode", "id dync_ui_id name script"));
+            if (command.Sql.Contains("=@key")) return [new() { ["pageId"] = "p" }];
+            if (command.Sql.Contains("[pbWebChartConfig]")) return maxRows == 2 ? [] : [Hit("p", "json_config", "{}")];
+            if (!command.Sql.Contains("[pbWebDyncCode]")) return [Hit("p", "json_config", """{"disabled":"check"}""")];
+            return new[] { "check(row)", "other()", "check()" }.Select(name =>
+            {
+                var hit = Hit("p", "script", "return true");
+                hit["s_name"] = name;
+                hit["sourceId"] = name;
+                return hit;
+            }).ToList();
+        }, maxRows: maxRows);
+        Assert.True(result.Truncated);
+        var binding = Assert.Single(result.Pages.Single().Evidence.First().Bindings!);
+        Assert.Null(binding.MatchingScriptId);
+    }
+
+    [Theory]
+    [InlineData(245)]
+    [InlineData(468)]
+    [InlineData(8169)]
+    [InlineData(229)]
+    [InlineData(297)]
+    public async Task UnavailableOptionalSourceKeepsOtherEvidence(int number)
+    {
+        var result = await Run(PageSelection.Resolve(["dyncui"], null, "Editor"), null, command =>
+        {
+            if (command.Sql.Contains("sys.tables"))
+                return Schema(("pbWebDyncUI", "id app_code page_name usable json_config"),
+                    ("pbWebDyncCode", "id dync_ui_id name script"));
+            if (command.Sql.Contains("=@key")) return [new() { ["pageId"] = "p" }];
+            if (command.Sql.Contains("[pbWebDyncCode]")) return [Hit("p", "script", "return true")];
+            throw new SqlMcpException(Tools.SqlServerToolService.ClassifySqlError(number), "private", sqlErrorNumber: number);
+        });
+        Assert.True(result.Incomplete);
+        Assert.Equal("script", Assert.Single(Assert.Single(result.Pages).Evidence).Column);
+        var failed = result.Coverage.Single(c => c.Source.EndsWith("/pbWebDyncUI"));
+        Assert.Equal("unavailable", failed.Status);
+        Assert.DoesNotContain("private", string.Join(" ", failed.Issues));
+        Assert.Contains(number.ToString(CultureInfo.InvariantCulture), string.Join(" ", failed.Issues));
+    }
+
+    [Theory]
+    [InlineData(ErrorCodes.SqlServerPermissionRequired, 229)]
+    [InlineData(ErrorCodes.SqlServerPermissionRequired, 297)]
+    [InlineData(ErrorCodes.SqlGuardRejected, 245)]
+    [InlineData(ErrorCodes.SqlConnectionFailed, 468)]
+    [InlineData(ErrorCodes.UnknownError, 12345)]
+    public async Task SourceFailuresOutsideTheAllowListPropagate(string code, int number)
+    {
+        var error = new SqlMcpException(code, "stop", sqlErrorNumber: number);
+        var thrown = await Assert.ThrowsAsync<SqlMcpException>(() =>
+            Run(PageSelection.Resolve(["dyncui"], null, "Editor"), null, command =>
+                command.Sql.Contains("sys.tables") ? Schema(("pbWebDyncUI", "id page_name")) : throw error));
+        Assert.Same(error, thrown);
+    }
+
     private static Task<LowCodeResult> Run(PageSelection selection, string? keyword,
         Func<LowCodeCommand, List<LowCodeRow>> read, int limit = 10, bool definitions = true, int maxRows = 500)
     {

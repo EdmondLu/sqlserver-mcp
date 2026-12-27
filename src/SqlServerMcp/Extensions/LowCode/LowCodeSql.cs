@@ -37,9 +37,11 @@ internal static class LowCodeSql
 
     // One visible, resolved, same-database dependency edge only. A subsequent
     // text hit on the referencing module is evidence to check, not execution.
+    // Several targets can match a column name. Spend one slot per module
+    // and keep the first matching edge as a deterministic example.
     internal static LowCodeCommand Dependencies(string keyword) => new("""
-        SELECT DISTINCT TOP (@take) s.name AS schemaName, m.name AS moduleName,
-            CONCAT(OBJECT_SCHEMA_NAME(t.object_id), N'.', t.name, CASE WHEN c.name=@key THEN N'.'+c.name END) AS targetName
+        SELECT TOP (@take) s.name AS schemaName, m.name AS moduleName,
+            MIN(CONCAT(OBJECT_SCHEMA_NAME(t.object_id), N'.', t.name, CASE WHEN c.name=@key THEN N'.'+c.name END)) AS targetName
         FROM sys.sql_expression_dependencies d
         JOIN sys.objects m ON m.object_id=d.referencing_id
         JOIN sys.schemas s ON s.schema_id=m.schema_id
@@ -49,7 +51,8 @@ internal static class LowCodeSql
           AND d.referenced_server_name IS NULL AND d.referenced_database_name IS NULL
           AND m.type IN (N'P',N'V',N'FN',N'IF',N'TF') AND m.is_ms_shipped=0
           AND (t.name=@key OR CONCAT(OBJECT_SCHEMA_NAME(t.object_id), N'.', t.name)=@key OR c.name=@key)
-        ORDER BY schemaName, moduleName, targetName;
+        GROUP BY s.name, m.name
+        ORDER BY schemaName, moduleName;
         """, [Number("@take", ModuleLimit + 1), Text("@key", keyword)]);
 
     internal static LowCodeCommand? Locate(PageType type, PageSelection selection, Layout layout,

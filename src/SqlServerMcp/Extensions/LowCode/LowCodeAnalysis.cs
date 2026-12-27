@@ -99,7 +99,7 @@ internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependenc
 
             var command = LowCodeSql.Evidence(type, source, layout, coverage.Missing,
                 selected?.Id, keyword, modules, maximum, readLength, out var path);
-            foreach (var row in await ReadAsync(command, coverage, maximum, token))
+            foreach (var row in await ReadAsync(command, coverage, maximum, token, optional: true))
             {
                 token.ThrowIfCancellationRequested();
                 var page = Page(type, row, coverage);
@@ -118,17 +118,34 @@ internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependenc
             .OrderBy(p => p.rank).ThenByDescending(p => p.page.Evidence.Any(e => e.Relationship == "direct"))
             .Take(limit).Select(p => p.page).ToArray();
 
-        if (pages.Length > 0)
-        {
-            foreach (var batch in pages.Chunk(100))
-            {
-                var coverage = Add(LowCodeSql.Menu);
-                var command = LowCodeMenus.Query(layout, batch, limits.MaxRows, coverage.Missing);
-                foreach (var row in await ReadAsync(command, coverage, limits.MaxRows, token))
-                    LowCodeMenus.Attach(row, batch, coverage.Issues);
-            }
-        }
+        foreach (var batch in pages.Chunk(100))
+            await AttachMenusAsync(layout, batch, token);
         return Result(inspect ? "resolved" : "searched", selected?.PageRef, keyword, pages, limit);
+    }
+
+    // CHARINDEX is only a prefilter. A short number may occur in hundreds
+    // of unrelated routes before the first exact formNo/queryNo match.
+    private async Task AttachMenusAsync(Layout layout, LowCodePage[] pages, CancellationToken token)
+    {
+        var coverage = Add(LowCodeSql.Menu);
+        const int batchSize = 256;
+        const int maxCandidates = 8192;
+        for (var skip = 0; skip < maxCandidates; skip += batchSize)
+        {
+            var command = LowCodeMenus.Query(layout, pages, batchSize, skip == 0 ? coverage.Missing : [], skip: skip);
+            var rows = await ReadSourceAsync(command, coverage, token, optional: true);
+            foreach (var row in rows.Take(batchSize))
+            {
+                token.ThrowIfCancellationRequested();
+                LowCodeMenus.Attach(row, pages, coverage, limits.MaxRows);
+                if (coverage.Truncated)
+                    return;
+            }
+            if (rows.Count <= batchSize)
+                return;
+        }
+        coverage.Truncated = true;
+        coverage.Issues.Add("Menu candidate scan limit reached");
     }
 
     private async Task LocateAsync(PageSelection selection, Layout layout, CancellationToken token)
@@ -202,7 +219,7 @@ internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependenc
             coverage.Issues.Add("VIEW DEFINITION not granted");
             return [];
         }
-        var rows = await ReadAsync(LowCodeSql.Dependencies(keyword), coverage, LowCodeSql.ModuleLimit, token);
+        var rows = await ReadAsync(LowCodeSql.Dependencies(keyword), coverage, LowCodeSql.ModuleLimit, token, optional: true);
         return rows.Select(row => new Via(row["schemaName"]!, row["moduleName"]!, row["targetName"]!)).ToArray();
     }
 
@@ -214,7 +231,20 @@ internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependenc
     }
 
     private async Task<List<LowCodeRow>> ReadAsync(LowCodeCommand? command, SourceCoverage coverage,
-        int maximum, CancellationToken token)
+        int maximum, CancellationToken token, bool optional = false)
+    {
+        var rows = await ReadSourceAsync(command, coverage, token, optional);
+        if (rows.Count > maximum)
+        {
+            rows.RemoveRange(maximum, rows.Count - maximum);
+            coverage.Truncated = true;
+        }
+        coverage.Rows = rows.Count;
+        return rows;
+    }
+
+    private async Task<List<LowCodeRow>> ReadSourceAsync(LowCodeCommand? command, SourceCoverage coverage,
+        CancellationToken token, bool optional)
     {
         token.ThrowIfCancellationRequested();
         if (command == null)
@@ -222,20 +252,21 @@ internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependenc
         try
         {
             var rows = await read(command, token);
+            token.ThrowIfCancellationRequested();
             coverage.Searched = true;
-            if (rows.Count > maximum)
-            {
-                rows.RemoveRange(maximum, rows.Count - maximum);
-                coverage.Truncated = true;
-            }
-            coverage.Rows = rows.Count;
             return rows;
         }
-        catch (SqlMcpException ex) when (ex.SqlErrorNumber is 207 or 208 or 229 or 297 ||
-            ex.ErrorCode is ErrorCodes.SqlTimeout or ErrorCodes.SqlLockTimeout or ErrorCodes.SqlServerPermissionRequired)
+        // A denied auxiliary table must not discard evidence from authorized sources.
+        // A denial while resolving the requested page or menu is a hard failure.
+        catch (SqlMcpException ex) when (ex.ErrorCode is ErrorCodes.SqlTimeout or ErrorCodes.SqlLockTimeout ||
+            (optional && ex.ErrorCode == ErrorCodes.SqlServerPermissionRequired && ex.SqlErrorNumber is 229 or 297) ||
+            (ex.ErrorCode, ex.SqlErrorNumber) is (ErrorCodes.SqlInvalidColumn, 207) or (ErrorCodes.SqlInvalidObject, 208)
+                or (ErrorCodes.SqlTypeConversionError or ErrorCodes.UnknownError, 245 or 8169)
+                or (ErrorCodes.SqlCollationConflict, 468))
         {
             token.ThrowIfCancellationRequested();
-            coverage.Issues.Add(ex.ErrorCode);
+            coverage.Issues.Add(ex.SqlErrorNumber is 229 or 245 or 297 or 468 or 8169
+                ? $"{ex.ErrorCode} ({ex.SqlErrorNumber})" : ex.ErrorCode);
             return [];
         }
     }
@@ -293,7 +324,9 @@ internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependenc
     private LowCodeResult Result(string status, string? pageRef, string? keyword, LowCodePage[] pages, int limit)
     {
         LimitEvidence(pages);
-        if (keyword == null && pages.Length == 1 && pages[0].Framework == "dyncui")
+        // A missing overload can make a method look unique after either row cap.
+        if (keyword == null && pages.Length == 1 && pages[0].Framework == "dyncui" &&
+            _coverage.Any(c => c.Source == $"dyncui:page/{DyncUiAdapter.Code}" && c.Status == "searched"))
             DyncUiAdapter.LinkBindings(pages[0]);
         var truncated = pages.Length < _pages.Count || _coverage.Any(c => c.Truncated);
         foreach (var c in _coverage)
