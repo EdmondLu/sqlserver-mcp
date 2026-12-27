@@ -2947,11 +2947,12 @@ public sealed partial class SqlMetadataService
         return projected;
     }
 
-    private static string NormalizeValidationDetailLevel(string? detailLevel)
+    internal static string NormalizeValidationDetailLevel(string? detailLevel)
     {
         var normalized = string.IsNullOrWhiteSpace(detailLevel)
             ? "summary"
             : detailLevel.Trim().ToLowerInvariant();
+        if (normalized == "detailed") return "full";
         if (normalized is not ("summary" or "full"))
         {
             throw new SqlMcpException(
@@ -5106,12 +5107,12 @@ public sealed partial class SqlMetadataService
         return requested ?? limits.CommandTimeoutSeconds;
     }
 
-    private static string NormalizeRowFormat(string? rowFormat)
+    internal static string NormalizeRowFormat(string? rowFormat)
     {
         return rowFormat switch
         {
             null or "objects" => "objects",
-            "compact" => "compact",
+            "compact" or "array" => "compact",
             _ => throw new SqlMcpException(ErrorCodes.ConfigInvalid, "rowFormat must be one of: objects, compact.")
         };
     }
@@ -13133,19 +13134,17 @@ internal static class ObjectTypeMapper
 
     public static string[] MapObjectTypes(string[]? objectTypes)
     {
-        return MapTypes(objectTypes, includeTriggers: true);
+        return MapTypes(objectTypes, modulesOnly: false);
     }
 
     public static string[] MapModuleTypes(string[]? objectTypes)
     {
-        return MapTypes(objectTypes, includeTriggers: true)
-            .Where(type => type is "V" or "P" or "PC" or "FN" or "IF" or "TF" or "FS" or "FT" or "TR")
-            .ToArray();
+        return MapTypes(objectTypes, modulesOnly: true);
     }
 
     public static string[] MapAllTypes(string[]? objectTypes)
     {
-        return MapTypes(objectTypes, includeTriggers: true);
+        return MapTypes(objectTypes, modulesOnly: false);
     }
 
     public static string ToPublicType(string sqlType)
@@ -13180,19 +13179,17 @@ internal static class ObjectTypeMapper
         };
     }
 
-    private static string[] MapTypes(string[]? objectTypes, bool includeTriggers)
+    private static string[] MapTypes(string[]? objectTypes, bool modulesOnly)
     {
-        if (objectTypes is null || objectTypes.Length == 0)
-        {
-            return PublicToSqlType
-                .Where(pair => includeTriggers || !pair.Key.Equals("trigger", StringComparison.OrdinalIgnoreCase))
-                .SelectMany(pair => pair.Value)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-        }
+        bool Allowed(string type) => !modulesOnly || !type.Equals("table", StringComparison.OrdinalIgnoreCase);
+        if (objectTypes is not { Length: > 0 })
+            return PublicToSqlType.Where(p => Allowed(p.Key)).SelectMany(p => p.Value).ToArray();
 
+        // An unknown filter used to look like a successful empty or partial search.
+        if (objectTypes.Any(t => string.IsNullOrWhiteSpace(t) || !PublicToSqlType.ContainsKey(t) || !Allowed(t)))
+            throw V4Config.Invalid("Invalid objectTypes entry. Use " +
+                string.Join(", ", PublicToSqlType.Keys.Where(Allowed)) + " or omit the filter.");
         return objectTypes
-            .Where(type => PublicToSqlType.ContainsKey(type))
             .SelectMany(type => PublicToSqlType[type])
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();

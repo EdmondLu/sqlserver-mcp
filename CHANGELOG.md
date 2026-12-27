@@ -4,6 +4,8 @@ All notable changes to this project are documented here.
 
 ## 4.0.0 - Unreleased
 
+- Guide tool selection for known pages, procedures and data queries. Include optional DEP field links, button names and modification times. Omit null analysis fields on individual low-code evidence rows.
+- Accept `array` for compact rows and `detailed` for full static validation. Invalid object type filters now return an error. Add actionable SQL Server diagnostics for 8120, 8127 and 451.
 - Show direct cursor, table variable and procedure argument mappings with original positions and line numbers in DEP approval events.
 - Resolve DEP menu parameters from separate tables and recognize DyncUI routes with instance suffixes. Follow same-menu approval links and parse platform parameter slots in a non-executed copy. Support field-focused binding inspection on large dynamic pages.
 - On an uncertain data or procedure transaction, retire its write pool before closing the connection so that a replacement transaction cannot sit idle holding locks. The result remains non-retryable.

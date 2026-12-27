@@ -89,13 +89,19 @@ To compare a synthetic module on two connections, pass the following to `compare
 }
 ```
 
-- **Explore.** Start with `find_objects`, then `describe_table`, `get_module_definition` or `get_dependencies`. Group up to 20 metadata requests by target in `batch_metadata`. Omit `requests[i].database`. Invalid targets fail preflight for the whole batch. Runtime failures can be reported per item.
+- **Explore.** For a known object, go directly to `describe_table` for columns, `get_module_definition` for code, `get_dependencies` for references or `get_object_overview` for a handoff. Use `find_objects` when the name is unclear. Use full type names such as `procedure` in `objectTypes`. Group up to 20 metadata requests by target in `batch_metadata`. Omit `requests[i].database`. Invalid targets fail preflight for the whole batch. Runtime failures can be reported per item.
 - **Diagnose.** Use `run_readonly_query` for a single guarded SELECT, optionally with a CTE. Use `run_readonly_batch` for rollback-only diagnostics with temporary tables and `explain_query_plan` for estimates. For long or repeated queries supply an absolute local `sqlFile` instead of `sql`. Check truncation before drawing conclusions.
 - **Review.** Use `validate_tsql` with `script` or `filePath`, `compare_local_to_db` for one object and `verify_deployment_set` for a group. Static validation alone cannot establish that deployment will succeed.
 - **Low-code pages.** Keep `core`, add `lowcode` to `toolGroups` and enable `dep`, `dyncui` or both in the database's `extensions`. Pass a `pageRef` from `trace_lowcode_references` to `inspect_lowcode_page`. These tools, `search_config_text` and `verify_config_patch_file` require `SELECT` and `VIEW DEFINITION`.
 - **FastReport.** Add `fastreport` to `toolGroups` for offline inspection, comparison, fragment replacement and patch generation. Generating a patch neither executes it nor verifies printing.
 
+Use `rowFormat=compact` for arrays of values in column order (`array` is also accepted). For detailed static SQL checks use `detailLevel=full` (`detailed` is also accepted). Defaults remain `objects` and `summary`.
+
 ### Verify low-code configuration
+
+For a known page, call `inspect_lowcode_page` directly with a reference such as `dep:form:123`, `dep:query:456`, `menu:CODE` or `dyncui:Page`. To find pages affected by a table, column or procedure, start with `trace_lowcode_references` and a literal keyword. Check each hit's enabled state. Use a targeted query for any missing facts.
+
+On DEP forms, inspect field links, auto-fill lists, button names and modification times where available. Review `usable`, revision and original text before proposing changes. In individual evidence rows, unused optional properties such as `bindings` or `approval` may be absent. Check coverage and truncation separately.
 
 Check a menu's resolved `pageRef` against the application and page. DEP supports inline parameters and separate menu parameter tables. If a form lacks a direct bill type key, the adapter can pair `FormNo` and `BillTypeNo` on the same menu. Review the evidence path and enabled flags. Static procedure calls do not establish which branch runs.
 

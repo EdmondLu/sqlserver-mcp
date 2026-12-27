@@ -87,13 +87,19 @@ dotnet sqlserver_mcp.dll manage --config local.json
 }
 ```
 
-- **查结构和依赖。** 先用 `find_objects` 定位，再用 `describe_table`、`get_module_definition`、`get_dependencies` 查看细节。`batch_metadata` 每次最多 20 项，按连接和库分批，子项不传 `requests[i].database`。目标冲突会在预检阶段拒绝整批，运行期的单项错误可与其他结果一并返回。
+- **查结构和依赖。** 已知对象时，查列用 `describe_table`，读源码用 `get_module_definition`，追依赖用 `get_dependencies`，综合交接用 `get_object_overview`。名称不确定时再用 `find_objects`，`objectTypes` 使用 `procedure` 等完整类型名。`batch_metadata` 每次最多 20 项，按连接和库分批，子项不传 `requests[i].database`。目标冲突会在预检阶段拒绝整批，运行期的单项错误可与其他结果一并返回。
 - **做诊断。** 单条只读查询或带公用表表达式（CTE）的查询用 `run_readonly_query`。需要本地临时表时用 `run_readonly_batch`，结束时回滚。估算执行计划用 `explain_query_plan`。较长或反复执行的查询可用 `sqlFile` 传本机绝对路径，与 `sql` 二选一。先查看结果是否截断，再下结论。
 - **核对变更。** 用 `validate_tsql` 校验 `script` 或 `filePath`。用 `compare_local_to_db` 核对单个对象，用 `verify_deployment_set` 核对一组文件。静态校验通过仍可能部署失败。
 - **追踪低代码页面。** 保留 `core` 核心工具组，在 `toolGroups` 中加入 `lowcode`，并在目标库的 `extensions` 中选择 `dep`、`dyncui` 或两者。已知菜单时可向 `inspect_lowcode_page` 传入 `menu:<编码、路由或名称>`。也可把 `trace_lowcode_references` 反查得到的 `pageRef` 传给 `inspect_lowcode_page` 查看页面。这两项和配置检索 `search_config_text`、补丁核验 `verify_config_patch_file` 都需要 `SELECT` 和 `VIEW DEFINITION` 权限。
 - **处理 FastReport 报表。** 在 `toolGroups` 中加入 `fastreport` 可离线检查报表、比较内容、替换片段和生成补丁。生成补丁不会执行写入，也无法证明打印效果。
 
+需要按列顺序返回数组时，用 `rowFormat=compact`，也接受 `array`。需要详细静态校验时，用 `detailLevel=full`，也接受 `detailed`。默认值仍为 `objects` 和 `summary`。
+
 ### 如何核实低代码配置
+
+已知页面可直接调用 `inspect_lowcode_page`，例如 `dep:form:123`、`dep:query:456`、`menu:CODE` 或 `dyncui:Page`。从表、列或过程查影响面时，先用 `trace_lowcode_references` 按字面值反查，核对每项是否启用。缺少证据时再按需补查。
+
+DEP 表单在布局允许时会返回字段联动、自动填充列表、按钮名称及修改时间。提出改动前核实启用状态、版本和原文。单条证据中无值的可选属性（例如 `bindings` 或 `approval`）可能省略，覆盖范围与截断状态请另行核对。
 
 从菜单找到页面后，用返回的 `pageRef` 回查，核对同一应用、页面和菜单。DEP 支持内嵌参数与独立菜单参数表。若表单缺少直接单据类型键，可通过同一菜单上的 `FormNo` 和 `BillTypeNo` 查找审批完成事件。留意证据的 `path`、菜单标识和启用状态。静态过程清单只反映可解析的调用，不表明某个分支一定执行。
 

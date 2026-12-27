@@ -7,6 +7,8 @@ namespace SqlServerMcp.Extensions.LowCode;
 internal static class DepAdapter
 {
     internal const string Form = "pb_web_form";
+    internal const string Field = "pb_web_form_field";
+    internal const string Tool = "pb_web_form_tool";
     internal const string Query = "pb_web_query";
     internal const string Item = "pb_web_query_item";
     internal const string ItemField = "pb_web_query_item_field";
@@ -27,10 +29,10 @@ internal static class DepAdapter
             new("pb_web_form_dtl", ["sql", "init_sql", "before_delete_sql", "pivot_column_sql",
                 "update_default_value_sql"], ["usable"]),
             new("pb_web_form_details", ["sql", "dynamic_column_sql"], ["usable"]),
-            new("pb_web_form_tool", ["sql", "init_sql"], ["usable"]),
+            new(Tool, ["sql", "init_sql"], ["usable"]),
             new("pb_web_form_tool_task", ["sql"], []),
             new("pb_web_form_import", ["sql", "count_sql", "after_import_sql"], ["usable"]),
-            new("pb_web_form_field", ["field_name", "field_caption", "control_sql", "control_count_sql",
+            new(Field, ["field_name", "field_caption", "control_sql", "control_count_sql",
                 "control_rang_sql", "before_control_sql_execute", "formula_sql"], ["field_name", "table_id", "usable"]),
             new(Filter, ["field_name", "field_caption", "field_attach_sql", "query_extend_sql", "control_sql"],
                 ["field_name", "control_type", "usable"])
@@ -41,6 +43,25 @@ internal static class DepAdapter
             new(ItemField, ["field_name", "field_caption"], ["field_name", "usable"])
         ])
     ];
+
+    // Keep the shared trace and text-search descriptors unchanged. Each list is
+    // a bounded snippet of its own, never a label repeated on every field hit.
+    internal static Source InspectionSource(Source source, Layout layout)
+    {
+        if (source.Table == Tool && !layout.Has(Tool, "usable"))
+            return source with { Labels = [] };
+        if (source.Table != Field)
+            return source;
+
+        var links = new[] { "control_related_field_list", "control_auto_fill_field_list" }
+            .Where(c => layout.Has(Field, c)).ToArray();
+        if (links.Length == 0)
+            return source;
+
+        // Spend the row budget on SQL and links before plain names and captions.
+        var columns = source.Columns.Concat(links).OrderBy(c => c is "field_name" or "field_caption");
+        return source with { Columns = columns.ToArray() };
+    }
 
     // The finish event can be the only script on an otherwise empty form.
     // Parse the whole bounded value, not just the excerpt sent to the client.

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Extensions.LowCode;
@@ -9,6 +10,32 @@ namespace SqlServerMcp.Tests;
 public sealed class LowCodeAnalysisTests
 {
     private static readonly string[] Both = ["dep", "dyncui"];
+
+    [Fact]
+    public void OptionalEvidenceOmitsOnlyNullsAndKeepsZeroFalseAndEmptyValues()
+    {
+        var evidence = new LowCodeEvidence("Config", "body", "id", "7", new() { ["usable"] = "0" },
+            "direct", "Config", null, null, null, 1, 0, "", false, null, null, null);
+        var item = JsonSerializer.SerializeToElement(evidence, JsonResponse.Options);
+        foreach (var key in new[] { "via", "matchedTerm", "matchStart", "jsonStatus", "bindings", "approval" })
+            Assert.False(item.TryGetProperty(key, out _));
+        Assert.False(item.GetProperty("snippetTruncated").GetBoolean());
+        Assert.Equal(0, item.GetProperty("textLengthUtf16").GetInt32());
+        Assert.Equal("0", item.GetProperty("labels").GetProperty("usable").GetString());
+
+        var detailed = evidence with
+        {
+            JsonStatus = "parsed", Bindings = [], Approval = new("parsed", []),
+            MatchedTerm = "Keyword", MatchStart = 1, Via = new("dbo", "Source", "Target")
+        };
+        var present = JsonSerializer.SerializeToElement(detailed, JsonResponse.Options);
+        Assert.Equal(0, present.GetProperty("bindings").GetArrayLength());
+        Assert.Equal("parsed", present.GetProperty("approval").GetProperty("status").GetString());
+        Assert.Equal("parsed", present.GetProperty("jsonStatus").GetString());
+        Assert.Equal("Keyword", present.GetProperty("matchedTerm").GetString());
+        Assert.Equal(1, present.GetProperty("matchStart").GetInt32());
+        Assert.Equal("Source", present.GetProperty("via").GetProperty("name").GetString());
+    }
 
     [Theory]
     [InlineData("dep:query:101", null, "dep", "query", "101")]

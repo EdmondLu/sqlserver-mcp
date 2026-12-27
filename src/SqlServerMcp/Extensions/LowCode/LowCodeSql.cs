@@ -64,6 +64,8 @@ internal static class LowCodeSql
         if (!HasIdentity(type, layout, missing))
             return null;
         var columns = PageColumns(type, layout, missing);
+        if (type.Table == DepAdapter.Form && layout.Has(type.Table, "update_time"))
+            columns += ", CONVERT(nvarchar(48),p.[update_time],126) AS [p_update_time]";
         var predicates = new List<string> { "CONVERT(nvarchar(max),p.[id])=@key" };
         var parameters = new List<SqlParameter> { Number("@take", limit + 1), Text("@key", target?.Key ?? selection.Key!) };
         if (target != null)
@@ -105,6 +107,7 @@ internal static class LowCodeSql
         int limit, int readLength, out string? path)
     {
         path = null;
+        var inspectForm = keyword == null && pageId != null && type.Table == DepAdapter.Form;
         var table = source.Table;
         var available = layout.Available(table, source.Columns, missing);
         if (!HasIdentity(type, layout, missing) || available.Length == 0)
@@ -122,6 +125,16 @@ internal static class LowCodeSql
         var pageColumns = PageColumns(type, layout, missing);
         var context = layout.Available(table, source.Labels, missing)
             .Select(c => $"CONVERT(nvarchar(256),{alias}.[{c}]) AS [s_{c}]").ToList();
+        if (inspectForm && table is DepAdapter.Field or DepAdapter.Tool)
+        {
+            if (layout.Has(table, "update_time"))
+                context.Add("CONVERT(nvarchar(48),s.[update_time],126) AS [s_update_time]");
+            if (table == DepAdapter.Tool && layout.Has(table, "name"))
+            {
+                context.Add("CONVERT(nvarchar(256),s.[name]) AS [s_name]");
+                context.Add("CASE WHEN DATALENGTH(CONVERT(nvarchar(max),s.[name]))>512 THEN N'true' END AS [s_name_truncated]");
+            }
+        }
         if (table == DepAdapter.Bill)
         {
             foreach (var col in new[] { "sRelatedTableName", "sRelatedFieldName", "bUsable", "iVersion" })

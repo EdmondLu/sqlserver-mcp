@@ -303,6 +303,16 @@ public sealed class SqlFileExecutionTests : IDisposable
         Assert.Contains("get_query_store_summary", error.GetProperty("suggestions").GetRawText());
     }
 
+    [Fact]
+    public void ReadOnlyAliasesUseCanonicalFormatsWithoutChangingDefaults()
+    {
+        Assert.Equal("objects", SqlMetadataService.NormalizeRowFormat(null));
+        Assert.Equal("compact", SqlMetadataService.NormalizeRowFormat("array"));
+        Assert.Equal("summary", SqlMetadataService.NormalizeValidationDetailLevel(null));
+        Assert.Equal("full", SqlMetadataService.NormalizeValidationDetailLevel("detailed"));
+        Assert.Throws<SqlMcpException>(() => SqlMetadataService.NormalizeValidationDetailLevel("invalid"));
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("arrays")]

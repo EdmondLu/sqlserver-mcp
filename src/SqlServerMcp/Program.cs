@@ -46,8 +46,7 @@ try
     var mcp = builder.Services.AddMcpServer(options =>
     {
         options.ScopeRequests = true;
-        options.ServerInstructions = McpHost.ServerInstructions +
-            " Use list_connections to discover targets. Supply connection and database explicitly. No default or automatic fallback.";
+        options.ServerInstructions = V4Tools.Instructions(catalog);
     }).WithStdioServerTransport().ConfigureToolCallFilter();
     V4Tools.Register(mcp, catalog);
     await builder.Build().RunAsync();

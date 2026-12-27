@@ -20,6 +20,8 @@ public static class ErrorCodes
     public const string SqlRemotePrepareFailed = "SQL_REMOTE_PREPARE_FAILED";
     public const string SqlAmbiguousColumn = "SQL_AMBIGUOUS_COLUMN";
     public const string SqlAggregateUsageError = "SQL_AGGREGATE_USAGE_ERROR";
+    public const string SqlUngroupedSelectColumn = "SQL_UNGROUPED_SELECT_COLUMN";
+    public const string SqlUngroupedOrderByColumn = "SQL_UNGROUPED_ORDER_BY_COLUMN";
     public const string SqlOrderedAggregateConflict = "SQL_ORDERED_AGGREGATE_CONFLICT";
     public const string SqlStringAggOverflow = "SQL_STRING_AGG_OVERFLOW";
     public const string SqlDeadlockVictim = "SQL_DEADLOCK_VICTIM";

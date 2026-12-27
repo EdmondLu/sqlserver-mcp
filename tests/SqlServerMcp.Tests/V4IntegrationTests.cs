@@ -119,6 +119,59 @@ public sealed class V4IntegrationTests : IDisposable
     }
 
     [Fact]
+    public void GuidanceMatchesEnabledToolsAndDatabaseExtensions()
+    {
+        string Instructions(string config) => V4Tools.Instructions(new ConnectionRegistry(
+            SqlServerRouterTests.Parse(config), _store.FilePath, _reader));
+        var configured = SqlServerRouterTests.Fixture.Replace("\"profile\":\"cross\"",
+            "\"profile\":\"cross\",\"extensions\":[\"dep\"]");
+        var enabled = Instructions(configured);
+        Assert.Contains("inspect_lowcode_page", enabled);
+        Assert.Contains("trace_lowcode_references", enabled);
+        Assert.Contains("connection and database", enabled);
+        Assert.DoesNotContain("inspect_lowcode_page", Instructions(SqlServerRouterTests.Fixture));
+        Assert.DoesNotContain("inspect_lowcode_page", Instructions(configured.Replace("\"lowcode\",", "")));
+        Assert.Equal(0, _reader.Count);
+    }
+
+    [Fact]
+    public void DiscoveryExposesUsableExamplesAndBoundsEvenWithShortDescriptions()
+    {
+        var inspect = _tools["inspect_lowcode_page"].ProtocolTool;
+        var description = inspect.Description!;
+        Assert.Contains("dep:form:", description[..Math.Min(description.Length, 155)]);
+        var props = inspect.InputSchema.GetProperty("properties");
+        Assert.Contains("menu:", props.GetProperty("pageRef").GetProperty("description").GetString());
+        var fields = props.GetProperty("fields");
+        Assert.Equal(1, fields.GetProperty("minItems").GetInt32());
+        Assert.Equal(32, fields.GetProperty("maxItems").GetInt32());
+        Assert.Equal("string", fields.GetProperty("items").GetProperty("type").GetString());
+        Assert.Equal(256, fields.GetProperty("items").GetProperty("maxLength").GetInt32());
+        foreach (var name in new[] { "run_readonly_query", "run_readonly_batch" })
+        {
+            var format = _tools[name].ProtocolTool.InputSchema.GetProperty("properties").GetProperty("rowFormat");
+            Assert.Equal(new string?[] { "objects", "compact", "array", null },
+                format.GetProperty("enum").EnumerateArray().Select(x => x.GetString()));
+        }
+        var check = _tools["validate_tsql"].ProtocolTool;
+        Assert.Contains("summary", check.Description);
+        Assert.Contains("full", check.Description);
+    }
+
+    [Theory]
+    [InlineData("find_objects", "proc")]
+    [InlineData("search_sql_modules", "P")]
+    [InlineData("search_sql_modules", "table")]
+    public async Task InvalidObjectTypesDoNotMasqueradeAsEmptySearchResults(string tool, string invalid)
+    {
+        var response = await Call(tool, new { connection = "dev", database = "Test", keyword = "Sample",
+            objectTypes = new[] { "view", invalid } }, failed: true);
+        Assert.Equal(ErrorCodes.ConfigInvalid, response.GetProperty("errorCode").GetString());
+        Assert.Contains("procedure", response.GetProperty("message").GetString());
+        Assert.Equal(0, _reader.Count);
+    }
+
+    [Fact]
     public async Task WriteToolsAdvertisePreviewDefaultsAndRequireExplicitDeploymentSchemas()
     {
         foreach (var (name, flag) in new[] { ("deploy_tsql_script","dryRun"), ("execute_dml","dryRun"),

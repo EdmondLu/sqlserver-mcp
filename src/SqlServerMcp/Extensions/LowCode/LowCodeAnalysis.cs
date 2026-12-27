@@ -18,9 +18,14 @@ internal sealed class LowCodePage(PageType type, string id, Dictionary<string, s
 }
 
 internal sealed record LowCodeEvidence(string Table, string Column, string KeyColumn, string? SourceId,
-    Dictionary<string, string> Labels, string Relationship, string Path, Via? Via,
-    string? MatchedTerm, int? MatchStart, int SnippetStart, int TextLengthUtf16, string Snippet, bool SnippetTruncated,
-    string? JsonStatus, Binding[]? Bindings, ApprovalAnalysis? Approval)
+    Dictionary<string, string> Labels, string Relationship, string Path,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Via? Via,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? MatchedTerm,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? MatchStart,
+    int SnippetStart, int TextLengthUtf16, string Snippet, bool SnippetTruncated,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? JsonStatus,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Binding[]? Bindings,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ApprovalAnalysis? Approval)
 {
     public string Source => $"dbo.{Table}.{Column}";
 }
@@ -100,6 +105,8 @@ internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependenc
             // complete script evidence as partial and suppress all name links.
             var source = definition.Table == DyncUiAdapter.Code && hasScriptUsable
                 ? definition with { Labels = [.. definition.Labels, "usable"] } : definition;
+            if (inspect && type.Table == DepAdapter.Form)
+                source = DepAdapter.InspectionSource(source, layout);
             var coverage = Add($"{type.Prefix}/{source.Table}");
             coverage.Columns = source.Columns.Where(c => layout.Has(source.Table, c)).ToArray();
             var maximum = inspect ? Math.Min(limits.MaxRows, 1000) : Math.Min(limits.MaxRows, Math.Max(16, limit * 2));

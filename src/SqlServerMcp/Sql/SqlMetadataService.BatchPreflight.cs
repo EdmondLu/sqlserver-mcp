@@ -46,8 +46,7 @@ public sealed partial class SqlMetadataService
                     case "resolve_object":
                         if (!IsSafeIdentifier(target.Schema ?? "dbo") || !IsSafeIdentifier(target.Name))
                             throw V4Config.Invalid("Object reference contains an invalid identifier.");
-                        if (item.ObjectTypes?.Any(t => string.IsNullOrWhiteSpace(t) || ObjectTypeMapper.MapAllTypes([t]).Length == 0) == true)
-                            throw V4Config.Invalid("Invalid objectTypes entry.");
+                        ObjectTypeMapper.MapAllTypes(item.ObjectTypes);
                         break;
                     case "describe_table":
                         BuildDescribeTablePreset(item.Mode);

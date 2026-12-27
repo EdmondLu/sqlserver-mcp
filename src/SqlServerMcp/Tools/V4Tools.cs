@@ -29,6 +29,17 @@ internal static class V4Tools
     internal static bool IsLowCode(string tool) => tool is "search_config_text" or "verify_config_patch_file"
         or "inspect_lowcode_page" or "trace_lowcode_references";
 
+    internal static string Instructions(ConnectionRegistry registry)
+    {
+        const string common = "Supply connection and database explicitly. No default or fallback. Use list_connections if unsure. " +
+            "Read known procedure/view logic with get_module_definition. Use run_readonly_query for data or exact counts. ";
+        var pages = registry.Config.ToolGroups.Contains("lowcode") &&
+            registry.Backends.Any(b => b.Options.Policy?.Extensions.Length > 0);
+        return common + (pages
+            ? "On enabled targets, start with inspect_lowcode_page for a known form/menu/page, or trace_lowcode_references to find affected pages. "
+            : "") + McpHost.ServerInstructions;
+    }
+
     public static void Register(IMcpServerBuilder builder, ConnectionRegistry registry)
     {
         var groups = registry.Config.ToolGroups;
@@ -63,7 +74,7 @@ internal static class V4Tools
             {
                 ["type"] = "string",
                 ["minLength"] = 1,
-                ["description"] = isConnection ? "Exact connection ID from list_connections." : "Physical database listed on this connection."
+                ["description"] = isConnection ? "ID from list_connections." : "Physical database name."
             };
             if (isConnection && names.Length > 0) field["enum"] = JsonSerializer.SerializeToNode(names);
             properties[key] = field;
@@ -75,6 +86,15 @@ internal static class V4Tools
         {
             Target("otherConnection", true);
             Target("otherDatabase", false);
+        }
+        if (name is "run_readonly_query" or "run_readonly_batch")
+            properties["rowFormat"]!["enum"] = new JsonArray("objects", "compact", "array", null);
+        if (name == "inspect_lowcode_page")
+        {
+            var fields = properties["fields"]!.AsObject();
+            fields["minItems"] = 1;
+            fields["maxItems"] = 32;
+            fields["items"] = new JsonObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = 256 };
         }
         if (root["required"] is null) root["required"] = required;
         root["additionalProperties"] = false;
@@ -91,10 +111,11 @@ internal static class V4Tools
     public static CallToolResult ReloadConnection(SqlRequestRoute route, string connection) =>
         route.Registry!.OfflineResult(new { reloaded = true, connection, refreshedConnections = route.Registry.RefreshCredential(connection) });
 
-    [McpServerTool(ReadOnly = true), Description("Find objects by keyword or modifiedSince. Use column for column search or resolve for one object with similar-name suggestions.")]
+    [McpServerTool(ReadOnly = true), Description("Locate SQL objects. Choose keyword/modifiedSince, column to find tables with that field, or resolve for one name and alternatives.")]
     public static Task<CallToolResult> FindObjects(SqlServerToolService service,
         string? keyword = null, string? modifiedSince = null, string? column = null, string? resolve = null,
-        string? schema = null, bool exact = true, string[]? objectTypes = null, int? limit = null,
+        string? schema = null, bool exact = true,
+        [Description("Filter by table, view, procedure, function or trigger. Omit for all.")] string[]? objectTypes = null, int? limit = null,
         string? cursor = null, string? sortBy = null, string? database = null, CancellationToken cancellationToken = default)
     {
         if ((column is not null ? 1 : 0) + (resolve is not null ? 1 : 0) +
@@ -108,20 +129,23 @@ internal static class V4Tools
             cancellationToken, modifiedSince, sortBy);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Read a stored module, optionally narrowing by keyword, lines, outline, or analyzeTempTables.")]
+    [McpServerTool(ReadOnly = true), Description("Read SQL logic for a known procedure, view, trigger or function. Use keyword or startLine/endLine for excerpts, outline=true for structure.")]
     public static Task<CallToolResult> GetModuleDefinition(SqlServerToolService service, string name, string schema = "dbo",
         string? keyword = null, string[]? keywords = null, int? startLine = null, int? endLine = null,
         int? contextLines = null, int? beforeLines = null, int? afterLines = null, int? maxMatches = null,
         int? occurrence = null, bool collapseOverlaps = true, bool includeLineNumbers = false,
-        bool outline = false, bool analyzeTempTables = false, string? database = null, CancellationToken cancellationToken = default)
+        [Description("Return structure only. Omit keywords and line ranges.")] bool outline = false,
+        [Description("Run temp table analysis only, ignoring all definition filters.")] bool analyzeTempTables = false,
+        string? database = null, CancellationToken cancellationToken = default)
         => analyzeTempTables
             ? SqlServerMcpTools.AnalyzeModuleTempTables(service, name, schema, database, cancellationToken)
             : SqlServerMcpTools.GetModuleDefinition(service, name, schema, keyword, keywords, startLine, endLine, contextLines,
                 beforeLines, afterLines, maxMatches, occurrence, collapseOverlaps, includeLineNumbers, database, cancellationToken, outline);
 
-    [McpServerTool(ReadOnly = true), Description("Use outgoing or both for catalog dependencies of tables and modules. With both, includeTextMatches scans incoming references. Use callers (incoming) for caller analysis, callees for module call sites, or maxDepth for a confirmed graph.")]
+    [McpServerTool(ReadOnly = true), Description("Trace SQL dependencies of a known object. direction: both, outgoing, callers (incoming) or callees. Use maxDepth for a graph of confirmed dependencies.")]
     public static Task<CallToolResult> GetDependencies(SqlServerToolService service, string name,
-        string schema = "dbo", string direction = "both", int? maxDepth = null, int? limit = null, bool includeTextMatches = false,
+        string schema = "dbo", string direction = "both", int? maxDepth = null, int? limit = null,
+        [Description("With both and no maxDepth, also scan incoming text references.")] bool includeTextMatches = false,
         string[]? objectTypes = null, string? database = null, CancellationToken cancellationToken = default)
     {
         var mode = direction?.Trim().ToLowerInvariant();
@@ -139,9 +163,12 @@ internal static class V4Tools
         };
     }
 
-    [McpServerTool(ReadOnly = true), Description("Validate script text or a .sql file. targetCheck requires a file and compares against the deployed definition. Static validation alone does not establish deployment readiness.")]
-    public static Task<CallToolResult> ValidateTsql(SqlServerToolService service, string? script = null,
-        string? filePath = null, bool targetCheck = false, string? sourceName = null, string? detailLevel = null,
+    [McpServerTool(ReadOnly = true), Description("Check T-SQL without executing it. Supply script or filePath. detailLevel: summary (default) or full. For deployment checks use filePath + targetCheck=true.")]
+    public static Task<CallToolResult> ValidateTsql(SqlServerToolService service,
+        [Description("Inline T-SQL for static validation. Omit filePath.")] string? script = null,
+        [Description("Absolute path to a .sql file. Required for targetCheck.")] string? filePath = null,
+        bool targetCheck = false, string? sourceName = null,
+        [Description("summary (default) or full. Static checks alone cannot confirm deployment readiness.")] string? detailLevel = null,
         string? diffMode = null, bool includeDiff = false, string? database = null, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(script) == string.IsNullOrWhiteSpace(filePath) ||
@@ -177,20 +204,22 @@ internal static class V4Tools
             ? SqlServerMcpTools.ExplainQueryPlan(service, sql, true, database, cancellationToken, sqlFile, timeoutSeconds, templateValues, sessionContext)
             : SqlServerMcpTools.ExplainQueryPlanSummary(service, sql, database, cancellationToken, sqlFile, timeoutSeconds, templateValues, sessionContext);
 
-    [McpServerTool(ReadOnly = true), Description("Inspect a DEP form/query or DyncUI page using a pageRef from " +
-        "trace_lowcode_references, menu:<code/route/name>, dep:form:<number>, dep:query:<number>, or dyncui:<pageName>. " +
+    [McpServerTool(ReadOnly = true), Description("Start with pageRef: dep:form:123 (表单), dep:query:456, menu:CODE or dyncui:Page. Inspect fields, buttons, save rules, approval and scripts together. " +
         "For bindings_clipped, retry with fields to narrow DyncUI bindings. " +
-        "For DEP approval events, check approval.mappings for direct FETCH, INSERT and procedure argument positions. " +
-        "Static links do not prove runtime behavior.")]
-    public static Task<CallToolResult> InspectLowcodePage(SqlServerToolService service, string pageRef, string? framework = null,
+        "Check coverage and approval.mappings. Static links do not prove runtime behavior.")]
+    public static Task<CallToolResult> InspectLowcodePage(SqlServerToolService service,
+        [Description("dep:form:<number>, dep:query:<number>, menu:<code/route/name>, dyncui:<pageName> or a returned pageRef.")] string pageRef,
+        [Description("Optional dep or dyncui. Omit when pageRef specifies the framework.")] string? framework = null,
         CancellationToken cancellationToken = default,
         [Description("1-32 exact, case-sensitive DyncUI field names (up to 256 characters each). " +
             "Filters bindings before the limit of 100 per configuration. Check bindingStatus separately for page and controls.")]
         string[]? fields = null) => service.RunBound("inspect_lowcode_page",
             m => m.InspectLowcodePageAsync(pageRef, framework, cancellationToken, fields));
 
-    [McpServerTool(ReadOnly = true), Description("Trace a table, field or procedure to enabled DEP/DyncUI pages. Follow pageRef and check incomplete before concluding no references.")]
-    public static Task<CallToolResult> TraceLowcodeReferences(SqlServerToolService service, string keyword, string? framework = null,
+    [McpServerTool(ReadOnly = true), Description("Which DEP/DyncUI pages reference a field, table or procedure? Search across frameworks, then inspect_lowcode_page by pageRef. Check usable and incomplete.")]
+    public static Task<CallToolResult> TraceLowcodeReferences(SqlServerToolService service,
+        [Description("Literal name or text. Do not add SQL LIKE wildcards.")] string keyword,
+        [Description("Optional dep or dyncui. Omit to search both when enabled.")] string? framework = null,
         int limit = 20, CancellationToken cancellationToken = default) => service.RunBound("trace_lowcode_references",
             m => m.TraceLowcodeReferencesAsync(keyword, framework, limit, cancellationToken));
 

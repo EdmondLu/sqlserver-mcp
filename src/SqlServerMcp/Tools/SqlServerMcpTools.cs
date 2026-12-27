@@ -102,7 +102,7 @@ public static class SqlServerMcpTools
         return service.ResolveObjectAsync(name, schema, objectTypes, limit, cancellationToken, database);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Describe a SQL Server table or view with compact, shape, write_contract, keys, performance, or full presets and explicit include overrides. Unknown requested column names do not fail the call; inspect columnSelection.missing and the returned matches.")]
+    [McpServerTool(ReadOnly = true), Description("Check table/view columns, types or keys. Use mode=compact for a short column list. Check columnSelection.missing for requested columns that were not found.")]
     public static Task<CallToolResult> DescribeTable(
         SqlServerToolService service,
         [Description("Table or view name (optionally schema-qualified, e.g. dbo.TableName).")] string name,
@@ -135,7 +135,7 @@ public static class SqlServerMcpTools
             includeTriggers);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Object card for a known table, view, procedure, function, or trigger with metadata, dates, storage estimate, columns, indexes, constraints, foreign keys, triggers, and optional dependencies. If SQL Server denies storage or dependencies, the section is null. Check incomplete and unavailableSections before inferring absence.")]
+    [McpServerTool(ReadOnly = true), Description("Overview of a known SQL object: dates, structure, estimated storage, triggers and dependencies. For exact counts use run_readonly_query. Check incomplete and unavailableSections.")]
     public static Task<CallToolResult> GetObjectOverview(
         SqlServerToolService service,
         [Description("Object name (optionally schema-qualified, e.g. dbo.ObjName).")] string name,
@@ -509,7 +509,7 @@ public static class SqlServerMcpTools
         return service.FindUsageAsync(name, schema, objectTypes, matchMode, limit, cursor, cancellationToken, database);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Search configured application/configuration text plus key/name/label metadata by keyword, prioritizing usable/enabled rows when available. Targets are allow-listed in sqlserver_mcp.json textSearch.targets.")]
+    [McpServerTool(ReadOnly = true), Description("Search low-code configuration text, keys and labels by keyword in enabled extensions. For a known menu or form use inspect_lowcode_page.")]
     public static Task<CallToolResult> SearchConfigText(
         SqlServerToolService service,
         [Description("Keyword text. Space-separated terms are matched independently.")] string keyword,
@@ -573,7 +573,7 @@ public static class SqlServerMcpTools
         return service.FindPageBySaveProcedureAsync(name, profile, limit, cancellationToken, database);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Run one guarded read-only SELECT or WITH CTE query with optional named parameters. Use describe_query_result first when only result shape is needed. " + SqlFileGuidance)]
+    [McpServerTool(ReadOnly = true), Description("Read rows or compute exact totals with one guarded SELECT or CTE. rowFormat: objects (default) or compact (arrays). For shape only use describe_query_result. " + SqlFileGuidance)]
     public static Task<CallToolResult> RunReadonlyQuery(
         SqlServerToolService service,
         [Description("Single read-only SELECT or WITH CTE query.")] string? sql = null,
@@ -780,7 +780,7 @@ public static class SqlServerMcpTools
         return service.ExplainQueryPlanSummaryAsync(sql, cancellationToken, database, sqlFile, timeoutSeconds, templateValues, sessionContext);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Validate all requests before parallel lookup on one top-level connection and database. Split batches by target. Supported operations: resolve_object, describe_table, get_indexes, find_column, get_module_definition, compare_module_to_file, compare_table_to_file, and verify_config_patch_file.")]
+    [McpServerTool(ReadOnly = true), Description("Look up several known objects in one database in parallel. Set connection/database once at the top. Supported operations: resolve_object, describe_table, get_indexes, find_column, get_module_definition, compare_module_to_file, compare_table_to_file, verify_config_patch_file.")]
     public static Task<CallToolResult> BatchMetadata(
         SqlServerToolService service,
         [Description("Independent metadata requests; each item returns its own success or error result.")] MetadataBatchRequest[] requests,
