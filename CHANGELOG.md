@@ -4,6 +4,8 @@ All notable changes to this project are documented here.
 
 ## 4.0.0 - Unreleased
 
+- Focus DyncUI inspections on requested fields and their associated scripts. Use `detailLevel="full"` to retain other page evidence when passing `fields`.
+
 - Combine object overviews, direct catalog dependencies and source excerpts in one metadata batch. Share a module read across selections within the same request.
 - Show static object names and line numbers in module outlines. Report dynamic SQL, parse failures and clipped searches. Return bounded context for multiple procedure calls on the same long line.
 

@@ -125,7 +125,9 @@ Check a menu's resolved `pageRef` against the application and page. DEP supports
 
 For an approval event, use `approval.mappings.fetches` to check cursor columns against variables, `inserts` to check target columns in table variables, and `arguments` to check procedure arguments. Lines and positions start at 1. Each group lists at most 64 direct variable mappings and reports overflow through `mappings.truncated`. Computed expressions and ambiguous projections are omitted. Check intervening statements for reassignments before inferring data flow.
 
-For `bindings_clipped`, call `inspect_lowcode_page` again with `"fields": ["amount", "quantity"]`. Supply 1–32 exact, case-sensitive names. Each JSON document is filtered before the 100-binding limit. Check `coverage[].bindingStatus` for both the page and individual controls. The tool follows unique `control_name` references to separate column editors and their change handlers independently in each copy. Static bindings cannot establish runtime editability. Source size limits still apply. Page scripts are never executed.
+For specific DyncUI columns, call `inspect_lowcode_page` with `"fields": ["amount", "quantity"]`. The default `detailLevel="auto"` returns their bindings, related scripts and coverage, omitting raw layout JSON and unrelated evidence. Explicit `focused` requires DyncUI and field names. Use `full` to keep other page evidence. Supplying `fields` still filters the bindings in full mode. Omit `fields` for all available bindings. Auto mode leaves DEP pages and reference searches unchanged.
+
+Supply 1–32 exact, case-sensitive names. Each JSON document is filtered before the 100-binding limit. Narrow the field list for `bindings_clipped`. Check `coverage[].bindingStatus` for both the page and individual controls, along with script truncation and duplicate names. Unique `control_name` references identify separate column editors. The response filter leaves source limits and permissions intact. Static bindings cannot establish runtime editability. Page scripts are never executed.
 
 ## Permissions and transactions
 

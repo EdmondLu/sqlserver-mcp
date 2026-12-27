@@ -25,8 +25,10 @@ public sealed class LowCodeBindingFocusTests
         Assert.Equal(typeof(CancellationToken), method.GetParameters()[3].ParameterType);
     }
 
-    [Fact]
-    public async Task FocusFindsLateColumnsInBothCopiesWithoutChangingTheDefaultBudget()
+    [Theory]
+    [InlineData(null)]
+    [InlineData("full")]
+    public async Task FocusFindsLateColumnsInBothCopiesWithoutChangingTheDefaultBudget(string? detailLevel)
     {
         var prefix = string.Concat(Enumerable.Range(0, 120).Select(i => $$"""{"field":"other{{i}}","hidden":false},"""));
         var columns = prefix + """
@@ -47,10 +49,11 @@ public sealed class LowCodeBindingFocusTests
         });
         Assert.All(original.Coverage, c => Assert.Null(c.BindingStatus));
 
-        var result = await Inspect(design, ["total", "ratio", "absent", "total"], [runtime], [Script("lockCell", "1")]);
+        var result = await Inspect(design, ["total", "ratio", "absent", "total"], [runtime], [Script("lockCell", "1")],
+            detailLevel: detailLevel);
         Assert.False(result.Truncated);
         Assert.False(result.Incomplete);
-        Assert.True(result.SnippetsTruncated);
+        Assert.Equal(detailLevel == "full", result.SnippetsTruncated);
         Assert.Null(result.BindingHint);
         var page = Assert.Single(result.Pages);
         var designRow = page.Evidence.Single(e => e.Table == DyncUiAdapter.Page);
@@ -62,6 +65,7 @@ public sealed class LowCodeBindingFocusTests
         foreach (var row in new[] { designRow, controlRow })
         {
             Assert.Equal("parsed", row.JsonStatus);
+            Assert.Equal(detailLevel is null, row.SnippetOmitted);
             Assert.DoesNotContain("total", row.Snippet);
             Assert.Equal(["total", "total", "ratio"], row.Bindings!.Select(b => b.Field));
             Assert.All(row.Bindings!, b => Assert.Equal("Grid", b.Control));
@@ -222,12 +226,14 @@ public sealed class LowCodeBindingFocusTests
         });
     }
 
-    [Fact]
-    public async Task MatchingControlSurvivesTheGlobalEvidenceLimitWhenItsSourceIsRepresented()
+    [Theory]
+    [InlineData(null)]
+    [InlineData("full")]
+    public async Task MatchingControlSurvivesTheGlobalEvidenceLimitWhenItsSourceIsRepresented(string? detailLevel)
     {
         var result = await Inspect("{}", ["x"], [Control("Other", "{}"), Control("Hit", """{"field":"x","hidden":true}""")],
-            maxRows: 2);
-        Assert.True(result.Truncated);
+            maxRows: 2, detailLevel: detailLevel);
+        Assert.Equal(detailLevel == "full", result.Truncated);
         var row = result.Pages.Single().Evidence.Single(e => e.Table == DyncUiAdapter.Chart);
         Assert.Equal("Hit", Assert.Single(row.Bindings!).Control);
         Assert.Equal("matched", Coverage(result, DyncUiAdapter.Chart).BindingStatus!["x"]);
@@ -268,11 +274,11 @@ public sealed class LowCodeBindingFocusTests
 
     private static Task<LowCodeResult> Inspect(string design, string[]? fields = null, LowCodeRow[]? controls = null,
         LowCodeRow[]? scripts = null, bool hasUsable = true, bool hasControlJson = true, int maxRows = 500,
-        Action<LowCodeCommand>? check = null)
+        Action<LowCodeCommand>? check = null, string? detailLevel = null)
     {
         var analysis = new LowCodeAnalysis(new LimitOptions { MaxRows = maxRows }, true,
             (command, _) => Task.FromResult(Read(command)));
-        return analysis.RunAsync(Selection(), null, 1, default, fields);
+        return analysis.RunAsync(Selection(), null, 1, default, fields, detailLevel);
 
         List<LowCodeRow> Read(LowCodeCommand command)
         {

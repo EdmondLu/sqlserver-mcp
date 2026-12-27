@@ -27,6 +27,8 @@ internal sealed record LowCodeEvidence(string Table, string Column, string KeyCo
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Binding[]? Bindings,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ApprovalAnalysis? Approval)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool SnippetOmitted { get; init; }
     public string Source => $"dbo.{Table}.{Column}";
 }
 
@@ -48,6 +50,12 @@ internal sealed class SourceCoverage(string source)
 internal sealed record LowCodeResult(string Status, string? PageRef, string? Keyword, int Limit,
     LowCodePage[] Pages, List<SourceCoverage> Coverage, bool Truncated, MenuCandidate[]? MenuCandidates = null)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DetailLevel { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? FullPageHint => DetailLevel == "focused"
+        ? "For all page evidence, retry inspect_lowcode_page with the same pageRef, detailLevel='full' and no fields."
+        : null;
     public bool Incomplete => Truncated || Coverage.Any(c => c.Status != "searched");
     public bool SnippetsTruncated => Pages.Any(p => p.Evidence.Any(e => e.SnippetTruncated));
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -55,7 +63,9 @@ internal sealed record LowCodeResult(string Status, string? PageRef, string? Key
         ? "Retry inspect_lowcode_page with fields set to a short list of exact, case-sensitive field names. " +
           $"Each JSON configuration returns at most {DyncUiAdapter.BindingLimit} matching bindings."
         : null;
-    public string Scope => Keyword == null
+    public string Scope => DetailLevel == "focused"
+        ? "Exact DyncUI field bindings and script candidates. Layout text and SQL events omitted. Expressions are not executed."
+        : Keyword == null
         ? "Page configuration and explicit links. Expressions are not executed."
         : "Literal configuration matches, explicit bill type links and one visible local SQL dependency hop. " +
           "Text matches do not prove execution. Dynamic and cross-database SQL dependencies are not resolved.";
@@ -71,11 +81,17 @@ internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependenc
     private MenuCandidate[]? _menuCandidates;
 
     internal async Task<LowCodeResult> RunAsync(PageSelection selection, string? keyword, int limit, CancellationToken token,
-        string[]? fields = null)
+        string[]? fields = null, string? detailLevel = null)
     {
         token.ThrowIfCancellationRequested();
         var bindingFields = DyncUiAdapter.BindingFields(fields);
         var types = selection.Types;
+        var detail = detailLevel?.Trim().ToLowerInvariant() ?? "auto";
+        if (detail is not ("auto" or "full" or "focused"))
+            throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Use detailLevel 'auto', 'full' or 'focused'.");
+        if (detail == "focused" && (bindingFields == null || keyword != null || !types.Any(t => t.Framework == "dyncui")))
+            throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Focused inspection requires fields and a DyncUI page.");
+
         var metadata = await read(LowCodeSql.Metadata(types), token);
         var layout = new Layout(metadata.GroupBy(row => row["tableName"]!, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key, group => group.Select(row => row["columnName"]!)
@@ -93,6 +109,8 @@ internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependenc
                 return Result(status, null, keyword, _pages.Values.Take(limits.MaxRows).ToArray(), limits.MaxRows);
             }
             selected = _pages.Values.Single();
+            if (detail == "focused" && selected.Framework != "dyncui")
+                throw new SqlMcpException(ErrorCodes.ConfigInvalid, "The resolved page is not a DyncUI page. Use detailLevel 'full'.");
             types = types.Where(t => t.Framework == selected.Framework && t.Kind == selected.Kind).ToArray();
         }
 
@@ -145,21 +163,29 @@ internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependenc
 
         foreach (var batch in pages.Chunk(100))
             await AttachMenusAsync(layout, batch, token);
-        LimitEvidence(pages, bindingFields != null);
+        var focused = selected?.Framework == "dyncui" && bindingFields != null && detail != "full";
+        if (!focused)
+            LimitEvidence(pages, bindingFields != null);
         if (selected?.Framework == "dyncui")
-            CompleteBindings(selected, hasScriptUsable, bindingFields);
-        return Result(inspect ? "resolved" : "searched", selected?.PageRef, keyword, pages, limit);
+            CompleteBindings(selected, hasScriptUsable, bindingFields, focused);
+        var result = Result(inspect ? "resolved" : "searched", selected?.PageRef, keyword, pages, limit);
+        return focused ? result with { DetailLevel = "focused" } : result;
     }
 
-    private void CompleteBindings(LowCodePage page, bool hasScriptUsable, IReadOnlySet<string>? fields)
+    private void CompleteBindings(LowCodePage page, bool hasScriptUsable, IReadOnlySet<string>? fields, bool focused)
     {
         SourceCoverage CoverageFor(string table) => _coverage.Single(c => c.Source == $"{page.Framework}:{page.Kind}/{table}");
 
-        // A missing overload can make a method look unique after either row cap.
+        // Resolve before the focused projection: removing a duplicate must never prove uniqueness.
+        var candidates = focused ? DyncUiAdapter.FocusedScripts(page) : null;
         if (CoverageFor(DyncUiAdapter.Code).Status == "searched")
-            DyncUiAdapter.LinkBindings(page, hasScriptUsable);
+            DyncUiAdapter.LinkBindings(page, hasScriptUsable, candidates);
         if (fields == null)
             return;
+
+        if (candidates != null)
+            foreach (var dropped in DyncUiAdapter.Focus(page, limits.MaxRows, candidates))
+                CoverageFor(dropped).Truncated = true;
 
         foreach (var table in new[] { DyncUiAdapter.Page, DyncUiAdapter.Chart })
         {

@@ -146,7 +146,12 @@ public sealed class V4IntegrationTests : IDisposable
         var inspect = _tools["inspect_lowcode_page"].ProtocolTool;
         var description = inspect.Description!;
         Assert.Contains("dep:form:", description[..Math.Min(description.Length, 155)]);
+        Assert.Contains("fields", description[..Math.Min(description.Length, 155)]);
         var props = inspect.InputSchema.GetProperty("properties");
+        Assert.Equal(new string?[] { "auto", "focused", "full", null },
+            props.GetProperty("detailLevel").GetProperty("enum").EnumerateArray().Select(e => e.GetString()));
+        Assert.DoesNotContain(inspect.InputSchema.GetProperty("required").EnumerateArray(),
+            field => field.GetString() == "detailLevel");
         Assert.Contains("menu:", props.GetProperty("pageRef").GetProperty("description").GetString());
         var fields = props.GetProperty("fields");
         Assert.Equal(1, fields.GetProperty("minItems").GetInt32());

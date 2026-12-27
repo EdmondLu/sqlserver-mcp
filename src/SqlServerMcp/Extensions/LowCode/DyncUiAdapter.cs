@@ -50,31 +50,76 @@ internal static class DyncUiAdapter
         return new HashSet<string>(fields, StringComparer.Ordinal);
     }
 
+    private static string? Method(Binding binding) =>
+        binding.Value.ValueKind == JsonValueKind.String && binding.Property is not ("control" or "controlName")
+            ? binding.Value.GetString() : null;
+
+    private static string MethodName(LowCodeEvidence script) => script.Labels["name"].Split('(', 2)[0].Trim();
+
     // Check uniqueness before eligibility. A disabled duplicate is still ambiguous.
     // Older layouts without usable can only provide a static name match.
-    internal static void LinkBindings(LowCodePage page, bool hasUsable = false)
+    internal static void LinkBindings(LowCodePage page, bool hasUsable = false,
+        IEnumerable<LowCodeEvidence>? candidates = null)
     {
-        var scripts = page.Evidence.Where(e => e.Table == Code && e.Column == "script" &&
-                e.Labels.ContainsKey("name"))
-            .GroupBy(e => e.Labels["name"].Split('(', 2)[0].Trim(), StringComparer.Ordinal)
+        candidates ??= page.Evidence.Where(e => e.Table == Code && e.Column == "script" && e.Labels.ContainsKey("name"));
+        var scripts = candidates.GroupBy(MethodName, StringComparer.Ordinal)
             .Where(group => group.Key.Length > 0 && group.Count() == 1)
             .Where(group => CanLink(group.Single()))
             .ToDictionary(group => group.Key, group => group.Single().SourceId, StringComparer.Ordinal);
 
         foreach (var evidence in page.Evidence)
         foreach (var binding in evidence.Bindings ?? [])
-            if (binding.Value.ValueKind == JsonValueKind.String && binding.Property is not ("control" or "controlName") &&
-                scripts.TryGetValue(binding.Value.GetString()!, out var id))
+            if (Method(binding) is { } method && scripts.TryGetValue(method, out var id))
                 binding.MatchingScriptId = id;
 
         bool CanLink(LowCodeEvidence script)
         {
-            if (string.IsNullOrWhiteSpace(script.SourceId))
+            if (script.Column != "script" || string.IsNullOrWhiteSpace(script.SourceId))
                 return false;
             if (!script.Labels.TryGetValue("usable", out var value))
                 return !hasUsable;
             return value.Trim() == "1" || (bool.TryParse(value, out var enabled) && enabled);
         }
+    }
+
+    // SQL emits separate name and script rows. A name without a body can
+    // disprove uniqueness, but a second column of the same row cannot.
+    internal static HashSet<LowCodeEvidence> FocusedScripts(LowCodePage page)
+    {
+        var methods = page.Evidence.SelectMany(e => e.Bindings ?? []).Select(Method)
+            .OfType<string>().Where(m => m.Length > 0).ToHashSet(StringComparer.Ordinal);
+        var rows = page.Evidence.Where(e => e.Table == Code && e.Labels.ContainsKey("name") &&
+            methods.Contains(MethodName(e))).ToArray();
+        var bodies = rows.Where(e => e.Column == "script").Select(e => (e.SourceId, e.Labels["name"])).ToHashSet();
+        return new HashSet<LowCodeEvidence>(rows.Where(e => e.Column == "script" ||
+            !bodies.Contains((e.SourceId, e.Labels["name"]))), ReferenceEqualityComparer.Instance);
+    }
+
+    internal static string[] Focus(LowCodePage page, int limit, HashSet<LowCodeEvidence> candidates)
+    {
+        // Only requested evidence and diagnostics spend the response budget.
+        var linked = page.Evidence.SelectMany(e => e.Bindings ?? []).Select(b => b.MatchingScriptId)
+            .OfType<string>().ToHashSet(StringComparer.Ordinal);
+        var ranked = page.Evidence.Where(e => e.Bindings?.Length > 0 || candidates.Contains(e) ||
+                e.JsonStatus is not (null or "parsed"))
+            .OrderByDescending(e => e.Bindings?.Length > 0)
+            .ThenByDescending(e => candidates.Contains(e))
+            .ThenByDescending(e => e.Column == "script" && e.SourceId != null && linked.Contains(e.SourceId)).ToArray();
+        page.Evidence.Clear();
+        foreach (var row in ranked.Take(limit))
+            page.Evidence.Add(row.Column == "json_config"
+                ? row with { Snippet = "", SnippetOmitted = true, SnippetTruncated = false } : row);
+
+        var dropped = ranked.Skip(limit).Select(e => e.Table).Distinct().ToArray();
+        if (dropped.Contains(Code))
+        {
+            var retained = page.Evidence.Where(e => e.Table == Code && e.Column == "script")
+                .Select(e => e.SourceId).ToHashSet(StringComparer.Ordinal);
+            foreach (var binding in page.Evidence.SelectMany(e => e.Bindings ?? []))
+                if (!retained.Contains(binding.MatchingScriptId))
+                    binding.MatchingScriptId = null;
+        }
+        return dropped;
     }
 
     // A grid column can point to a separate editor. Index each copy independently

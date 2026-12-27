@@ -37,7 +37,8 @@ internal static class V4Tools
         var pages = registry.Config.ToolGroups.Contains("lowcode") &&
             registry.Backends.Any(b => b.Options.Policy?.Extensions.Length > 0);
         return common + (pages
-            ? "On enabled targets, start with inspect_lowcode_page for a known form/menu/page, or trace_lowcode_references to find affected pages. "
+            ? "For page logic use inspect_lowcode_page with fields for specific DyncUI columns. For a known configuration row, a targeted SELECT may suffice. " +
+              "Use trace_lowcode_references to find affected pages. "
             : "") + McpHost.ServerInstructions;
     }
 
@@ -92,6 +93,7 @@ internal static class V4Tools
             properties["rowFormat"]!["enum"] = new JsonArray("objects", "compact", "array", null);
         if (name == "inspect_lowcode_page")
         {
+            properties["detailLevel"]!["enum"] = new JsonArray("auto", "focused", "full", null);
             var fields = properties["fields"]!.AsObject();
             fields["minItems"] = 1;
             fields["maxItems"] = 32;
@@ -205,17 +207,19 @@ internal static class V4Tools
             ? SqlServerMcpTools.ExplainQueryPlan(service, sql, true, database, cancellationToken, sqlFile, timeoutSeconds, templateValues, sessionContext)
             : SqlServerMcpTools.ExplainQueryPlanSummary(service, sql, database, cancellationToken, sqlFile, timeoutSeconds, templateValues, sessionContext);
 
-    [McpServerTool(ReadOnly = true), Description("Start with pageRef: dep:form:123 (表单), dep:query:456, menu:CODE or dyncui:Page. Inspect fields, buttons, save rules, approval and scripts together. " +
-        "For bindings_clipped, retry with fields to narrow DyncUI bindings. " +
-        "Check coverage and approval.mappings. Static links do not prove runtime behavior.")]
+    [McpServerTool(ReadOnly = true), Description("Inspect pageRef: dep:form:123 (表单), dep:query:456, menu:CODE or dyncui:Page. Use fields for specific DyncUI columns and linked scripts. " +
+        "Omit fields for a page overview. For DEP approval, inspect approval.mappings for source fields, column and argument positions. " +
+        "Check coverage. Static links do not prove execution.")]
     public static Task<CallToolResult> InspectLowcodePage(SqlServerToolService service,
         [Description("dep:form:<number>, dep:query:<number>, menu:<code/route/name>, dyncui:<pageName> or a returned pageRef.")] string pageRef,
         [Description("Optional dep or dyncui. Omit when pageRef specifies the framework.")] string? framework = null,
         CancellationToken cancellationToken = default,
         [Description("1-32 exact, case-sensitive DyncUI field names (up to 256 characters each). " +
             "Filters bindings before the limit of 100 per configuration. Check bindingStatus separately for page and controls.")]
-        string[]? fields = null) => service.RunBound("inspect_lowcode_page",
-            m => m.InspectLowcodePageAsync(pageRef, framework, cancellationToken, fields));
+        string[]? fields = null,
+        [Description("auto focuses on requested DyncUI fields. focused requires DyncUI fields. full keeps all page evidence and still applies the binding filter.")]
+        string? detailLevel = null) => service.RunBound("inspect_lowcode_page",
+            m => m.InspectLowcodePageAsync(pageRef, framework, cancellationToken, fields, detailLevel));
 
     [McpServerTool(ReadOnly = true), Description("Which DEP/DyncUI pages reference a field, table or procedure? Search across frameworks, then inspect_lowcode_page by pageRef. Check usable and incomplete.")]
     public static Task<CallToolResult> TraceLowcodeReferences(SqlServerToolService service,
