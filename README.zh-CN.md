@@ -61,6 +61,8 @@ dotnet sqlserver_mcp.dll manage --config local.json
 | 新增、移除或重命名连接 ID，改动 `toolGroups` 或 `logging` | `list_connections` 返回 `restartRequired: true` 和原因，暂时隐藏授权清单。其余工具返回 `CONFIG_INVALID`。重启 MCP 并刷新客户端工具列表后再核对。 |
 | 对已有 `connection` 调用 `reload_connection` | 刷新当前连接与复用同一凭据的其他连接，清理凭据缓存、连接池和元数据。仍需重启才能应用上一行的变更。 |
 
+连接失败时先停止重试。打开连接失败仍返回 `SQL_CONNECTION_FAILED`，可查看 `sqlErrorNumber` 和 `errorDetails.reason`。例如 `18456` 表示服务器拒绝登录，不能仅凭此判断密码错误。若同时返回 `4060`，优先核对目标库名称、状态和访问权限。仅当有网络故障证据且目标依赖内网时才建议检查 VPN。建立连接超时与执行 SQL 超时分开处理。
+
 ## 按用途选工具
 
 从 `list_connections` 复制名称，保留大小写。目标参数放在调用顶层，即使只有一个库也要填写。查看数据库响应中的 `connectionContext`（连接信息），比较模块时同时核对 `left` 和 `right` 两侧。

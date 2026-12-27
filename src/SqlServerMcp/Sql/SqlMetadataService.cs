@@ -167,7 +167,7 @@ public sealed partial class SqlMetadataService
             throw new SqlMcpException(
                 ErrorCodes.SqlConnectionFailed,
                 "Connection test returned no rows.",
-                hint: SqlConnectionFactory.ConnectionFailedHint);
+                hint: SqlConnectionFailure.Stop + "连接已建立，但测试查询未返回结果。请核对目标库和会话状态。");
         }
 
         return new
@@ -297,6 +297,8 @@ public sealed partial class SqlMetadataService
             error = new
             {
                 errorCode = ex.ErrorCode,
+                sqlErrorNumber = ex.SqlErrorNumber,
+                errorDetails = ex.ErrorDetails as SqlConnectionFailure,
                 message = ex.Message,
                 detail = ex.Detail,
                 hint = ex.Hint ?? SqlServerToolService.BuildSqlErrorHint(ex.ErrorCode)
@@ -4071,7 +4073,7 @@ public sealed partial class SqlMetadataService
                     staticValidationPassed,
                     deploymentReady: false,
                     preserveLegacyStaticSemantics: true);
-                items.Add(new Dictionary<string, object?>
+                var failedItem = new Dictionary<string, object?>
                 {
                     ["deploymentOrder"] = i + 1,
                     ["schema"] = moduleInput.Schema,
@@ -4092,7 +4094,9 @@ public sealed partial class SqlMetadataService
                     ["warnings"] = warnings,
                     ["errorCode"] = ex.ErrorCode,
                     ["error"] = ex.Message
-                });
+                };
+                AddConnectionDiagnostic(failedItem, ex);
+                items.Add(failedItem);
             }
         }
 
@@ -6763,6 +6767,7 @@ public sealed partial class SqlMetadataService
                     ex.Detail,
                     hint = ex.Hint ?? SqlServerToolService.BuildSqlErrorHint(ex.ErrorCode),
                     ex.SqlErrorNumber,
+                    errorDetails = ex.ErrorDetails as SqlConnectionFailure,
                     ex.LineNumber,
                     ex.Suggestions
                 });
@@ -11655,7 +11660,7 @@ public sealed partial class SqlMetadataService
         SqlMcpException exception)
     {
         var localMissing = exception.ErrorCode == ErrorCodes.LocalMissing;
-        return new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+        var item = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
         {
             ["kind"] = kind,
             ["schema"] = schema,
@@ -11668,6 +11673,16 @@ public sealed partial class SqlMetadataService
             ["errorCode"] = exception.ErrorCode,
             ["error"] = exception.Message
         };
+        AddConnectionDiagnostic(item, exception);
+        return item;
+    }
+
+    private static void AddConnectionDiagnostic(Dictionary<string, object?> item, SqlMcpException error)
+    {
+        if (error.ErrorDetails is not SqlConnectionFailure failure) return;
+        item["sqlErrorNumber"] = error.SqlErrorNumber;
+        item["errorDetails"] = failure;
+        item["hint"] = error.Hint;
     }
 
     private static string? GetJsonString(JsonElement element, string propertyName)

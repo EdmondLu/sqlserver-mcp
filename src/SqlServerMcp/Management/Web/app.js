@@ -424,8 +424,8 @@ async function api(path, body) {
       throw new ApiError("配置已在其他位置更新，无法覆盖。请返回核对草稿，刷新后再编辑。");
     }
     if (response.status === 429) throw new ApiError("操作过于频繁，请稍后再试。");
-    if (path === "test" && /connection test failed/i.test(result?.error))
-      throw new ApiError(`${body.connection} / ${body.database} 测试失败，请检查网络、凭据和数据库访问权限。`);
+    if (path === "test")
+      throw new ApiError(`${body.connection} / ${body.database} · ${typeof result?.error === "string" ? result.error : "连接测试失败，请核对目标配置。"}`);
     throw new ApiError(typeof result?.error === "string" ? result.error : `操作失败（HTTP ${response.status}），请重试。`);
   }
   if (!result) throw new ApiError("管理服务未返回有效数据，请刷新并核对保存状态。");

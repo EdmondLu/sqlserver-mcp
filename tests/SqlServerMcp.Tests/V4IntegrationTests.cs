@@ -119,6 +119,17 @@ public sealed class V4IntegrationTests : IDisposable
     }
 
     [Fact]
+    public async Task ManagementConnectionTestRecognizesMissingLocalCredentialsBeforeOpeningSql()
+    {
+        var error = await Assert.ThrowsAsync<SqlMcpException>(() => _management.TestAsync("dev", "Test", default));
+        Assert.Equal(ErrorCodes.CredentialNotFound, error.ErrorCode);
+        Assert.Contains("本地凭据", error.Message);
+        Assert.DoesNotContain("shared", error.Message);
+        Assert.DoesNotContain("VPN", error.Message);
+        Assert.Equal(0, _reader.Count);
+    }
+
+    [Fact]
     public void GuidanceMatchesEnabledToolsAndDatabaseExtensions()
     {
         string Instructions(string config) => V4Tools.Instructions(new ConnectionRegistry(

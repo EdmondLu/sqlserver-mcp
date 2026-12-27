@@ -273,6 +273,24 @@ public sealed class LocalManagementWebTests
     }
 
     [Fact]
+    public async Task ConnectionTestReportsTheSafeReasonWithoutDriverText()
+    {
+        await LoginAsync();
+        var failure = SqlConnectionFailure.Create([18456], new Exception("synthetic-private-detail"));
+        var api = new LocalWebApi(_stub.Actions with
+        {
+            TestAsync = (_, _, _) => throw failure
+        }, _session, _clock);
+        var result = await SendAsync("/api/test", """{"connection":"sample","database":"example"}""", api: api);
+        CheckError(400, result);
+        var message = Json(result).GetProperty("error").GetString();
+        Assert.Contains("18456", message);
+        Assert.Contains("拒绝登录", message);
+        Assert.DoesNotContain("VPN", message);
+        Assert.DoesNotContain("synthetic-private-detail", Body(result));
+    }
+
+    [Fact]
     public async Task OnlySafeManagementMessagesAreExposed()
     {
         await LoginAsync();

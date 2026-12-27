@@ -945,44 +945,37 @@ public sealed class AuditGapRegressionTests
         Assert.Contains(crossDbRanked, s => s.Contains("UnlistedDb.dbo.SecretTable", StringComparison.Ordinal));
     }
 
-    [Fact]
-    public async Task SqlConnectionFailed_HintAndFilterOutput_InstructStopRetryAndCheckIntranetVpn()
+    [Theory]
+    [InlineData(18456, "login_rejected", "登录")]
+    [InlineData(4060, "database_unavailable", "数据库")]
+    [InlineData(10061, "network", "VPN")]
+    [InlineData(-2, "connect_timeout", "超时")]
+    [InlineData(258, "connect_timeout", "超时")]
+    [InlineData(0, "unknown", "不足")]
+    public async Task ConnectionOpenErrorsRetainCauseAndNumberInToolResults(int number, string reason, string expected)
     {
-        foreach (var hint in new[]
-        {
-            SqlConnectionFactory.ConnectionFailedHint,
-            SqlConnectionFactory.ReadWriteConnectionFailedHint,
-            SqlServerToolService.BuildSqlErrorHint(ErrorCodes.SqlConnectionFailed)
-        })
-        {
-            Assert.NotNull(hint);
-            Assert.Contains("Stop retrying", hint, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("连接失败时停止重试", hint, StringComparison.Ordinal);
-            Assert.Contains("内网/VPN", hint, StringComparison.Ordinal);
-        }
-
-        var connSuggestions = SqlServerToolService.BuildSqlErrorSuggestions(ErrorCodes.SqlConnectionFailed);
-        Assert.Contains(connSuggestions, s => s.Contains("Stop retrying", StringComparison.OrdinalIgnoreCase) && s.Contains("VPN", StringComparison.OrdinalIgnoreCase));
-
         var (provider, tools) = BuildServerServices();
         using (provider)
         {
             var connFailHandler = McpToolCallFilter.Apply((_, _) =>
-                throw new SqlMcpException(
-                    ErrorCodes.SqlConnectionFailed,
-                    "Failed to connect to SQL Server.",
-                    "A network-related or instance-specific error occurred."));
+                throw SqlConnectionFailure.Create([number], new Exception("synthetic-private-detail")));
             var result = await connFailHandler(
                 CreateContext(provider, tools["test_connection"], "test_connection", "{}"),
                 CancellationToken.None);
 
             Assert.True(result.IsError);
             using var doc = ParseContent(result);
-            Assert.Equal(ErrorCodes.SqlConnectionFailed, doc.RootElement.GetProperty("errorCode").GetString());
-            var hint = doc.RootElement.GetProperty("hint").GetString();
-            Assert.NotNull(hint);
-            Assert.Contains("连接失败时停止重试", hint, StringComparison.Ordinal);
-            Assert.Contains("内网/VPN", hint, StringComparison.Ordinal);
+            var root = doc.RootElement;
+            Assert.Equal(ErrorCodes.SqlConnectionFailed, root.GetProperty("errorCode").GetString());
+            Assert.Equal(number, root.GetProperty("sqlErrorNumber").GetInt32());
+            Assert.Equal("connection_open", root.GetProperty("errorDetails").GetProperty("stage").GetString());
+            Assert.Equal(reason, root.GetProperty("errorDetails").GetProperty("reason").GetString());
+            var hint = root.GetProperty("hint").GetString();
+            Assert.Contains("Stop retrying", hint, StringComparison.Ordinal);
+            Assert.Contains(expected, hint, StringComparison.Ordinal);
+            Assert.Contains(expected, root.GetProperty("suggestions")[0].GetString());
+            Assert.DoesNotContain("synthetic-private-detail", root.GetRawText());
+            if (reason != "network") Assert.DoesNotContain("VPN", root.GetRawText());
         }
     }
 

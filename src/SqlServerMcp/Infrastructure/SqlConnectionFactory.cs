@@ -6,11 +6,7 @@ namespace SqlServerMcp.Infrastructure;
 
 public sealed class SqlConnectionFactory
 {
-    internal const string ConnectionFailedHint =
-        "Stop retrying on SQL_CONNECTION_FAILED and immediately ask the user to check intranet/VPN connectivity. 连接失败时停止重试，立即提醒用户检查内网/VPN 状态。Check server/database config, network reachability, and Credential Manager target.";
-
-    internal const string ReadWriteConnectionFailedHint =
-        "Stop retrying on SQL_CONNECTION_FAILED and immediately ask the user to check intranet/VPN connectivity. 连接失败时停止重试，立即提醒用户检查内网/VPN 状态。Check server/database config, writableDatabases policy, network reachability, and Credential Manager target.";
+    internal const string ConnectionFailedHint = SqlConnectionFailure.Stop + SqlConnectionFailure.UnknownAdvice;
 
     private readonly AsyncLocal<string?> _ambientDatabase = new();
     private readonly SqlServerMcpOptions _options;
@@ -48,23 +44,7 @@ public sealed class SqlConnectionFactory
     public async Task<SqlConnection> OpenConnectionAsync(string? database, CancellationToken cancellationToken)
     {
         var connectionString = await GetConnectionStringAsync(database, cancellationToken);
-        var connection = new SqlConnection(connectionString);
-
-        try
-        {
-            await connection.OpenAsync(cancellationToken);
-            return connection;
-        }
-        catch (SqlException ex)
-        {
-            await connection.DisposeAsync();
-            throw new SqlMcpException(
-                ErrorCodes.SqlConnectionFailed,
-                "Failed to connect to SQL Server.",
-                ex.Message,
-                ConnectionFailedHint,
-                ex);
-        }
+        return await OpenCoreAsync(connectionString, cancellationToken);
     }
 
     private string AppName(bool write)
@@ -80,16 +60,16 @@ public sealed class SqlConnectionFactory
             CurrentDatabase != _options.Database)
             throw new SqlMcpException(ErrorCodes.SqlGuardRejected, "Data operation is not allowed by this profile.");
         var cs = await BuildWriteStringAsync(_options.Database, cancellationToken);
-        return await OpenWriteAsync(cs, cancellationToken);
+        return await OpenCoreAsync(cs, cancellationToken);
     }
 
     public async Task<SqlConnection> OpenReadWriteConnectionAsync(string writableDatabase, CancellationToken cancellationToken)
     {
         var connectionString = await GetReadWriteConnectionStringAsync(writableDatabase, cancellationToken);
-        return await OpenWriteAsync(connectionString, cancellationToken);
+        return await OpenCoreAsync(connectionString, cancellationToken);
     }
 
-    private static async Task<SqlConnection> OpenWriteAsync(string connectionString, CancellationToken cancellationToken)
+    private static async Task<SqlConnection> OpenCoreAsync(string connectionString, CancellationToken cancellationToken)
     {
         var connection = new SqlConnection(connectionString);
 
@@ -98,15 +78,12 @@ public sealed class SqlConnectionFactory
             await connection.OpenAsync(cancellationToken);
             return connection;
         }
-        catch (SqlException ex)
+        catch (Exception ex)
         {
             await connection.DisposeAsync();
-            throw new SqlMcpException(
-                ErrorCodes.SqlConnectionFailed,
-                "Failed to open ReadWrite deployment connection to SQL Server.",
-                ex.Message,
-                ReadWriteConnectionFailedHint,
-                ex);
+            if (ex is SqlException sql)
+                throw SqlConnectionFailure.Create(sql.Errors.Cast<SqlError>().Select(error => error.Number), sql);
+            throw;
         }
     }
 

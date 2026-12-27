@@ -63,6 +63,8 @@ The server accepts one UTF-8 JSON file via `--config`. Unknown fields and duplic
 
 Compare `savedRevision` and `effectiveRevision` (also returned as `revision`) in `list_connections`. These identify the configuration file only. Rotating a credential alone leaves both unchanged.
 
+Stop retrying a failed connection. Connection-open failures keep `SQL_CONNECTION_FAILED` and include `sqlErrorNumber` and `errorDetails.reason` when available. Error 18456 means the server rejected the login. It does not establish that the password was incorrect. If 4060 is also present, check database selection, availability and access first. Check a VPN only for network failures on a private route. Connection timeouts are separate from SQL command timeouts.
+
 ## Pick the right tool
 
 Copy exact names from `list_connections`. Pass targets at the top level, even for a single database. Check `connectionContext` in database responses and `left` and `right` in comparisons.

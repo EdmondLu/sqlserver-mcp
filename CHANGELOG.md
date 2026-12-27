@@ -4,6 +4,8 @@ All notable changes to this project are documented here.
 
 ## 4.0.0 - Unreleased
 
+- Keep `SQL_CONNECTION_FAILED` and report the driver error number and connection failure reason. Distinguish rejected logins, database access, network, TLS and connection timeouts in MCP and local connection tests.
+
 - Focus DyncUI inspections on requested fields and their associated scripts. Use `detailLevel="full"` to retain other page evidence when passing `fields`.
 
 - Combine object overviews, direct catalog dependencies and source excerpts in one metadata batch. Share a module read across selections within the same request.

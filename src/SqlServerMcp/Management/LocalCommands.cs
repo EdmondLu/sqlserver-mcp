@@ -197,15 +197,22 @@ public static class LocalCommands
     }
 }
 
-// Only these fixed vault hints are suitable for local display. Platform
-// credential readers can put target names and native diagnostics in Hint.
+// Only display fixed diagnostics. Platform credential readers can put
+// target names and native diagnostics in Hint.
 internal static class ManagementError
 {
-    internal static string Message(SqlMcpException error) =>
-        error.ErrorCode == ErrorCodes.CredentialReadFailed && error.Hint is
+    internal static string Message(SqlMcpException error)
+    {
+        if (error.ErrorDetails is SqlConnectionFailure failure)
+        {
+            var code = error.SqlErrorNumber is int n ? $"（SQL {n}）" : "";
+            return $"连接失败{code}。{failure.Advice}";
+        }
+        return error.ErrorCode == ErrorCodes.CredentialReadFailed && error.Hint is
             "Unlock the local credential store or restore access to the original key." or
             "Check the vault and its original key before restoring from a trusted backup." or
             "Check the vault path, permissions, available space and concurrent writers."
             ? $"{error.Message} {error.Hint}"
             : error.Message;
+    }
 }

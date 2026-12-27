@@ -61,10 +61,21 @@ public sealed class ManagementService
             await service.Metadata.TestConnectionAsync(cancellationToken);
         }
         catch (OperationCanceledException) { throw; }
+        catch (SqlMcpException ex) when (ex.ErrorDetails is SqlConnectionFailure)
+        {
+            // The connection factory supplies fixed diagnostics without provider text.
+            throw;
+        }
+        catch (SqlMcpException ex) when (ex.ErrorCode is ErrorCodes.CredentialNotFound or ErrorCodes.CredentialReadFailed)
+        {
+            throw new SqlMcpException(ex.ErrorCode, ex.ErrorCode == ErrorCodes.CredentialNotFound
+                ? "找不到此连接绑定的本地凭据，请核对凭据配置。"
+                : "无法读取本地凭据，请检查凭据库是否可用。");
+        }
         catch (Exception)
         {
             throw new SqlMcpException(ErrorCodes.SqlConnectionFailed,
-                "Connection test failed. Verify network, credential availability and database access.");
+                "连接测试失败。请核对目标配置和服务端诊断。");
         }
         finally { service.Connections.Reload(); }
     }

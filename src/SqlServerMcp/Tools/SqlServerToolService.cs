@@ -1220,7 +1220,7 @@ public sealed class SqlServerToolService
                 "Use get_query_store_summary for historical workload diagnostics.",
                 $"For tools supporting timeoutSeconds, request up to {maxCommandTimeoutSeconds?.ToString() ?? "limits.maxCommandTimeoutSeconds"} seconds."
             ],
-            ErrorCodes.SqlConnectionFailed => ["Stop retrying SQL tools on SQL_CONNECTION_FAILED and immediately remind the user to check intranet/VPN connectivity."],
+            ErrorCodes.SqlConnectionFailed => [SqlConnectionFactory.ConnectionFailedHint],
             ErrorCodes.SqlInvalidObject => ["Call find_objects with resolve set to the reported object name."],
             ErrorCodes.SqlInvalidColumn => ["Call describe_table for the source object.", "Call find_objects with column set to the reported column name."],
             ErrorCodes.SqlRemotePrepareFailed => ["Check the underlying provider error and column names inside OPENQUERY.", "For local objects, compare sp_prepare parameters and columns with describe_table."],

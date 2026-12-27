@@ -340,7 +340,7 @@ public sealed partial class SqlMetadataService
             throw new SqlMcpException(
                 ErrorCodes.SqlConnectionFailed,
                 "Unable to verify target database updateability.",
-                hint: SqlConnectionFactory.ReadWriteConnectionFailedHint);
+                hint: SqlConnectionFailure.Stop + "连接已建立，但未能确认目标库可写。请核对目标数据库和可写状态。");
         }
 
         var actualDb = reader.GetString(0);

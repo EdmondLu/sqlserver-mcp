@@ -1,3 +1,5 @@
+using System.Net.Sockets;
+using System.Security.Authentication;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Tools;
 
@@ -5,6 +7,45 @@ namespace SqlServerMcp.Tests;
 
 public sealed class SqlErrorClassificationTests
 {
+    [Theory]
+    [InlineData(4060, "database_unavailable", "数据库")]
+    [InlineData(4064, "database_unavailable", "默认库")]
+    [InlineData(916, "database_unavailable", "访问权限")]
+    [InlineData(18470, "login_rejected", "禁用")]
+    [InlineData(18487, "login_rejected", "过期")]
+    [InlineData(18488, "login_rejected", "更改")]
+    public void SpecificErrorsTakePriorityOverGenericLoginFailure(int number, string reason, string advice)
+    {
+        foreach (var errors in new[] { new[] { 18456, number }, new[] { number, 18456 } })
+        {
+            var error = SqlConnectionFailure.Create(errors);
+            Assert.Equal(number, error.SqlErrorNumber);
+            Assert.Equal(reason, Assert.IsType<SqlConnectionFailure>(error.ErrorDetails).Reason);
+            Assert.Contains(advice, error.Hint);
+            Assert.DoesNotContain("VPN", error.Hint);
+        }
+    }
+
+    [Fact]
+    public void ConnectionDiagnosticsUseTypedCausesWithoutGuessingFromErrorText()
+    {
+        var socket = new SocketException((int)SocketError.ConnectionRefused);
+        var network = SqlConnectionFailure.Create([0], new Exception("provider", socket));
+        Assert.Contains("VPN", network.Hint);
+        var login = SqlConnectionFailure.Create([18456], socket);
+        Assert.Contains("登录", login.Hint);
+        Assert.DoesNotContain("VPN", login.Hint);
+        var tls = SqlConnectionFailure.Create([-1], new Exception("provider", new AuthenticationException()));
+        Assert.Equal("tls", Assert.IsType<SqlConnectionFailure>(tls.ErrorDetails).Reason);
+        Assert.Contains("证书", tls.Hint);
+        var unknown = SqlConnectionFailure.Create([], new Exception("VPN login failed"));
+        Assert.Null(unknown.SqlErrorNumber);
+        Assert.Equal("unknown", Assert.IsType<SqlConnectionFailure>(unknown.ErrorDetails).Reason);
+        Assert.DoesNotContain("VPN", unknown.Hint);
+        Assert.DoesNotContain(SqlServerToolService.BuildSqlErrorSuggestions(ErrorCodes.SqlConnectionFailed),
+            s => s.Contains("VPN", StringComparison.OrdinalIgnoreCase));
+    }
+
     [Theory]
     [InlineData(208, ErrorCodes.SqlInvalidObject)]
     [InlineData(207, ErrorCodes.SqlInvalidColumn)]
@@ -60,6 +101,6 @@ public sealed class SqlErrorClassificationTests
         Assert.Contains("get_callees", SqlServerToolService.BuildSqlErrorHint(ErrorCodes.SqlFunctionExecutionRestricted));
         var connHint = SqlServerToolService.BuildSqlErrorHint(ErrorCodes.SqlConnectionFailed);
         Assert.Contains("Stop retrying", connHint, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("内网/VPN", connHint, StringComparison.Ordinal);
+        Assert.DoesNotContain("VPN", connHint, StringComparison.Ordinal);
     }
 }
