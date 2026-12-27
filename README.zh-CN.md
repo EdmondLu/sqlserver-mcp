@@ -97,6 +97,8 @@ dotnet sqlserver_mcp.dll manage --config local.json
 
 从菜单找到页面后，用返回的 `pageRef` 回查，核对同一应用、页面和菜单。DEP 支持内嵌参数与独立菜单参数表。若表单缺少直接单据类型键，可通过同一菜单上的 `FormNo` 和 `BillTypeNo` 查找审批完成事件。留意证据的 `path`、菜单标识和启用状态。静态过程清单只反映可解析的调用，不表明某个分支一定执行。
 
+在审批完成事件的 `approval.mappings` 中，按 `fetches` 核对取值列和变量，按 `inserts` 核对变量和表变量的目标列，再按 `arguments` 核对过程实参。序号和行号从 1 开始。只记录位置明确的直接变量，跳过计算表达式和有歧义的投影。每类最多返回 64 条，超限会标出 `truncated`。跨语句的同名变量可能被重新赋值，需结合对应语句判断。
+
 大型动态页面出现 `bindings_clipped` 时，可重新调用 `inspect_lowcode_page` 并传 `"fields": ["amount", "quantity"]`。使用 1 至 32 个区分大小写的准确字段名。每份 JSON 先筛选再取最多 100 条绑定。请分别核对整页和控件的 `coverage[].bindingStatus`。工具在两份配置中分别按唯一的 `control_name` 查找列的独立编辑控件，并标出能关联到的变更方法。字段筛选不改变原文读取上限。工具不执行页面脚本，静态绑定无法证明字段在运行时一定可编辑。
 
 ## 权限与事务

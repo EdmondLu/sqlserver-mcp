@@ -156,6 +156,28 @@ public sealed class LowCodeAnalysisTests
     }
 
     [Fact]
+    public async Task MappingLimitFlagsOnlyTheAffectedBillSourceAndPreservesCalls()
+    {
+        var script = "EXEC dbo.ApplyBatch " + string.Join(",", Enumerable.Repeat("@p", 65)) + ";";
+        var result = await Run(PageSelection.Resolve(Both, null, "dep:form:110"), null, command =>
+        {
+            if (command.Sql.Contains("sys.tables"))
+                return Schema(("pb_web_form", "id no name version_number usable bill_type_no list_sql"),
+                    ("pbBillType", "sBillTypeNo sAuditFinishEvent"));
+            if (command.Sql.Contains("=@key")) return [new() { ["pageId"] = "a", ["p_no"] = "110" }];
+            return command.Sql.Contains("[pbBillType]") ? [Hit("a", "sAuditFinishEvent", script)] : [];
+        });
+        var approval = Assert.Single(Assert.Single(result.Pages).Evidence).Approval!;
+        Assert.Equal("dbo.ApplyBatch", Assert.Single(approval.StaticCalls).Name);
+        Assert.Equal(64, approval.Mappings.Arguments.Length);
+        Assert.True(result.Truncated);
+        Assert.True(result.Incomplete);
+        var clipped = Assert.Single(result.Coverage, c => c.Truncated);
+        Assert.EndsWith("/pbBillType", clipped.Source);
+        Assert.Contains("approval_mappings_clipped", clipped.Issues);
+    }
+
+    [Fact]
     public void LongApprovalIncludesOnlyStaticCallsAndRejectsPartialParses()
     {
         var script = $"-- EXEC dbo.NotCalled; {new string('x', 6000)}\nEXEC dbo.FirstStep;\n" +

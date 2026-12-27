@@ -49,19 +49,17 @@ internal static class DepAdapter
         if (clipped)
             return new("clipped", []);
         var parser = new TSql180Parser(true);
-        var sql = NormalizeSlots(parser, script);
+        var slots = new HashSet<int>();
+        var sql = NormalizeSlots(parser, script, slots);
         var tree = parser.Parse(new StringReader(sql), out var errors);
         if (errors.Count > 0)
             return new("unparsed", []);
-        var visitor = new ApprovalVisitor();
-        tree.Accept(visitor);
-        return new(visitor.Calls.Count > 50 ? "calls_clipped" : "parsed", visitor.Calls.Take(50).ToArray(),
-            sql != script);
+        return ApprovalVisitor.Analyze(tree, slots);
     }
 
     // DEP fills :[name] at runtime. Parse a copy with variable tokens instead.
     // Strings and comments stay intact. This text is never sent to SQL Server.
-    private static string NormalizeSlots(TSqlParser parser, string script)
+    private static string NormalizeSlots(TSqlParser parser, string script, HashSet<int> slots)
     {
         if (!script.Contains(":[", StringComparison.Ordinal)) return script;
         var tokens = parser.GetTokenStream(new StringReader(script), out var errors);
@@ -77,21 +75,12 @@ internal static class DepAdapter
             if (key.Offset != colon.Offset + 1 || key.Text is not { Length: > 2 } text ||
                 text[0] != '[' || text[^1] != ']' || !V4Config.SimpleIdentifier(text[1..^1]))
                 continue;
-            output.Append(script, start, colon.Offset - start).Append("@dep_").Append(i);
+            output.Append(script, start, colon.Offset - start);
+            slots.Add(output.Length);
+            output.Append("@dep_").Append(i);
             start = key.Offset + text.Length;
         }
         return start == 0 ? script : output.Append(script, start, script.Length - start).ToString();
-    }
-
-    private sealed class ApprovalVisitor : TSqlFragmentVisitor
-    {
-        public List<ProcedureCall> Calls { get; } = [];
-
-        public override void Visit(ExecutableProcedureReference node)
-        {
-            if (node.ProcedureReference?.ProcedureReference?.Name is { } name)
-                Calls.Add(new(string.Join(".", name.Identifiers.Select(id => id.Value)), node.StartLine));
-        }
     }
 
     public static SourceJoin? Join(PageType type, Source source, Layout layout, List<string> missing)
@@ -178,4 +167,7 @@ internal static class DepAdapter
 }
 
 internal sealed record ProcedureCall(string Name, int Line);
-internal sealed record ApprovalAnalysis(string Status, ProcedureCall[] StaticCalls, bool TemplateParameters = false);
+internal sealed record ApprovalAnalysis(string Status, ProcedureCall[] StaticCalls, bool TemplateParameters = false)
+{
+    public ApprovalMappings Mappings { get; init; } = new([], [], [], false);
+}

@@ -331,6 +331,11 @@ internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependenc
                 coverage.Issues.Add($"approval_sql_{approval.Status}");
             if (approval.Status is "clipped" or "calls_clipped")
                 coverage.Truncated = true;
+            if (approval.Mappings.Truncated)
+            {
+                coverage.Issues.Add("approval_mappings_clipped");
+                coverage.Truncated = true;
+            }
         }
         string? jsonStatus = null;
         Binding[]? bindings = null;

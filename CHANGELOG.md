@@ -4,6 +4,7 @@ All notable changes to this project are documented here.
 
 ## 4.0.0 - Unreleased
 
+- Show direct cursor, table variable and procedure argument mappings with original positions and line numbers in DEP approval events.
 - Resolve DEP menu parameters from separate tables and recognize DyncUI routes with instance suffixes. Follow same-menu approval links and parse platform parameter slots in a non-executed copy. Support field-focused binding inspection on large dynamic pages.
 - On an uncertain data or procedure transaction, retire its write pool before closing the connection so that a replacement transaction cannot sit idle holding locks. The result remains non-retryable.
 - Keep available object metadata when SQL Server denies optional storage statistics or dependencies. Inspect `incomplete` and `unavailableSections` to distinguish missing permissions from empty results.

@@ -179,7 +179,9 @@ internal static class V4Tools
 
     [McpServerTool(ReadOnly = true), Description("Inspect a DEP form/query or DyncUI page using a pageRef from " +
         "trace_lowcode_references, menu:<code/route/name>, dep:form:<number>, dep:query:<number>, or dyncui:<pageName>. " +
-        "For bindings_clipped, retry with fields to narrow DyncUI bindings. Static links do not prove runtime behavior.")]
+        "For bindings_clipped, retry with fields to narrow DyncUI bindings. " +
+        "For DEP approval events, check approval.mappings for direct FETCH, INSERT and procedure argument positions. " +
+        "Static links do not prove runtime behavior.")]
     public static Task<CallToolResult> InspectLowcodePage(SqlServerToolService service, string pageRef, string? framework = null,
         CancellationToken cancellationToken = default,
         [Description("1-32 exact, case-sensitive DyncUI field names (up to 256 characters each). " +

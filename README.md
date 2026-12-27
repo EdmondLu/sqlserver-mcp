@@ -99,6 +99,8 @@ To compare a synthetic module on two connections, pass the following to `compare
 
 Check a menu's resolved `pageRef` against the application and page. DEP supports inline parameters and separate menu parameter tables. If a form lacks a direct bill type key, the adapter can pair `FormNo` and `BillTypeNo` on the same menu. Review the evidence path and enabled flags. Static procedure calls do not establish which branch runs.
 
+For an approval event, use `approval.mappings.fetches` to check cursor columns against variables, `inserts` to check target columns in table variables, and `arguments` to check procedure arguments. Lines and positions start at 1. Each group lists at most 64 direct variable mappings and reports overflow through `mappings.truncated`. Computed expressions and ambiguous projections are omitted. Check intervening statements for reassignments before inferring data flow.
+
 For `bindings_clipped`, call `inspect_lowcode_page` again with `"fields": ["amount", "quantity"]`. Supply 1–32 exact, case-sensitive names. Each JSON document is filtered before the 100-binding limit. Check `coverage[].bindingStatus` for both the page and individual controls. The tool follows unique `control_name` references to separate column editors and their change handlers independently in each copy. Static bindings cannot establish runtime editability. Source size limits still apply. Page scripts are never executed.
 
 ## Permissions and transactions
