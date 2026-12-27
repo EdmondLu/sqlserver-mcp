@@ -11,15 +11,15 @@ using SqlServerMcp.Tools;
 Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 try
 {
-    var path = CommandLineOptions.GetConfigPath(args);
-    if (args.FirstOrDefault() is "manage" or "cred")
+    var path = CommandLineOptions.GetConfigPath(args, out var command);
+    if (command.FirstOrDefault() is "manage" or "cred")
     {
         using var lifetime = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; lifetime.Cancel(); };
-        return await LocalCommands.RunAsync(args, path, lifetime.Token);
+        return await LocalCommands.RunAsync(command, path, lifetime.Token);
     }
 
-    if (args is not ([] or ["--config", _]))
+    if (command.Length != 0)
         throw V4Config.Invalid("Use --config <v4.json>, manage, or cred. Multiple v3 backends are no longer accepted.");
 
     var runtime = new RuntimeCatalog(new ConfigStore(path));

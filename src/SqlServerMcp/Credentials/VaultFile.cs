@@ -50,6 +50,23 @@ internal sealed class VaultFile
         }
     }
 
+    // Detect equal-length rotations and restores without decrypting or loading a key.
+    // Missing and unreadable vaults must not continue using an old cached login.
+    internal string? Revision()
+    {
+        try
+        {
+            if (!Exists()) return "missing";
+            using var stream = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            if (stream.Length > VaultEnvelope.MaxFileSize) return null;
+            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return null; // Invalidate the cache. CredentialVault reports the underlying failure on use.
+        }
+    }
+
     internal byte[]? Read()
     {
         if (!Exists())

@@ -28,8 +28,10 @@ public sealed class SqlServerToolService
         _logger = logger;
     }
 
-    internal Task<CallToolResult> RunBound(string tool, Func<SqlMetadataService,Task<object>> action, bool write = false)
-        => ExecuteAsync(tool, () => action(_metadataService), database: _options.Database, readOnlyOverride: !write);
+    internal Task<CallToolResult> RunBound(string tool, Func<SqlMetadataService, Task<object>> action,
+        bool write = false, string? procedure = null)
+        => ExecuteAsync(tool, () => action(_metadataService), database: _options.Database,
+            readOnlyOverride: !write, procedure: procedure);
 
     public Task<CallToolResult> TestConnectionAsync(CancellationToken cancellationToken, string? database = null)
     {
@@ -920,8 +922,7 @@ public sealed class SqlServerToolService
             sql: script,
             database: null,
             readOnlyOverride: dryRun ? null : false,
-            effectiveDatabaseOverride: string.IsNullOrWhiteSpace(database) ? _options.Database : SqlServerMcpOptions.NormalizeIdentifier(database),
-            loggedSqlOverride: filePath ?? script);
+            effectiveDatabaseOverride: string.IsNullOrWhiteSpace(database) ? _options.Database : SqlServerMcpOptions.NormalizeIdentifier(database));
     }
 
     private Task<CallToolResult> ExecuteObjectAsync(
@@ -980,12 +981,22 @@ public sealed class SqlServerToolService
         string? database = null,
         bool? readOnlyOverride = null,
         string? effectiveDatabaseOverride = null,
-        string? loggedSqlOverride = null,
+        string? procedure = null,
         SqlMetadataService.SqlInput? sqlInput = null)
     {
         var stopwatch = Stopwatch.StartNew();
-        var loggedSql = _options.Logging.LogSql && (loggedSqlOverride ?? sql) is { } text
-            ? SensitiveDataRedactor.Redact(text) : null;
+        var loggedSql = WriteOperation(toolName) is null && _options.Logging.LogSql && sql is not null
+            ? SensitiveDataRedactor.Redact(sql) : null;
+        if (toolName == "execute_procedure" && procedure is not null)
+        {
+            // Never use the raw caller string as a log field, even on a rejected RPC.
+            try
+            {
+                var target = GuardedDataProcedure.Authorize(procedure, null, _options.Policy);
+                objectName = $"{target.Schema}.{target.Name}";
+            }
+            catch (SqlMcpException) { /* The actual call reports validation failures. */ }
+        }
         try
         {
             using var _ = string.IsNullOrWhiteSpace(database) ? null : _connectionFactory.UseDatabase(database);
@@ -993,13 +1004,7 @@ public sealed class SqlServerToolService
             stopwatch.Stop();
             var effectiveDatabase = effectiveDatabaseOverride ?? _connectionFactory.CurrentDatabase;
 
-            _logger
-                .ForContext("tool_name", toolName)
-                .ForContext("elapsed_ms", stopwatch.ElapsedMilliseconds)
-                .ForContext("database", effectiveDatabase)
-                .ForContext("schema", schema)
-                .ForContext("object", objectName)
-                .ForContext("sql", loggedSql)
+            ToolLogger(toolName, stopwatch.ElapsedMilliseconds, schema, objectName, loggedSql, effectiveDatabase)
                 .Information("MCP tool completed");
 
             return JsonResponse.SuccessResult(
@@ -1181,22 +1186,22 @@ public sealed class SqlServerToolService
         {
             ErrorCodes.SqlTimeout => "Narrow time or ID filters first. For read-only queries, batches and estimated plans, timeoutSeconds can be increased up to limits.maxCommandTimeoutSeconds.",
             ErrorCodes.SqlConnectionFailed => SqlConnectionFactory.ConnectionFailedHint,
-            ErrorCodes.SqlInvalidObject => "Use resolve_object to find the intended table, view, procedure, or function.",
-            ErrorCodes.SqlInvalidColumn => "Use describe_table or find_column to inspect available columns.",
+            ErrorCodes.SqlInvalidObject => "Use find_objects with resolve to find the intended table, view, procedure, or function.",
+            ErrorCodes.SqlInvalidColumn => "Use describe_table or find_objects with column to inspect available columns.",
             ErrorCodes.SqlRemotePrepareFailed => "SQL Server could not prepare a remote OPENQUERY or parameterized statement (sp_prepare). Inspect the embedded invalid column or object message and verify the remote schema and columns inside OPENQUERY. Use describe_table for local objects.",
             ErrorCodes.SqlAmbiguousColumn => "Qualify the ambiguous column with its table alias, for example A.create_time.",
             ErrorCodes.SqlAggregateUsageError => "SQL Server disallows nested aggregates or subqueries inside an aggregate or GROUP BY, and mixing outer and local columns inside a correlated aggregate. Pre-compute the expression in a CTE, derived table, CROSS APPLY or OUTER APPLY.",
             ErrorCodes.SqlOrderedAggregateConflict => "STRING_AGG calls with WITHIN GROUP in the same query scope have incompatible ORDER BY clauses. Align the sort expressions and directions or split the aggregates into separate CTEs or subqueries.",
             ErrorCodes.SqlStringAggOverflow => "STRING_AGG exceeded 8,000 bytes. Cast the input expression to NVARCHAR(MAX) inside STRING_AGG using CAST(... AS NVARCHAR(MAX)) or CONVERT(NVARCHAR(MAX), ...).",
             ErrorCodes.SqlDeadlockVictim => "SQL Server chose this query as a deadlock victim. Retry the read-only query. Consider WITH (NOLOCK) only if dirty reads are acceptable for diagnostics.",
-            ErrorCodes.SqlInvalidType => "Use validate_tsql_script to verify referenced user-defined types.",
+            ErrorCodes.SqlInvalidType => "Use validate_tsql with script to verify referenced user-defined types.",
             ErrorCodes.SqlParameterMismatch => "Inspect the target procedure parameters or validate the T-SQL script.",
-            ErrorCodes.SqlSyntaxError => "Use validate_tsql_script for line-and-column syntax diagnostics.",
+            ErrorCodes.SqlSyntaxError => "Use validate_tsql with script for line-and-column syntax diagnostics.",
             ErrorCodes.SqlInvalidJson => "Inspect the source with ISJSON or read_lob. For JSON_VALUE/OPENJSON, pass CASE WHEN ISJSON(payload)=1 THEN payload ELSE NULL END and report invalid rows separately; a WHERE predicate alone does not guarantee evaluation order.",
             ErrorCodes.SqlTypeConversionError => "Inspect actual column data types with describe_table or describe_query_result before casting or joining (for example uniqueidentifier vs bigint/nvarchar). Use TRY_CONVERT/TRY_CAST when dirty text rows may exist.",
             ErrorCodes.SqlCollationConflict => "Apply an explicit COLLATE clause (such as COLLATE DATABASE_DEFAULT) on string comparisons, joins, or STRING_AGG inputs.",
             ErrorCodes.SqlLinkedServerError => "SQL Server's OLE DB / linked-server provider rejected the remote query or metadata request. Verify the remote catalog/schema inside OPENQUERY and check linked-server connectivity.",
-            ErrorCodes.SqlFunctionExecutionRestricted => "SQL Server rejected an operation inside a referenced function. Inspect the function and its dependencies with get_module_definition/get_callees. Repeating SHOWPLAN or relaxing the MCP read-only guard will not repair the function.",
+            ErrorCodes.SqlFunctionExecutionRestricted => "SQL Server rejected an operation inside a referenced function. Inspect the function and its dependencies with get_module_definition and get_dependencies using direction=callees (replaces get_callees). Repeating SHOWPLAN or relaxing the MCP read-only guard will not repair the function.",
             ErrorCodes.SqlServerPermissionRequired => "SQL Server denied the submitted query. Call health_check to inspect effective SQL permissions separately from MCP policy, including server state or trace permissions for sys.traces.",
             _ => null
         };
@@ -1212,17 +1217,17 @@ public sealed class SqlServerToolService
                 $"For tools supporting timeoutSeconds, request up to {maxCommandTimeoutSeconds?.ToString() ?? "limits.maxCommandTimeoutSeconds"} seconds."
             ],
             ErrorCodes.SqlConnectionFailed => ["Stop retrying SQL tools on SQL_CONNECTION_FAILED and immediately remind the user to check intranet/VPN connectivity."],
-            ErrorCodes.SqlInvalidObject => ["Call resolve_object with the reported object name."],
-            ErrorCodes.SqlInvalidColumn => ["Call describe_table for the source object.", "Call find_column with the reported column name."],
+            ErrorCodes.SqlInvalidObject => ["Call find_objects with resolve set to the reported object name."],
+            ErrorCodes.SqlInvalidColumn => ["Call describe_table for the source object.", "Call find_objects with column set to the reported column name."],
             ErrorCodes.SqlRemotePrepareFailed => ["Check the underlying provider error and column names inside OPENQUERY.", "For local objects, compare sp_prepare parameters and columns with describe_table."],
             ErrorCodes.SqlAmbiguousColumn => ["Use the intended table alias (for example A.create_time) in SELECT, JOIN, WHERE and ORDER BY."],
             ErrorCodes.SqlAggregateUsageError => ["Move the inner calculation into a CTE or CROSS APPLY and aggregate its result column in the outer query."],
             ErrorCodes.SqlOrderedAggregateConflict => ["Use identical WITHIN GROUP (ORDER BY ...) clauses or join separately aggregated CTEs."],
             ErrorCodes.SqlStringAggOverflow => ["Use STRING_AGG(CAST(value AS NVARCHAR(MAX)), N',') so the input is widened before aggregation."],
             ErrorCodes.SqlDeadlockVictim => ["Retry the read-only query after a short delay. If deadlocks recur, narrow the read or inspect blocking."],
-            ErrorCodes.SqlInvalidType => ["Call validate_tsql_script and inspect unresolved types."],
+            ErrorCodes.SqlInvalidType => ["Call validate_tsql with script and inspect unresolved types."],
             ErrorCodes.SqlParameterMismatch => ["Compare supplied arguments with the module parameter definition."],
-            ErrorCodes.SqlSyntaxError => ["Call validate_tsql_script to get parser diagnostics."],
+            ErrorCodes.SqlSyntaxError => ["Call validate_tsql with script to get parser diagnostics."],
             ErrorCodes.SqlTypeConversionError => ["Call describe_table on the joined/filtered tables to verify column data types.", "Use TRY_CONVERT instead of implicit conversion when scanning text columns."],
             ErrorCodes.SqlCollationConflict => ["Add COLLATE DATABASE_DEFAULT to the conflicting string expression."],
             ErrorCodes.SqlLinkedServerError => ["Inspect the remote schema/object inside OPENQUERY."],
@@ -1239,7 +1244,7 @@ public sealed class SqlServerToolService
         string toolName,
         int? lineNumber)
     {
-        if (sqlErrorNumber is not (207 or 208))
+        if (sqlErrorNumber is not (207 or 208) || _options.Policy?.Has(SqlPermission.ViewDefinition) == false)
         {
             return [];
         }
@@ -1262,32 +1267,43 @@ public sealed class SqlServerToolService
         {
             _logger
                 .ForContext("sql_error_number", sqlErrorNumber)
-                .ForContext("suggestion_error", suggestionError.Message)
+                .ForContext("suggestion_error", suggestionError.GetType().Name)
                 .Debug("SQL error suggestion lookup failed");
             return [];
         }
     }
 
-    private void LogToolError(
-        string toolName,
-        long elapsedMs,
-        string? schema,
-        string? objectName,
-        string? sql,
-        string errorCode,
-        string errorMessage,
-        string? database = null)
+    private static string? WriteOperation(string tool) => tool switch
     {
-        _logger
-            .ForContext("tool_name", toolName)
+        "execute_dml" => "DML",
+        "execute_procedure" => "EXECUTE",
+        "deploy_tsql_script" => "DDL",
+        _ => null
+    };
+
+    private ILogger ToolLogger(string toolName, long elapsedMs, string? schema, string? objectName,
+        string? sql, string? database)
+    {
+        var logger = _logger.ForContext("tool_name", toolName)
             .ForContext("elapsed_ms", elapsedMs)
-            .ForContext("database", string.IsNullOrWhiteSpace(database) ? _options.Database : database)
-            .ForContext("schema", schema)
-            .ForContext("object", objectName)
-            .ForContext("sql", sql)
-            .ForContext("error_code", errorCode)
-            .ForContext("error_message", SensitiveDataRedactor.Redact(errorMessage))
-            .Warning("MCP tool failed");
+            .ForContext("database", string.IsNullOrWhiteSpace(database) ? _options.Database : database);
+        if (WriteOperation(toolName) is { } operation)
+        {
+            logger = logger.ForContext("operation", operation);
+            return objectName is null ? logger : logger.ForContext("procedure", objectName);
+        }
+        return logger.ForContext("schema", schema).ForContext("object", objectName).ForContext("sql", sql);
+    }
+
+    private void LogToolError(string toolName, long elapsedMs, string? schema, string? objectName,
+        string? sql, string errorCode, string errorMessage, string? database = null)
+    {
+        var logger = ToolLogger(toolName, elapsedMs, schema, objectName, sql, database)
+            .ForContext("error_code", errorCode);
+        // Driver errors can echo values from the failed write.
+        if (WriteOperation(toolName) is null)
+            logger = logger.ForContext("error_message", SensitiveDataRedactor.Redact(errorMessage));
+        logger.Warning("MCP tool failed");
     }
 
     private string TryGetEffectiveDatabase(string? requestedDatabase)

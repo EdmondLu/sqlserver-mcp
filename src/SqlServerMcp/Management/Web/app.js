@@ -378,6 +378,9 @@ function choice(obj, key, item, title, hint, order) {
 }
 
 let saved, draft, csrf, busy = false, conflict = false, refreshPending = false;
+let restartPending = false;
+const restartKey = "sql-mcp.restart-pending";
+const restartMessage = "本次管理期间修改过启动设置。旧 MCP 进程需重启并刷新工具列表。请通过 list_connections 核对已生效版本。";
 let route = { page: "connections", id: null };
 let updateDetails;
 let modalEdited = false;
@@ -437,6 +440,8 @@ async function readState() {
   return state;
 }
 function adopt(state, replace = false) {
+  if (saved && saved.revision !== "new" && requiresRestart(saved.config, state.config))
+    rememberRestart(true);
   // A credential write or connection test must not rebase local edits onto someone else's revision.
   if (!replace && dirty() && !equal(state.config, saved.config)) {
     conflict = true;
@@ -525,10 +530,24 @@ async function refresh(replace = false) {
     feedback(conflict ? "配置已在其他位置修改。当前草稿已保留。" : "已重新读取本机配置。", conflict ? "warn" : "ok");
   });
 }
+// The web host does not own the stdio processes. Saving again is not
+// evidence that a previously requested restart took place.
+export function requiresRestart(before, next, pending = false) {
+  return pending || !equal(Object.keys(before.connections).sort(), Object.keys(next.connections).sort())
+    || !equal([...before.toolGroups].sort(), [...next.toolGroups].sort())
+    || !equal(before.logging, next.logging);
+}
+
+function rememberRestart(pending) {
+  restartPending = pending;
+  try {
+    if (pending) sessionStorage.setItem(restartKey, "1");
+    else sessionStorage.removeItem(restartKey);
+  } catch { /* In-memory notice still survives navigation if storage is blocked. */ }
+}
+
 function needsRestart() {
-  return !!draft && (!equal(Object.keys(saved.config.connections).sort(), Object.keys(draft.connections).sort())
-    || !equal([...saved.config.toolGroups].sort(), [...draft.toolGroups].sort())
-    || !equal(saved.config.logging, draft.logging));
+  return !!draft && requiresRestart(saved.config, draft, restartPending);
 }
 async function write(path, body, message, after) {
   if (refreshPending || (path === "config" && conflict)) return;
@@ -537,12 +556,13 @@ async function write(path, body, message, after) {
     const result = await api(path, body);
     if ($("dialog").open) closeDialog();
     if (path === "config") {
+      if (saved.revision !== "new") rememberRestart(restart);
       saved.config = clone(draft);
       conflict = false;
     }
     refreshPending = true;
     let text = path === "credentials" ? message : result.message || message;
-    if (path === "config") text += restart ? " 如果 MCP 正在运行，请在任务结束后重启并刷新工具列表。" : " 新策略将在下次 MCP 请求时生效，已有任务沿用原配置。";
+    if (path === "config" && !restartPending) text += " 可用 list_connections 核对生效版本。";
     if (path === "test") text = `${body.connection} / ${body.database} · ${text}`;
     try {
       adopt(await readState());
@@ -583,6 +603,10 @@ function status() {
   area.append(submit);
   const warning = $("#conflict");
   warning.replaceChildren();
+  if (restartPending) warning.append(banner(restartMessage, "warn", button("已核对版本", () => {
+    rememberRestart(false);
+    status();
+  })));
   if (conflict) warning.append(banner("本机配置已在别处更新。草稿已保留，请预览并核对修改，放弃草稿并刷新后重新编辑。", "warn"));
   else if (refreshPending) warning.append(banner("上次操作已成功。请刷新本机状态后再继续。", "warn", button("重新读取", () => refresh())));
 }
@@ -1056,7 +1080,7 @@ function profileEditor() {
       div("switches", toggle(p, "allowCrossDatabase", switches.allowCrossDatabase, "读取仍受目标库范围和权限约束。"),
         toggle(p, "allowDmvQueries", switches.allowDmvQueries), toggle(p, "allowServerLevelDmv", switches.allowServerLevelDmv, "需要同时开启 DMV 查询。")),
       listField(p, "linkedReadServers", "允许只读 OPENQUERY 的链接服务器", "每行一个链接服务器名",
-        "留空即禁止。每个名称最多 128 个字符，不支持 * 通配符。")));
+        "留空即禁止。名称区分大小写，最多 128 个字符，不支持 *。远端库范围由链接服务器的登录权限决定。")));
   fields.disabled = builtin;
   updateDetails = () => {
     totals.textContent = `已选 ${p.permissions.length} / ${permissions.length}`;
@@ -1113,7 +1137,12 @@ async function start() {
   try {
     const token = new URLSearchParams(location.hash.slice(1)).get("token");
     if (location.hash) history.replaceState(null, "", location.pathname);
-    if (token) csrf = (await api("session", { token })).csrf;
+    if (token) {
+      csrf = (await api("session", { token })).csrf;
+      rememberRestart(false);
+    } else {
+      try { restartPending = sessionStorage.getItem(restartKey) === "1"; } catch { /* optional */ }
+    }
     adopt(await readState(), true);
     theme("auto");
     render();

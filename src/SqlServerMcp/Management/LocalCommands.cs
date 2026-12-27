@@ -41,7 +41,7 @@ public static class LocalCommands
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            switch (WithoutConfig(args))
+            switch (CommandLineOptions.WithoutConfig(args, out _))
             {
                 case ["manage"]:
                     await LocalWebHost.RunAsync(createService(), output, cancellationToken);
@@ -55,7 +55,7 @@ public static class LocalCommands
                 case ["cred", "set", var id] when V4Config.ValidId(id):
                     Save(createService(), id, prompt(cancellationToken));
                     break;
-                case ["cred", "set", var id, "--import", var target] when V4Config.ValidId(id) && IsValue(target):
+                case ["cred", "set", var id, "--import", var target] when V4Config.ValidId(id) && CommandLineOptions.IsValue(target):
                     Save(createService(), id, import(target));
                     break;
                 case ["cred", "remove", var id] when V4Config.ValidId(id):
@@ -77,7 +77,7 @@ public static class LocalCommands
         }
         catch (SqlMcpException ex)
         {
-            error.WriteLine(ex.Message);
+            error.WriteLine(ManagementError.Message(ex));
             return 1;
         }
         catch (Exception)
@@ -93,27 +93,6 @@ public static class LocalCommands
             output.WriteLine("凭据已保存。");
         }
     }
-
-    // Program has resolved the path. Validate the option here as well so a
-    // missing or repeated value cannot silently send a write to the wrong file.
-    private static string[] WithoutConfig(string[] args)
-    {
-        var index = Array.FindIndex(args, arg => arg.Equals("--config", StringComparison.OrdinalIgnoreCase));
-        if (index < 0)
-        {
-            return args;
-        }
-        if (index == 0 || index + 1 >= args.Length || !IsValue(args[index + 1]) ||
-            args.Skip(index + 2).Contains("--config", StringComparer.OrdinalIgnoreCase))
-        {
-            return [];
-        }
-        return [.. args[..index], .. args[(index + 2)..]];
-    }
-
-    private static bool IsValue(string value) =>
-        !string.IsNullOrWhiteSpace(value) && !value.StartsWith("--", StringComparison.Ordinal) &&
-        !value.Any(char.IsControl);
 
     private static WindowsCredential Import(string target)
     {
@@ -133,9 +112,19 @@ public static class LocalCommands
     private static WindowsCredential Prompt(CancellationToken cancellationToken)
     {
         RequireTerminal();
-        var userName = ReadHidden("用户名（隐藏输入，Esc 取消）", cancellationToken);
-        var password = ReadHidden("密码（隐藏输入，Esc 取消）", cancellationToken);
-        return new WindowsCredential(userName, password);
+        // CancelKeyPress alone cannot interrupt a blocking ReadKey.
+        var previous = Console.TreatControlCAsInput;
+        try
+        {
+            Console.TreatControlCAsInput = true;
+            var userName = ReadHidden("用户名（隐藏输入，Esc 或 Ctrl+C 取消）", cancellationToken);
+            var password = ReadHidden("密码（隐藏输入，Esc 或 Ctrl+C 取消）", cancellationToken);
+            return new WindowsCredential(userName, password);
+        }
+        finally
+        {
+            Console.TreatControlCAsInput = previous;
+        }
     }
 
     private static void RequireTerminal()
@@ -206,4 +195,17 @@ public static class LocalCommands
             buffer.Clear();
         }
     }
+}
+
+// Only these fixed vault hints are suitable for local display. Platform
+// credential readers can put target names and native diagnostics in Hint.
+internal static class ManagementError
+{
+    internal static string Message(SqlMcpException error) =>
+        error.ErrorCode == ErrorCodes.CredentialReadFailed && error.Hint is
+            "Unlock the local credential store or restore access to the original key." or
+            "Check the vault and its original key before restoring from a trusted backup." or
+            "Check the vault path, permissions, available space and concurrent writers."
+            ? $"{error.Message} {error.Hint}"
+            : error.Message;
 }

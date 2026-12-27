@@ -67,7 +67,7 @@ public sealed class V4IntegrationTests : IDisposable
         _directory.Delete(true);
     }
 
-    private async Task<JsonElement> Call(string name, object arguments, bool failed = false)
+    private async Task<CallToolResult> Invoke(string name, object arguments)
     {
         await using var scope = _provider.CreateAsyncScope();
         var tool = _tools[name];
@@ -78,7 +78,12 @@ public sealed class V4IntegrationTests : IDisposable
         var context = new RequestContext<CallToolRequestParams>(server,
             new JsonRpcRequest { Method = RequestMethods.ToolsCall }, new CallToolRequestParams { Name = name, Arguments = args })
         { Services = services, MatchedPrimitive = tool };
-        var result = await McpToolCallFilter.Apply((req, ct) => tool.InvokeAsync(req, ct))(context, default);
+        return await McpToolCallFilter.Apply((req, ct) => tool.InvokeAsync(req, ct))(context, default);
+    }
+
+    private async Task<JsonElement> Call(string name, object arguments, bool failed = false)
+    {
+        var result = await Invoke(name, arguments);
         var body = Assert.IsType<TextContentBlock>(Assert.Single(result.Content)).Text;
         Assert.True(result.IsError == failed, body);
         return JsonSerializer.Deserialize<JsonElement>(body);
@@ -293,5 +298,116 @@ public sealed class V4IntegrationTests : IDisposable
         Assert.Throws<SqlMcpException>(() => manager.RemoveCredential("shared"));
         Assert.DoesNotContain("synthetic", File.ReadAllText(_store.FilePath));
         Assert.DoesNotContain("synthetic", JsonSerializer.Serialize(manager.GetState()));
+    }
+
+    [Fact]
+    public async Task DiscoveryReportsBothRevisionsUntilRestartAndDoesNotAdvertiseStaleGrants()
+    {
+        var state = _management.GetState();
+        state.Config.Connections.Remove("mirror");
+        _management.SaveConfig(state.Config, state.Revision);
+        var summary = await Call("list_connections", new { });
+        Assert.True(summary.GetProperty("restartRequired").GetBoolean());
+        Assert.Equal(state.Revision, summary.GetProperty("effectiveRevision").GetString());
+        Assert.Equal(_management.GetState().Revision, summary.GetProperty("savedRevision").GetString());
+        Assert.Empty(summary.GetProperty("connections").EnumerateArray());
+        Assert.Empty(summary.GetProperty("nonReadOnly").EnumerateArray());
+        var refusal = await Call("test_connection", new { connection = "dev", database = "Main" }, true);
+        Assert.Equal(ErrorCodes.ConfigInvalid, refusal.GetProperty("errorCode").GetString());
+        Assert.Equal(0, _reader.Count);
+        var second = _management.GetState();
+        second.Config.Connections["dev"].Databases["Test"] = new DatabaseBinding();
+        _management.SaveConfig(second.Config, second.Revision);
+        Assert.True((await Call("list_connections", new { })).GetProperty("restartRequired").GetBoolean());
+        var refreshed = new RuntimeCatalog(_store, _reader);
+        Assert.Equal(_management.GetState().Revision, refreshed.Snapshot().Revision);
+    }
+
+    [Fact]
+    public async Task SameSizeVaultRewriteWithPreservedTimestampsInvalidatesCredentialCache()
+    {
+        var vault = new CredentialVault(_store.VaultPath, new TestStore());
+        var manager = new ManagementService(_store, vault);
+        manager.SetCredential("shared", "demo", "example-A");
+        var oldBytes = File.ReadAllBytes(_store.VaultPath);
+        manager.SetCredential("shared", "demo", "example-B");
+        var newBytes = File.ReadAllBytes(_store.VaultPath);
+        Assert.Equal(oldBytes.Length, newBytes.Length);
+        File.WriteAllBytes(_store.VaultPath, oldBytes);
+        var original = new FileInfo(_store.VaultPath);
+        var modified = original.LastWriteTimeUtc;
+        var created = original.CreationTimeUtc;
+        var runtime = new RuntimeCatalog(_store, vault);
+        var old = runtime.Snapshot();
+        foreach (var name in new[] { "dev", "mirror" })
+            Assert.Contains("example-A", await old.Lookup(name, "Test").Connections.GetConnectionStringAsync(default));
+        File.WriteAllBytes(_store.VaultPath, newBytes);
+        File.SetLastWriteTimeUtc(_store.VaultPath, modified);
+        Assert.Equal(modified, File.GetLastWriteTimeUtc(_store.VaultPath));
+        if (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS())
+            Assert.Equal(created, File.GetCreationTimeUtc(_store.VaultPath));
+        var current = runtime.Snapshot();
+        foreach (var name in new[] { "dev", "mirror" })
+            Assert.Contains("example-B", await current.Lookup(name, "Test").Connections.GetConnectionStringAsync(default));
+    }
+
+    [Fact]
+    public void EmptyConfigPatchSetDoesNotRequireLowCode()
+    {
+        var registry = _runtime.Snapshot();
+        var args = new Dictionary<string,JsonElement>
+        {
+            ["connection"] = JsonSerializer.SerializeToElement("dev"),
+            ["database"] = JsonSerializer.SerializeToElement("Test"),
+            ["configPatches"] = JsonSerializer.SerializeToElement(Array.Empty<object>())
+        };
+        registry.Authorize("verify_deployment_set", args);
+        args["configPatches"] = JsonSerializer.SerializeToElement(new[] { new { filePath = "example.sql" } });
+        Assert.Throws<SqlMcpException>(() => registry.Authorize("verify_deployment_set", args));
+    }
+
+    [Theory]
+    [InlineData("structured_only")]
+    [InlineData("dual")]
+    public async Task EarlyRejectionsRespectResponseModeAndRealTarget(string format)
+    {
+        var state = _management.GetState();
+        state.Config.Response.Format = format;
+        _management.SaveConfig(state.Config, state.Revision);
+        var missing = await Invoke("test_connection", new { connection = "live" });
+        Assert.True(missing.IsError);
+        Assert.Equal(format == "dual" ? 1 : 0, missing.Content.Count);
+        Assert.False(missing.StructuredContent!.Value.TryGetProperty("connectionContext",out _));
+        var denied = await Invoke("execute_dml", new { connection = "live", database = "Test", sql = "INSERT dbo.T VALUES (1)" });
+        Assert.True(denied.IsError);
+        var context = denied.StructuredContent!.Value.GetProperty("connectionContext");
+        Assert.Equal("live",context.GetProperty("connection").GetString());
+        Assert.Equal("Test",context.GetProperty("database").GetString());
+        var invalid = await Invoke("health_check", new { connection="unknown", database="DB" });
+        Assert.False(invalid.StructuredContent!.Value.TryGetProperty("connectionContext",out _));
+        Assert.Equal(0, _reader.Count);
+    }
+
+    [Fact]
+    public async Task RetiredSnapshotKeepsCredentialsUntilItsLastRequestFinishes()
+    {
+        var reader = new SqlServerRouterTests.Credentials();
+        var runtime = new RuntimeCatalog(_store, reader);
+        using var first = runtime.Acquire();
+        using var second = runtime.Acquire();
+        var connections = first.Registry.Lookup("dev","Test").Connections;
+        await connections.GetConnectionStringAsync(default);
+        var state = _management.GetState();
+        state.Config.Connections["dev"].Databases["Test"] = new DatabaseBinding();
+        _management.SaveConfig(state.Config, state.Revision);
+
+        using var next = runtime.Acquire();
+        Assert.NotSame(first.Registry, next.Registry);
+        Assert.True(next.Registry.Lookup("dev","Test").Options.Policy!.ReadOnly);
+        Assert.NotNull(connections.CachedUserName);
+        first.Dispose();
+        Assert.NotNull(connections.CachedUserName);
+        second.Dispose();
+        Assert.Null(connections.CachedUserName);
     }
 }

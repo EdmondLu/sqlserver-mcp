@@ -1,7 +1,7 @@
 // Run with node --test tests/SqlServerMcp.Tests/ManagementWeb.test.mjs (Node 22.7+).
 import assert from "node:assert/strict";
 import test from "node:test";
-import { canTest, impacts, keyError, renameProfile, validate } from "../../src/SqlServerMcp/Management/Web/app.js";
+import { requiresRestart, canTest, impacts, keyError, renameProfile, validate } from "../../src/SqlServerMcp/Management/Web/app.js";
 
 function sample() {
   const readonly = {
@@ -165,4 +165,19 @@ test("database keys with object property names round-trip without prototype look
   assert.deepEqual(diff().filter(x => !x.from).map(x => x.database), ["__proto__", "constructor"]);
   config.connections.one.databases.constructor.profile = "toString";
   assert.deepEqual(errors(), ["databases"]);
+});
+
+test("startup warning persists across later policy saves until acknowledged", () => {
+  const { config } = sample();
+  const enabled = structuredClone(config);
+  enabled.toolGroups.push("fastreport");
+  const pending = requiresRestart(config, enabled);
+  assert.equal(pending, true);
+  const policyEdit = structuredClone(enabled);
+  policyEdit.profiles.shared.permissions.push("DELETE");
+  assert.equal(requiresRestart(enabled, policyEdit, pending), true);
+  assert.equal(requiresRestart(enabled, policyEdit, false), false);
+  assert.equal(requiresRestart(enabled, { ...enabled, toolGroups: [...enabled.toolGroups].reverse() }), false);
+  assert.equal(requiresRestart(config, { ...config, connections: {} }), true);
+  assert.equal(requiresRestart(config, { ...config, logging: { ...config.logging, logSql: true }}), true);
 });

@@ -1,0 +1,273 @@
+using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using ModelContextProtocol.Protocol;
+using ModelContextProtocol.Server;
+using Serilog;
+using Serilog.Core;
+using Serilog.Events;
+using SqlServerMcp.Configuration;
+using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Sql;
+using SqlServerMcp.Tools;
+
+namespace SqlServerMcp.Tests;
+
+public sealed class ToolContractFixTests : IDisposable
+{
+    private sealed class OfflineReader : IWindowsCredentialReader
+    {
+        public int Reads;
+        public WindowsCredential ReadGenericCredential(string target)
+        {
+            Interlocked.Increment(ref Reads);
+            throw new SqlMcpException(ErrorCodes.CredentialNotFound, "Offline test.");
+        }
+    }
+
+    private sealed class Events : ILogEventSink
+    {
+        public readonly List<LogEvent> Items = [];
+        public void Emit(LogEvent logEvent) => Items.Add(logEvent);
+    }
+
+    private readonly Events _events = new();
+    private readonly Logger _logger;
+    private readonly OfflineReader _reader = new();
+    private readonly SqlBackend _backend;
+    private readonly SqlServerToolService _service;
+
+    public ToolContractFixTests()
+    {
+        _logger = new LoggerConfiguration().MinimumLevel.Debug().WriteTo.Sink(_events).CreateLogger();
+        _backend = new SqlBackend(new SqlServerMcpOptions
+        {
+            ConnectionName = "lab", Database = "SampleDb", Server = "lab.invalid", CredentialTarget = "unused",
+            Logging = new() { LogSql = true },
+            TextSearch = new() { Targets = [new() { Table = "Sample", TextColumn = "Body" }] },
+            Policy = new DatabasePolicy("sample", new PermissionProfile
+            {
+                Permissions = ["SELECT", "EXECUTE", "INSERT"], AllowedProcedures = ["demo.Seed"]
+            }, [])
+        }, _reader);
+        _service = new(_backend.Options, _backend.Connections, _backend.Metadata, _logger);
+    }
+
+    public void Dispose() => _logger.Dispose();
+
+    [Theory]
+    [InlineData("outgoing", "get_dependencies")]
+    [InlineData(" OuTGoing ", "get_dependencies")]
+    [InlineData("Incoming", "get_callers")]
+    [InlineData("Callees", "get_callees")]
+    [InlineData("CALLERS", "get_callers")]
+    [InlineData("Both", "get_dependencies")]
+    public async Task DirectionSelectsCatalogOrModuleAnalysis(string direction, string tool)
+    {
+        await V4Tools.GetDependencies(_service, "Sample", direction: direction, database: "SampleDb");
+        Assert.Equal(tool, ((ScalarValue)Assert.Single(_events.Items).Properties["tool_name"]).Value);
+    }
+
+    [Fact]
+    public async Task OutgoingDepthKeepsGraphTraversal()
+    {
+        await V4Tools.GetDependencies(_service, "Sample", direction: "OUTGOING", maxDepth: 2, database: "SampleDb");
+        Assert.Equal("get_dependency_graph", ((ScalarValue)Assert.Single(_events.Items).Properties["tool_name"]).Value);
+        Assert.Equal(1, _reader.Reads);
+    }
+
+    [Theory]
+    [InlineData(207, "Invalid column name 'X'.")]
+    [InlineData(208, "Invalid object name 'dbo.T'.")]
+    public async Task NoDefinitionPermissionSkipsAutomaticLookups(int number, string message)
+    {
+        Assert.Empty(await _backend.Metadata.GetSqlErrorSuggestionsAsync(number, message, "SELECT X FROM dbo.T", default));
+        Assert.Equal(0, _reader.Reads);
+    }
+
+    [Fact]
+    public async Task NoDefinitionPermissionAlsoSuppressesUnscopedFallback()
+    {
+        var suggestions = await _backend.Metadata.GetSqlErrorSuggestionsAsync(207, "Invalid column name 'X'.", null, default);
+        Assert.Empty(suggestions);
+        Assert.Equal(0, _reader.Reads);
+    }
+
+    [Fact]
+    public async Task HealthSkipsColumnValidationWithoutDefinitionPermission()
+    {
+        var validation = await _backend.Metadata.ValidateTextSearchTargetsAsync(true, default);
+        var json = JsonSerializer.SerializeToElement(validation);
+        Assert.True(json.GetProperty("skipped").GetBoolean());
+        Assert.Equal(0, json.GetProperty("checkedTargetCount").GetInt32());
+        Assert.Equal(0, _reader.Reads);
+        var authorized = SqlServerRouterTests.Router().Lookup("dev", "Test").Metadata;
+        var deniedByServer = await authorized.ValidateTextSearchTargetsAsync(false, default);
+        Assert.True(JsonSerializer.SerializeToElement(deniedByServer).GetProperty("skipped").GetBoolean());
+    }
+
+    [Fact]
+    public async Task BatchValidatesAllOptionsBeforeStartingFirstItem()
+    {
+        MetadataBatchRequest[] invalid =
+        [
+            new("describe_table", Name: "T", Mode: "bad"),
+            new("resolve_object", Name: "T", ObjectTypes: ["table", "bad"]),
+            new("find_column", Column: "X", Cursor: "bad"),
+            new("get_module_definition", Name: "P", Outline: true, Keyword: "X"),
+            new("get_module_definition", Name: "P", StartLine: 2, EndLine: 1),
+            new("get_module_definition", Name: "P", Occurrence: 0),
+            new("compare_module_to_file", Name: "P", FilePath: Path.Combine(Path.GetTempPath(), "missing.sql"), DiffMode: "bad"),
+            new("get_indexes", Name: "T", Column: "unused"),
+            new("find_column", Column: "X", Schema: "Other.dbo")
+        ];
+        foreach (var last in invalid)
+        {
+            var ex = await Assert.ThrowsAsync<SqlMcpException>(() => _backend.Metadata.BatchMetadataAsync(
+                [new("describe_table", Name: "SampleDb.dbo.T"), last], default));
+            Assert.Contains("requests[1]", ex.Message);
+            Assert.Equal(0, _reader.Reads);
+        }
+    }
+
+    [Fact]
+    public async Task ValidBatchPreservesColumnAliasAndSameDatabaseQualifiers()
+    {
+        var result = await _backend.Metadata.BatchMetadataAsync([
+            new("find_column", Name: "ItemId"),
+            new("get_indexes", Name: "[SampleDb].[dbo].[Item]"),
+            new("describe_table", Schema: "SampleDb.dbo", Name: "Item", Mode: "full", IncludeTriggers: true),
+            new("get_module_definition", Name: "Seed", StartLine: 2),
+            new("resolve_object", Name: "Item", ObjectTypes: ["table"])
+        ], default);
+        var json = JsonSerializer.SerializeToElement(result, JsonResponse.Options);
+        Assert.Equal(5, json.GetProperty("failed").GetInt32());
+        Assert.True(json.GetProperty("parallel").GetBoolean());
+        Assert.True(_reader.Reads > 0);
+    }
+
+    [Fact]
+    public async Task DeploymentSchemaRejectsLegacyTargetsBeforeBinding()
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton(_service);
+        services.AddSingleton(_backend.Options);
+        await using var provider = services.BuildServiceProvider();
+        const string name = "verify_deployment_set";
+        var method = typeof(SqlServerMcpTools).GetMethod(nameof(SqlServerMcpTools.VerifyDeploymentSet))!;
+        var tool = McpServerTool.Create(method, (object?)null, new McpServerToolCreateOptions { Services = provider, Name = name });
+        await using var server = McpServer.Create(new StreamServerTransport(Stream.Null, Stream.Null),
+            new McpServerOptions(), loggerFactory: null, serviceProvider: provider);
+        foreach (var field in new[] { "tables", "modules", "configPatches" })
+        {
+            var args = new Dictionary<string, JsonElement>
+            {
+                ["connection"] = JsonSerializer.SerializeToElement("lab"),
+                ["database"] = JsonSerializer.SerializeToElement("SampleDb"),
+                [field] = JsonSerializer.SerializeToElement(new[] { new { name = "T", filePath = "ignored.sql", database = "SampleDb" } })
+            };
+            var request = new RequestContext<CallToolRequestParams>(server,
+                new JsonRpcRequest { Method = RequestMethods.ToolsCall }, new CallToolRequestParams { Name = name, Arguments = args })
+                { Services = provider, MatchedPrimitive = tool };
+            var result = await McpToolCallFilter.Apply((_, _) => throw new InvalidOperationException("Unexpected binding."))(request, default);
+            Assert.True(result.IsError);
+            Assert.Contains($"{field}[0].database", Assert.IsType<TextContentBlock>(Assert.Single(result.Content)).Text);
+        }
+    }
+
+    [Fact]
+    public async Task DeploymentSetRejectsItemTargetsButKeepsMissingFilesLocal()
+    {
+        var api = _backend.Metadata;
+        Task<object> Verify(DeploymentTableInput[]? tables, DeploymentModuleInput[]? modules)
+            => api.VerifyDeploymentSetAsync(tables, modules, null, false, false, null, null, default);
+        var path = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.sql");
+        await Assert.ThrowsAsync<SqlMcpException>(() => Verify([new("Other.dbo.T", path)], null));
+        await Assert.ThrowsAsync<SqlMcpException>(() => Verify(null, [new("P", path, "Other.dbo")]));
+        await Assert.ThrowsAsync<SqlMcpException>(() => Verify([new("T", path)], [new("Other.dbo.P", path)]));
+        var result = JsonSerializer.SerializeToElement(await Verify([new("SampleDb.dbo.T", path)], [new("P", path, "SampleDb.dbo")]));
+        Assert.Equal(2, result.GetProperty("count").GetInt32());
+        Assert.Equal(0, _reader.Reads);
+    }
+
+    [Fact]
+    public void PaginationPreservesTarget()
+    {
+        var query = SqlMetadataService.BuildFindObjectsQuery("Item", null, null, null);
+        var first = new SqlMetadataService.ObjectMatchRow(1, "dbo", "ItemA", "U", "USER_TABLE",
+            null, null, default, default, null, true, false, false, false, false);
+        var page = _backend.Metadata.BuildFindObjectsPage([first, first with { ObjectId = 2, ObjectName = "ItemB" }], query, 1, null, 0);
+        var next = JsonSerializer.SerializeToElement(page, JsonResponse.Options).GetProperty("nextRequest");
+        Assert.Equal("lab", next.GetProperty("connection").GetString());
+        Assert.Equal("SampleDb", next.GetProperty("database").GetString());
+    }
+
+    [Fact]
+    public void QueryPageIncludesTargetAndKeepsAdviceOutsideArguments()
+    {
+        var result = SqlMetadataService.BuildReadonlyQueryResult([], [], true, null, "next", true, 0, [],
+            1, 100, 1, 0, "maxRows", null, "SELECT 1", null, [], 1, connection: "mirror", database: "SampleDb");
+        var json = JsonSerializer.SerializeToElement(result, JsonResponse.Options);
+        var next = json.GetProperty("nextRequest");
+        Assert.Equal("mirror", next.GetProperty("connection").GetString());
+        Assert.Equal("SampleDb", next.GetProperty("database").GetString());
+        Assert.Equal("next", next.GetProperty("cursor").GetString());
+        Assert.False(next.TryGetProperty("requiresDeterministicOrder", out _));
+        Assert.True(json.GetProperty("requiresDeterministicOrder").GetBoolean());
+    }
+
+    [Theory]
+    [InlineData(ErrorCodes.SqlInvalidColumn, "find_objects", "column")]
+    [InlineData(ErrorCodes.SqlInvalidObject, "find_objects", "resolve")]
+    [InlineData(ErrorCodes.SqlInvalidType, "validate_tsql", "script")]
+    [InlineData(ErrorCodes.SqlFunctionExecutionRestricted, "get_dependencies", "direction=callees")]
+    public void RecoveryHintsUseCurrentToolAndArgument(string code, string tool, string argument)
+    {
+        var hint = SqlServerToolService.BuildSqlErrorHint(code);
+        Assert.Contains(tool, hint);
+        Assert.Contains(argument, hint);
+    }
+
+    [Fact]
+    public async Task UncertainTransactionKeepsRecoveryGuidanceAndRedactsNestedErrorFields()
+    {
+        var failure = TransactionOutcome.Unknown("rollback",
+            new SqlMcpException(ErrorCodes.SqlGuardRejected, "failure Pwd=sample-private",
+                errorDetails: new { failedBatchIndex = 2, reason = "Password=sample-private" }),
+            new InvalidOperationException("cleanup Pwd=sample-private"));
+        var reply = await _service.RunBound("execute_dml", _ => throw failure, write: true);
+        Assert.True(reply.IsError);
+        var text = Assert.IsType<TextContentBlock>(Assert.Single(reply.Content)).Text!;
+        Assert.DoesNotContain("sample-private", text);
+        var payload = JsonElement.Parse(text);
+        Assert.Equal(ErrorCodes.TransactionOutcomeUnknown, payload.GetProperty("errorCode").GetString());
+        Assert.Contains("Do not retry", payload.GetProperty("hint").GetString());
+        var details = payload.GetProperty("errorDetails");
+        Assert.False(details.GetProperty("retryable").GetBoolean());
+        Assert.False(details.GetProperty("rollbackConfirmed").GetBoolean());
+        Assert.Equal(2, details.GetProperty("originalErrorDetails").GetProperty("failedBatchIndex").GetInt32());
+        Assert.Contains("<redacted>", details.GetProperty("rollbackError").GetString());
+        Assert.Equal(0, _reader.Reads);
+    }
+
+    [Fact]
+    public async Task WriteAuditOmitsSqlParametersAndExceptionText()
+    {
+        await V4Tools.ExecuteProcedure(_service, "[demo].[Seed]", JsonSerializer.SerializeToElement(new { input = "PRIVATE_VALUE" }));
+        await V4Tools.ExecuteProcedure(_service, "demo.Seed; PRIVATE_VALUE");
+        await V4Tools.ExecuteDml(_service, "INSERT INTO dbo.Sample(Body) VALUES ('PRIVATE_VALUE')");
+        await _service.RunBound("execute_dml", _ => throw new Exception("PRIVATE_VALUE"), write: true);
+        await _service.RunBound("execute_dml", _ => Task.FromResult<object>(new { value = "PRIVATE_VALUE" }), write: true);
+        await _service.DeployTsqlScriptAsync("SampleDb", null, "SELECT 'PRIVATE_VALUE'", true, default);
+        var log = string.Join("\n", _events.Items.SelectMany(e => e.Properties).Select(p => p.ToString()));
+        Assert.DoesNotContain("PRIVATE_VALUE", log);
+        Assert.Contains("demo.Seed", log);
+        Assert.Contains("EXECUTE", log);
+        Assert.Contains("DML", log);
+        Assert.Contains("DDL", log);
+        Assert.All(_events.Items, e =>
+        {
+            Assert.False(e.Properties.ContainsKey("sql"));
+            Assert.False(e.Properties.ContainsKey("error_message"));
+        });
+    }
+}

@@ -9,14 +9,13 @@ namespace SqlServerMcp.Tests;
 
 public sealed class V4ProcessTests : IDisposable
 {
+    private const string connection = "fixture", database = "SampleDb";
     private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("sql-mcp-stdio-");
 
     public void Dispose() => _directory.Delete(recursive: true);
 
-    [Fact]
-    public async Task StdioDiscoversTargetsAndEnforcesRevocationOnTheNextCallWithoutCredentials()
+    private async Task WithServerAsync(Func<StdioClient, ConfigStore, Task> test)
     {
-        const string connection = "fixture", database = "SampleDb";
         var store = new ConfigStore(Path.Combine(_directory.FullName, "v4.json"));
         var config = new V4Config
         {
@@ -58,6 +57,27 @@ public sealed class V4ProcessTests : IDisposable
             Assert.True(hello.GetProperty("capabilities").TryGetProperty("tools", out _));
             await client.SendAsync(new { jsonrpc = "2.0", method = "notifications/initialized" });
 
+            await test(client, store);
+
+            server.StandardInput.Close();
+            await server.WaitForExitAsync(timeout.Token);
+            Assert.True(server.ExitCode == 0, await client.Errors);
+            Assert.False(File.Exists(store.VaultPath));
+        }
+        finally
+        {
+            if (!server.HasExited)
+            {
+                server.Kill(entireProcessTree: true);
+                await server.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            }
+        }
+    }
+
+    [Fact]
+    public Task StdioDiscoversTargetsAndEnforcesRevocationOnTheNextCallWithoutCredentials() =>
+        WithServerAsync(async (client, store) =>
+        {
             var tools = (await client.RequestAsync("tools/list", new { })).GetProperty("tools")
                 .EnumerateArray().Select(t => t.GetProperty("name").GetString()).ToArray();
             foreach (var name in new[] { "list_connections", "deploy_tsql_script", "execute_dml", "inspect_report_payload" })
@@ -100,30 +120,80 @@ public sealed class V4ProcessTests : IDisposable
             Assert.True(inspection.GetProperty("targetNodeUnique").GetBoolean());
             Assert.False(report.TryGetProperty("connectionContext", out _));
 
-            server.StandardInput.Close();
-            await server.WaitForExitAsync(timeout.Token);
-            Assert.True(server.ExitCode == 0, await client.Errors);
-            Assert.False(File.Exists(store.VaultPath));
-        }
-        finally
-        {
-            if (!server.HasExited)
+            static JsonElement ListedDatabase(JsonElement catalog)
             {
-                server.Kill(entireProcessTree: true);
-                await server.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.DoesNotContain("credential", catalog.GetRawText(), StringComparison.OrdinalIgnoreCase);
+                var target = Assert.Single(catalog.GetProperty("connections").EnumerateArray());
+                Assert.Equal(connection, target.GetProperty("connection").GetString());
+                var db = Assert.Single(target.GetProperty("databases").EnumerateArray());
+                Assert.Equal(database, db.GetProperty("database").GetString());
+                return db;
             }
-        }
+        });
 
-        static JsonElement ListedDatabase(JsonElement catalog)
+    [Fact]
+    public Task StdioReportsPendingRestartWhileBlockingDatabaseCalls() =>
+        WithServerAsync(async (client, store) =>
         {
-            Assert.DoesNotContain("credential", catalog.GetRawText(), StringComparison.OrdinalIgnoreCase);
-            var target = Assert.Single(catalog.GetProperty("connections").EnumerateArray());
-            Assert.Equal(connection, target.GetProperty("connection").GetString());
-            var db = Assert.Single(target.GetProperty("databases").EnumerateArray());
-            Assert.Equal(database, db.GetProperty("database").GetString());
-            return db;
-        }
-    }
+            var (config, initial) = store.Read();
+            config.Response.Format = "dual";
+            store.Save(config, initial);
+            var current = await client.CallAsync("list_connections", new { }, format: "dual");
+            var effective = current.GetProperty("revision").GetString()!;
+
+            // The pending save must not change the active response format either.
+            config.Response.Format = "content_json";
+            config.Connections["extra"] = config.Connections[connection];
+            config.Connections.Remove(connection);
+            config.Logging.MaxRetainedFiles++;
+            store.Save(config, effective);
+
+            var catalog = await client.CallAsync("list_connections", new { }, format: "dual");
+            Assert.True(catalog.GetProperty("restartRequired").GetBoolean());
+            Assert.Equal(effective, catalog.GetProperty("effectiveRevision").GetString());
+            Assert.Equal(store.Read().Revision, catalog.GetProperty("savedRevision").GetString());
+            Assert.Equal(new[] { "connections", "logging" },
+                catalog.GetProperty("restartReasons").EnumerateArray().Select(x => x.GetString()).Order());
+            Assert.Empty(catalog.GetProperty("connections").EnumerateArray());
+            Assert.Empty(catalog.GetProperty("nonReadOnly").EnumerateArray());
+            var invalidList = await client.CallAsync("list_connections", new { connection, database }, "CONFIG_INVALID", "dual");
+            Assert.False(invalidList.TryGetProperty("connectionContext", out _));
+
+            var blocked = await client.CallAsync("test_connection", new { connection, database }, "CONFIG_INVALID", "dual");
+            Assert.Contains("Restart", blocked.GetProperty("message").GetString());
+            Assert.False(blocked.TryGetProperty("connectionContext", out _));
+            await client.CallAsync("reload_connection", new { connection }, "CONFIG_INVALID", "dual");
+        });
+
+    [Fact]
+    public Task StdioEarlyErrorsFollowFormatChangesAndOnlyIdentifyKnownTargets() =>
+        WithServerAsync(async (client, store) =>
+        {
+            foreach (var format in new[] { "structured_only", "dual", "content_json" })
+            {
+                var (config, revision) = store.Read();
+                config.Response.Format = format;
+                store.Save(config, revision);
+
+                var missing = await client.CallAsync("test_connection", new { connection }, "CONFIG_INVALID", format);
+                Assert.False(missing.TryGetProperty("connectionContext", out _));
+                var unknown = await client.CallAsync("test_connection",
+                    new { connection, database = "MissingDb" }, "CONFIG_INVALID", format);
+                Assert.False(unknown.TryGetProperty("connectionContext", out _));
+                foreach (var tool in new[] { "list_connections", "reload_connection", "inspect_report_payload" })
+                {
+                    var invalid = await client.CallAsync(tool, new { connection, database }, "CONFIG_INVALID", format);
+                    Assert.False(invalid.TryGetProperty("connectionContext", out _));
+                }
+
+                // The fixture grants INSERT and CREATE TABLE but no SELECT.
+                var denied = await client.CallAsync("run_readonly_query",
+                    new { connection, database, sql = "SELECT 1" }, "SQL_GUARD_REJECTED", format);
+                var target = denied.GetProperty("connectionContext");
+                Assert.Equal(connection, target.GetProperty("connection").GetString());
+                Assert.Equal(database, target.GetProperty("database").GetString());
+            }
+        });
 
     private static string SampleReport()
     {
@@ -161,15 +231,25 @@ public sealed class V4ProcessTests : IDisposable
             throw new EndOfStreamException($"MCP closed stdout during {method}. {await Errors}");
         }
 
-        public async Task<JsonElement> CallAsync(string name, object arguments, string? expectedError = null)
+        public async Task<JsonElement> CallAsync(string name, object arguments, string? expectedError = null,
+            string format = "content_json")
         {
             var result = await RequestAsync("tools/call", new { name, arguments });
-            var content = Assert.Single(result.GetProperty("content").EnumerateArray());
-            Assert.Equal("text", content.GetProperty("type").GetString());
-            var text = content.GetProperty("text").GetString()!;
             var failed = result.TryGetProperty("isError", out var flag) && flag.GetBoolean();
-            Assert.True(failed == (expectedError != null), $"{name}: {text}");
-            var body = JsonElement.Parse(text);
+            Assert.True(failed == (expectedError != null), $"{name}: {result}");
+            var structured = result.TryGetProperty("structuredContent", out var body);
+            Assert.True(structured == (format != "content_json"), $"{name} expected {format}: {result}");
+            var content = result.GetProperty("content").EnumerateArray();
+            if (format == "structured_only")
+                Assert.Empty(content);
+            else
+            {
+                var block = Assert.Single(content);
+                Assert.Equal("text", block.GetProperty("type").GetString());
+                var text = JsonElement.Parse(block.GetProperty("text").GetString()!);
+                if (format == "dual") Assert.True(JsonElement.DeepEquals(body, text));
+                body = text;
+            }
             if (expectedError != null)
                 Assert.Equal(expectedError, body.GetProperty("errorCode").GetString());
             return body;

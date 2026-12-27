@@ -72,18 +72,18 @@ public sealed partial class SqlMetadataService
     private static readonly string[] ModuleSearchNextActions =
     [
         "Use get_module_definition with keyword/startLine for line-numbered slices.",
-        "Use compare_module_to_file when you already know the local SQL file path.",
-        "Use compare_module_to_repo to auto-discover a matching repository .sql file and compare it with the database module."
+        "Use compare_local_to_db with filePath to compare a known local SQL file.",
+        "Use compare_local_to_db to auto-discover a matching repository .sql file and compare it with the database module."
     ];
     private static readonly string[] ModuleDefinitionNextActions =
     [
-        "Use compare_module_to_file to confirm whether a known local SQL file has been executed to the database.",
-        "Use compare_module_to_repo to auto-discover a matching repository .sql file and compare it with this database module."
+        "Use compare_local_to_db with filePath to check definition equivalence, which does not establish deployment history.",
+        "Use compare_local_to_db to auto-discover a matching repository .sql file and compare it with this database module."
     ];
     private static readonly string[] ModuleCompareNextActions =
     [
         "If the result differs, deploy the local SQL file to the target database or inspect the diff before changing the database.",
-        "If the file path was guessed, use compare_module_to_repo with a narrower root or patterns to confirm the intended source file."
+        "If the file path was guessed, use compare_local_to_db with a narrower root or patterns to confirm the intended source file."
     ];
     private static readonly HashSet<string> RepoCompareSkippedDirectoryNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -279,7 +279,7 @@ public sealed partial class SqlMetadataService
 
             try
             {
-                textSearchValidation = await ValidateTextSearchTargetsAsync(cancellationToken);
+                textSearchValidation = await ValidateTextSearchTargetsAsync(row.hasViewDefinition, cancellationToken);
             }
             catch (SqlMcpException ex)
             {
@@ -772,7 +772,8 @@ public sealed partial class SqlMetadataService
             truncated = hasMore,
             resultInfo = BuildResultInfo(items.Length, effectiveLimit, hasMore, hint, hasMore ? "page" : null),
             nextRequest = hasMore
-                ? new { query.Keyword, query.ObjectTypes, query.ModifiedSince, query.SortBy, limit = effectiveLimit, cursor = nextCursor }
+                ? new { connection = _options.ConnectionName, database = _connectionFactory.CurrentDatabase,
+                    query.Keyword, query.ObjectTypes, query.ModifiedSince, query.SortBy, limit = effectiveLimit, cursor = nextCursor }
                 : null,
             hint
         };
@@ -884,6 +885,7 @@ public sealed partial class SqlMetadataService
     {
         if (sqlErrorNumber == 208)
         {
+            if (_options.Policy?.Has(SqlPermission.ViewDefinition) == false) return [];
             var quotedReference = QuotedReferenceRegex.Match(message);
             if (!quotedReference.Success)
             {
@@ -976,6 +978,8 @@ public sealed partial class SqlMetadataService
         Func<ReferencedDatabaseBatch, Task<List<(string? Database, string Schema, string ObjectName, string ColumnName)>>> lookup,
         CancellationToken cancellationToken)
     {
+        // Null requests an unscoped retry. An empty result suppresses both lookup paths.
+        if (options.Policy?.Has(SqlPermission.ViewDefinition) == false) return [];
         var references = ExtractReferencedObjectNames(sql, lineNumber, out var lineScoped);
         while (true)
         {
@@ -1888,6 +1892,9 @@ public sealed partial class SqlMetadataService
         };
     }
 
+    private static string FindColumnFingerprint(string column, bool exact) =>
+        ComputeSha256Hex($"find_column\n{column}\n{exact}");
+
     public async Task<object> FindColumnAsync(
         string column,
         bool exact,
@@ -1901,7 +1908,7 @@ public sealed partial class SqlMetadataService
         }
 
         var effectiveLimit = _options.Limits.ClampRows(limit);
-        var fingerprint = ComputeSha256Hex($"find_column\n{column}\n{exact}");
+        var fingerprint = FindColumnFingerprint(column, exact);
         var offset = DecodeCursor(cursor, fingerprint);
         var queryLimit = effectiveLimit + 1;
         var sql = $"""
@@ -1977,7 +1984,8 @@ public sealed partial class SqlMetadataService
             truncated = hasMore,
             resultInfo = BuildResultInfo(items.Length, effectiveLimit, hasMore, hint, hasMore ? "page" : null),
             nextRequest = hasMore
-                ? new { column, exact, limit = effectiveLimit, cursor = nextCursor }
+                ? new { connection = _options.ConnectionName, database = _connectionFactory.CurrentDatabase,
+                    column, exact, limit = effectiveLimit, cursor = nextCursor }
                 : null,
             hint
         };
@@ -2273,11 +2281,29 @@ public sealed partial class SqlMetadataService
             truncated = hasMore,
             resultInfo = BuildResultInfo(items.Length, effectiveLimit, hasMore, hint, hasMore ? "page" : null),
             nextRequest = hasMore
-                ? new { keyword, objectTypes, limit = effectiveLimit, cursor = nextCursor }
+                ? new { connection = _options.ConnectionName, database = _connectionFactory.CurrentDatabase,
+                    keyword, objectTypes, limit = effectiveLimit, cursor = nextCursor }
                 : null,
             hint,
             nextActions = ModuleSearchNextActions
         };
+    }
+
+    private static void ValidateModuleSelection(bool outline, string? keyword, string[]? keywords,
+        int? startLine, int? endLine, int? occurrence)
+    {
+        if (outline && (keyword is not null || keywords is not null || startLine.HasValue || endLine.HasValue))
+        {
+            throw new SqlMcpException(ErrorCodes.ConfigInvalid,
+                "outline=true cannot be combined with keyword/keywords/startLine/endLine.");
+        }
+
+        if (occurrence is <= 0)
+            throw V4Config.Invalid("occurrence must be a positive 1-based value.");
+        if (startLine is < 1 || endLine is < 1 || startLine > endLine)
+            throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Invalid module definition line range.",
+                $"startLine={startLine}, endLine={endLine}",
+                "Use 1-based line numbers with startLine less than or equal to endLine.");
     }
 
     public async Task<object> GetModuleDefinitionAsync(
@@ -2297,12 +2323,7 @@ public sealed partial class SqlMetadataService
         CancellationToken cancellationToken,
         bool outline = false)
     {
-        if (outline && (keyword is not null || keywords is not null || startLine.HasValue || endLine.HasValue))
-        {
-            throw new SqlMcpException(ErrorCodes.ConfigInvalid,
-                "outline=true cannot be combined with keyword/keywords/startLine/endLine.");
-        }
-
+        ValidateModuleSelection(outline, keyword, keywords, startLine, endLine, occurrence);
         var module = await GetModuleDefinitionCoreAsync(schema, name, cancellationToken);
         var definition = module.Definition;
         if (outline)
@@ -3131,7 +3152,7 @@ public sealed partial class SqlMetadataService
                     reference.Line,
                     reference.Column,
                     $"{reference.Schema}.{reference.Name}",
-                    "Use resolve_object to find the intended object."));
+                    "Use find_objects with resolve to find the intended object."));
                 objectResults.Add(new TsqlObjectValidation(
                     reference.Schema,
                     reference.Name,
@@ -3593,8 +3614,8 @@ public sealed partial class SqlMetadataService
                 discovery,
                 nextActions = new[]
                 {
-                    "Pass filePath to compare_module_to_file when you know the exact SQL file.",
-                    "Pass root or patterns to compare_module_to_repo to narrow repository file discovery."
+                    "Pass filePath to compare_local_to_db when you know the exact SQL file.",
+                    "Pass root or patterns to compare_local_to_db to narrow repository file discovery."
                 }
             };
         }
@@ -3670,11 +3691,9 @@ public sealed partial class SqlMetadataService
             try
             {
                 var (_, resolvedPlanSchema, resolvedPlanName) = _options.ResolveQualifiedObject(
-                    module.Database,
+                    _connectionFactory.CurrentDatabase,
                     module.Schema,
-                    module.Name,
-                    "dbo",
-                    _connectionFactory.CurrentDatabase);
+                    module.Name);
                 plannedModules.Add(BuildTargetKey(resolvedPlanSchema, resolvedPlanName));
             }
             catch (SqlMcpException)
@@ -3720,11 +3739,9 @@ public sealed partial class SqlMetadataService
             try
             {
                 (moduleDatabase, moduleSchema, moduleName) = _options.ResolveQualifiedObject(
-                    moduleInput.Database,
+                    _connectionFactory.CurrentDatabase,
                     moduleInput.Schema,
-                    moduleInput.Name,
-                    "dbo",
-                    _connectionFactory.CurrentDatabase);
+                    moduleInput.Name);
                 file = GetReadableCompareFile(moduleInput.FilePath);
             }
             catch (SqlMcpException ex)
@@ -3747,8 +3764,6 @@ public sealed partial class SqlMetadataService
                 });
                 continue;
             }
-
-            using var _ = _connectionFactory.UseDatabase(moduleDatabase);
 
             var script = (await SqlFileTextDecoder.ReadSqlFileAsync(file.FullName, cancellationToken, MaxCompareFileBytes)).Text;
             var validationObject = await ValidateTsqlScriptCoreAsync(
@@ -3941,6 +3956,7 @@ public sealed partial class SqlMetadataService
                 "Pass at most 100 combined deployment items.");
         }
 
+        PreflightDeploymentTargets(tables, modules);
         var items = new List<Dictionary<string, object?>>();
         foreach (var table in tables)
         {
@@ -3963,12 +3979,9 @@ public sealed partial class SqlMetadataService
             try
             {
                 (tableDatabase, tableSchema, tableName) = _options.ResolveQualifiedObject(
-                    table.Database,
+                    _connectionFactory.CurrentDatabase,
                     table.Schema,
-                    table.Name,
-                    "dbo",
-                    _connectionFactory.CurrentDatabase);
-                using var _ = _connectionFactory.UseDatabase(tableDatabase);
+                    table.Name);
                 result = await CompareTableToFileAsync(
                     tableSchema,
                     tableName,
@@ -4048,8 +4061,6 @@ public sealed partial class SqlMetadataService
             string patchDatabase = _connectionFactory.CurrentDatabase;
             try
             {
-                patchDatabase = _options.ResolveAllowedDatabase(configPatch.Database, _connectionFactory.CurrentDatabase);
-                using var _ = _connectionFactory.UseDatabase(patchDatabase);
                 result = await VerifyConfigPatchFileAsync(
                     configPatch.FilePath,
                     configPatch.Profile,
@@ -4564,6 +4575,8 @@ public sealed partial class SqlMetadataService
             nextRequest = hasMore
                 ? new
                 {
+                    connection = _options.ConnectionName,
+                    database = _connectionFactory.CurrentDatabase,
                     name,
                     schema,
                     objectTypes,
@@ -4671,6 +4684,8 @@ public sealed partial class SqlMetadataService
             nextRequest = hasMore
                 ? new
                 {
+                    connection = _options.ConnectionName,
+                    database = _connectionFactory.CurrentDatabase,
                     keyword,
                     profile,
                     limit = effectiveLimit,
@@ -5464,7 +5479,8 @@ public sealed partial class SqlMetadataService
             parameters,
             parameterSpecs.Select(ToParameterSummary).ToArray(),
             stopwatch.ElapsedMilliseconds,
-            sourceFile, rowFormat, includeColumnTypes, timeoutSeconds, templateValues, sessionContext);
+            sourceFile, rowFormat, includeColumnTypes, timeoutSeconds, templateValues, sessionContext,
+            _options.ConnectionName, _connectionFactory.CurrentDatabase);
         result = input.WithAdvice(result);
         EnsureQueryResultBudget(result);
         return result;
@@ -5582,7 +5598,7 @@ public sealed partial class SqlMetadataService
             truncationReasons.Count == 0 ? null : string.Join(",", truncationReasons),
             parameterSpecs.Select(ToParameterSummary).ToArray(),
             stopwatch.ElapsedMilliseconds,
-            sourceFile, rowFormat);
+            sourceFile, rowFormat, _options.ConnectionName, _connectionFactory.CurrentDatabase);
         result = input.WithAdvice(result);
         EnsureQueryResultBudget(result);
         return result;
@@ -5612,13 +5628,17 @@ public sealed partial class SqlMetadataService
         bool includeColumnTypes = false,
         int? timeoutSeconds = null,
         IReadOnlyDictionary<string, object?>? templateValues = null,
-        IReadOnlyDictionary<string, object?>? sessionContext = null)
+        IReadOnlyDictionary<string, object?>? sessionContext = null,
+        string? connection = null,
+        string? database = null)
     {
         Dictionary<string, object?>? nextRequest = null;
         if (rowLimitTruncated)
         {
             nextRequest = new()
             {
+                ["connection"] = connection,
+                ["database"] = database,
                 ["sql"] = sourceFile is null ? sql : null,
                 ["sqlFile"] = sourceFile?.Path,
                 ["rowFormat"] = rowFormat,
@@ -5626,8 +5646,7 @@ public sealed partial class SqlMetadataService
                 ["timeoutSeconds"] = timeoutSeconds,
                 ["parameters"] = requestParameters,
                 ["maxRows"] = maxRows,
-                ["cursor"] = nextCursor,
-                ["requiresDeterministicOrder"] = true
+                ["cursor"] = nextCursor
             };
             if (templateValues is { Count: > 0 })
             {
@@ -5651,6 +5670,7 @@ public sealed partial class SqlMetadataService
             cursor,
             nextCursor,
             hasMore = rowLimitTruncated,
+            requiresDeterministicOrder = rowLimitTruncated,
             resultInfo = BuildResultInfo(
                 rows.Count,
                 maxRows,
@@ -5693,19 +5713,22 @@ public sealed partial class SqlMetadataService
         object[] parameterSummaries,
         long elapsedMs,
         SqlSourceFile? sourceFile = null,
-        string rowFormat = "objects")
+        string rowFormat = "objects",
+        string? connection = null,
+        string? database = null)
     {
         var truncated = rowLimitTruncated || textValuesTruncated > 0;
         var hint = rowLimitTruncated
-            ? "Add filters or raise maxRows within the configured cap."
+            ? "Reuse the original batch with filters or raise maxRows within the cap. Temporary state is per execution, so batches have no cursor."
             : textValuesTruncated > 0
                 ? "Use read_lob for complete or chunked LOB values."
                 : null;
         var nextRequest = rowLimitTruncated
             ? new
             {
-                maxRows = Math.Min(maxRowsPerResultSet * 2, maxRowsCap),
-                note = "Add deterministic filtering or raise maxRows; batch cursors are not emitted because temp-table state is per execution."
+                connection,
+                database,
+                maxRows = Math.Min(maxRowsPerResultSet * 2, maxRowsCap)
             }
             : null;
         var isSingleResultSet = resultSetCount == 1;
@@ -8117,7 +8140,7 @@ public sealed partial class SqlMetadataService
             missing.Length == 0
                 ? null
                 : pattern is null
-                    ? "Some requested columns were not found. Use describe_table without columns or find_column to inspect current names."
+                    ? "Some requested columns were not found. Use describe_table without columns or find_objects with column to inspect current names."
                     : "Some requested columns were missing or excluded by columnPattern.",
             pattern);
     }
@@ -9416,12 +9439,12 @@ public sealed partial class SqlMetadataService
         {
             return searchTruncated
                 ? "No matching .sql file was found before the scan cap. Pass a narrower root or patterns."
-                : "No matching .sql file was found. Pass filePath to compare_module_to_file, or pass root/patterns to narrow repository discovery.";
+                : "No matching .sql file was found. Pass filePath to compare_local_to_db, or pass root/patterns to narrow repository discovery.";
         }
 
         if (ambiguous)
         {
-            return "Multiple top-ranked .sql candidates were found. Pass filePath to compare_module_to_file, or narrow root/patterns.";
+            return "Multiple top-ranked .sql candidates were found. Pass filePath to compare_local_to_db, or narrow root/patterns.";
         }
 
         return searchTruncated
@@ -9577,26 +9600,12 @@ public sealed partial class SqlMetadataService
         var effectiveBeforeLines = Math.Clamp(beforeLines ?? effectiveContextLines, 0, MaxModuleContextLines);
         var effectiveAfterLines = Math.Clamp(afterLines ?? effectiveContextLines, 0, MaxModuleContextLines);
         var effectiveMaxMatches = Math.Clamp(maxMatches ?? 100, 1, 1000);
-        if (occurrence is <= 0)
-        {
-            throw new SqlMcpException(
-                ErrorCodes.ConfigInvalid,
-                "occurrence must be a positive 1-based value.");
-        }
+        ValidateModuleSelection(false, keyword, keywords, startLine, endLine, occurrence);
 
         if (hasLineRange)
         {
             var start = startLine ?? 1;
             var end = endLine ?? totalLines;
-            if (start < 1 || end < 1 || start > end)
-            {
-                throw new SqlMcpException(
-                    ErrorCodes.ConfigInvalid,
-                    "Invalid module definition line range.",
-                    $"startLine={startLine}, endLine={endLine}",
-                    "Use 1-based line numbers with startLine less than or equal to endLine.");
-            }
-
             if (start > totalLines)
             {
                 throw new SqlMcpException(
@@ -10910,8 +10919,11 @@ public sealed partial class SqlMetadataService
         return $"{expression} IN ({string.Join(", ", parameterNames)})";
     }
 
-    private async Task<object> ValidateTextSearchTargetsAsync(CancellationToken cancellationToken)
+    internal async Task<object> ValidateTextSearchTargetsAsync(bool hasViewDefinition, CancellationToken cancellationToken)
     {
+        if (!hasViewDefinition || _options.Policy?.Has(SqlPermission.ViewDefinition) == false)
+            return new { skipped = true, checkedTargetCount = 0, reason = "VIEW DEFINITION is required for column validation." };
+
         var enabledTargets = _options.TextSearch.Targets
             .Where(target => target.Enabled)
             .ToArray();

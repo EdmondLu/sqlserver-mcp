@@ -271,7 +271,7 @@ public sealed class QueryStoreTests
         using var reader = table.CreateDataReader();
         Assert.True(reader.Read());
         var item = JsonSerializer.SerializeToElement(
-            SqlMetadataService.ReadQueryStoreSummaryItem(reader, request, "SampleDb"), JsonResponse.Options);
+            SqlMetadataService.ReadQueryStoreSummaryItem(reader, request, "mirror", "SampleDb"), JsonResponse.Options);
         Assert.Equal(objectId, item.GetProperty("objectId").GetInt64());
         Assert.Equal(objectId == 0, item.GetProperty("isAdhoc").GetBoolean());
         Assert.Equal(16, item.GetProperty("totalLogicalWritesPages").GetDouble());
@@ -281,6 +281,7 @@ public sealed class QueryStoreTests
         Assert.Equal(truncated, item.GetProperty("queryTextTruncated").GetBoolean());
         var args = item.GetProperty("nextRequest").GetProperty("arguments");
         Assert.Equal(objectId != 0, args.TryGetProperty("name", out _));
+        Assert.Equal("mirror", args.GetProperty("connection").GetString());
         Assert.Equal("9223372036854775807", args.GetProperty("planId").GetString());
     }
 
@@ -304,10 +305,11 @@ public sealed class QueryStoreTests
     public void NextRequest_PreservesDatabaseAndBigintAndOmitsUnavailableObject(int id, string? schema, string? name, bool named)
     {
         var next = JsonSerializer.SerializeToElement(
-            SqlMetadataService.BuildQueryStorePlanRequest("SampleDb", long.MaxValue, id, schema, name), JsonResponse.Options);
+            SqlMetadataService.BuildQueryStorePlanRequest("mirror", "SampleDb", long.MaxValue, id, schema, name), JsonResponse.Options);
         Assert.Equal("get_query_store_plan", next.GetProperty("tool").GetString());
         var args = next.GetProperty("arguments");
         Assert.Equal("SampleDb", args.GetProperty("database").GetString());
+        Assert.Equal("mirror", args.GetProperty("connection").GetString());
         Assert.Equal("9223372036854775807", args.GetProperty("planId").GetString());
         Assert.Equal(named, args.TryGetProperty("name", out var objectName));
         Assert.Equal(named, args.TryGetProperty("schema", out var objectSchema));

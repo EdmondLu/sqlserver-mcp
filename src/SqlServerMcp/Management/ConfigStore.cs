@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using SqlServerMcp.Configuration;
@@ -10,6 +11,7 @@ internal sealed class ConfigStore(string path)
 {
     public string FilePath { get; } = Path.GetFullPath(path);
     public string VaultPath => FilePath + ".vault";
+    private const UnixFileMode PrivateFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
     internal const int MaxBytes = 4 * 1024 * 1024;
 
     public (V4Config Config, string Revision) Read(bool allowMissing = false)
@@ -49,13 +51,33 @@ internal sealed class ConfigStore(string path)
         {
             var directory = Path.GetDirectoryName(FilePath)!;
             if (OperatingSystem.IsWindows()) Directory.CreateDirectory(directory);
-            else Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            using var gate = new FileStream(FilePath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            else Directory.CreateDirectory(directory, PrivateFile | UnixFileMode.UserExecute);
+            using var gate = AcquireLock();
             action();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             throw V4Config.Invalid("Configuration is busy or not writable. Refresh and retry.");
+        }
+    }
+
+    private FileStream AcquireLock()
+    {
+        var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None };
+        if (!OperatingSystem.IsWindows()) options.UnixCreateMode = PrivateFile;
+        var started = Stopwatch.GetTimestamp();
+        while (true)
+        {
+            try
+            {
+                return new FileStream(FilePath + ".lock", options);
+            }
+            // Retry only lock acquisition on sharing violations (Windows, macOS, Linux).
+            catch (IOException ex) when ((ex.HResult & 0xffff) is 32 or 35 or 11 &&
+                Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(1))
+            {
+                Thread.Sleep(20);
+            }
         }
     }
 
@@ -70,7 +92,7 @@ internal sealed class ConfigStore(string path)
                 throw V4Config.Invalid("Configuration changed since it was opened. Refresh before saving.");
             var temporary = FilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
-            if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            if (!OperatingSystem.IsWindows()) options.UnixCreateMode = PrivateFile;
             try
             {
                 using (var output = new FileStream(temporary, options))

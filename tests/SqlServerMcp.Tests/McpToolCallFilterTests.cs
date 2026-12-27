@@ -225,20 +225,44 @@ public sealed class McpToolCallFilterTests
             var result = await handler(CreateContext(provider, tools[tool], tool, """
                 {"requests":[
                     {"operation":"describe_table","name":"t","mode":"compact","columnPattern":"sql","includeTriggers":true},
-                    {"operation":"get_module_definition","name":"p","outline":true,"keyword":"test"}
+                    {"operation":"get_module_definition","name":"p","outline":true}
                 ]}
                 """), CancellationToken.None);
             Assert.False(result.IsError);
             using var json = ParseContent(result);
             var items = json.RootElement.GetProperty("items");
             Assert.Equal(ErrorCodes.CredentialNotFound, items[0].GetProperty("error").GetProperty("errorCode").GetString());
-            Assert.Equal(ErrorCodes.ConfigInvalid, items[1].GetProperty("error").GetProperty("errorCode").GetString());
+            Assert.Equal(ErrorCodes.CredentialNotFound, items[1].GetProperty("error").GetProperty("errorCode").GetString());
 
             var rejected = await handler(CreateContext(provider, tools[tool], tool,
                 """{"requests":[{"operation":"describe_table","tableName":"t"}]}"""), CancellationToken.None);
             Assert.True(rejected.IsError);
             using var error = ParseContent(rejected);
             Assert.Contains("'requests[0].tableName' (did you mean 'name'?)", error.RootElement.GetProperty("detail").GetString());
+        }
+    }
+
+    [Fact]
+    public async Task Filter_BatchRejectsConflictingOptionsBeforeExecutingAnyItem()
+    {
+        var (provider, tools) = BuildServerServices();
+        using (provider)
+        {
+            const string tool = "batch_metadata";
+            var handler = McpToolCallFilter.Apply((ctx, ct) => tools[tool].InvokeAsync(ctx, ct));
+            var result = await handler(CreateContext(provider, tools[tool], tool, """
+                {"requests":[
+                    {"operation":"describe_table","name":"t"},
+                    {"operation":"get_module_definition","name":"p","outline":true,"keyword":"test"}
+                ]}
+                """), CancellationToken.None);
+            Assert.True(result.IsError);
+            using var response = ParseContent(result);
+            var error = response.RootElement;
+            Assert.Equal(ErrorCodes.ConfigInvalid, error.GetProperty("errorCode").GetString());
+            Assert.Equal("preflight", error.GetProperty("errorDetails").GetProperty("stage").GetString());
+            Assert.Equal(1, error.GetProperty("errorDetails").GetProperty("index").GetInt32());
+            Assert.False(error.TryGetProperty("items", out _));
         }
     }
 

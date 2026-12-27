@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Management;
@@ -55,11 +56,12 @@ public sealed class LocalManagementCommandTests
         }, cancellation);
 
     [Fact]
-    public async Task ListAndRemoveUseOnlyIdsAndHonorConfigInEitherPosition()
+    public async Task ListAndRemoveUseOnlyIdsAndHonorConfigInAnyPosition()
     {
         Assert.Equal(0, await RunAsync(["cred", "--config", "sample.json", "list"]));
         Assert.Equal("sample" + Environment.NewLine, _output.ToString());
-        Assert.Equal(1, _stub.Reads);
+        Assert.Equal(0, await RunAsync(["--config", "sample.json", "cred", "list"]));
+        Assert.Equal(2, _stub.Reads);
         Assert.Equal(0, await RunAsync(["cred", "remove", "sample", "--config", "sample.json"]));
         Assert.Equal("sample", _stub.Removed);
         Assert.Equal(0, _prompts);
@@ -110,6 +112,56 @@ public sealed class LocalManagementCommandTests
         Assert.Null(_stub.Removed);
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("sample\n.json")]
+    [InlineData("--config")]
+    public async Task InvalidPathsFailBeforeOpeningConfigurationOrPrompting(string path)
+    {
+        Assert.Throws<SqlMcpException>(() => CommandLineOptions.GetConfigPath(["--config", path]));
+        Assert.Equal(2, await RunAsync(["cred", "set", "example", "--config", path]));
+        Assert.Equal(0, _serviceCreations);
+        Assert.Equal(0, _prompts);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ProcessReadsTheSelectedFileAndReportsCorruptionWithoutEchoingInput(bool prefix)
+    {
+        var directory = Directory.CreateTempSubdirectory("local-command-");
+        try
+        {
+            const string file = "sample config.json";
+            const string content = "{\"private-field\":";
+            var path = Path.Combine(directory.FullName, file);
+            File.WriteAllText(path, content);
+            var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
+            {
+                WorkingDirectory = directory.FullName, UseShellExecute = false,
+                RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                ArgumentList = { typeof(V4Config).Assembly.Location }
+            };
+            string[] args = prefix ? ["--config", file, "cred", "list"] : ["cred", "list", "--config", file];
+            foreach (var arg in args) start.ArgumentList.Add(arg);
+            using var process = Process.Start(start)!;
+            process.StandardInput.Close();
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(1, process.ExitCode);
+            Assert.Empty(await process.StandardOutput.ReadToEndAsync());
+            var error = await process.StandardError.ReadToEndAsync();
+            Assert.Contains("Invalid v4 JSON", error);
+            Assert.DoesNotContain("private-field", error);
+            Assert.Equal(content, File.ReadAllText(path));
+            Assert.Single(directory.EnumerateFileSystemInfos());
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
     [Fact]
     public async Task HelpDoesNotRequireConfigurationOrCredentialStorage()
     {
@@ -138,6 +190,22 @@ public sealed class LocalManagementCommandTests
     }
 
     [Fact]
+    public async Task OnlyKnownVaultRecoveryHintsArePrinted()
+    {
+        const string hint = "Unlock the local credential store or restore access to the original key.";
+        foreach (var advice in new[] { hint, "private hint" })
+        {
+            Assert.Equal(1, await RunAsync(["cred", "list"], _stub.Actions with
+            {
+                GetState = () => throw new SqlMcpException(ErrorCodes.CredentialReadFailed,
+                    "The vault key is missing or unavailable.", "private detail", advice)
+            }));
+        }
+        Assert.Contains(hint, _error.ToString());
+        Assert.DoesNotContain("private", _error.ToString());
+    }
+
+    [Fact]
     public void HiddenInputHandlesEditingAndCancellationWithoutTrimming()
     {
         static ConsoleKeyInfo Key(char c) => new(c, c switch
@@ -150,6 +218,7 @@ public sealed class LocalManagementCommandTests
         var keys = new Queue<char>("\b 例😀\bX\b字 \r");
         Assert.Equal(" 例字 ", LocalCommands.ReadHidden(() => Key(keys.Dequeue()), default));
         Assert.Throws<OperationCanceledException>(() => LocalCommands.ReadHidden(() => Key('\u001b'), default));
+        Assert.Throws<OperationCanceledException>(() => LocalCommands.ReadHidden(() => Key('\u0003'), default));
         Assert.Throws<SqlMcpException>(() => LocalCommands.ReadHidden(() => Key('a'), default));
     }
 }

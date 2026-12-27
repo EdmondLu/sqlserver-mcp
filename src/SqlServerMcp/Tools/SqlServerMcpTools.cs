@@ -11,7 +11,7 @@ public static class SqlServerMcpTools
     private const string TemplateHelp = "Raw SQL fragments for numeric (0 or {0}) or case-sensitive named keys (include the colon, e.g. :PageIndex). Named keys skip literals, quoted identifiers and comments. Final SQL is guarded. Use parameters for data where supported.";
     private const string SessionHelp = "Set SESSION_CONTEXT for this call only, e.g. { \"curr.company.pt_id\": 1 }. Up to 20 keys (1-128 chars). Values: null, string (up to 4000 chars), number or boolean.";
 
-    [McpServerTool(ReadOnly = true), Description("Compare deployed SQL module definitions across databases or servers using database and otherDatabase, without local files. Returns hashes, token/text matches and bounded original line diffs. Can ignore only the declared module name, preserving every body reference and literal. Does not prove behavioral equivalence or deployment history.")]
+    [McpServerTool(ReadOnly = true), Description("Compare deployed SQL module definitions across databases or servers using connection/database and otherConnection/otherDatabase, without local files. Returns hashes, token/text matches and bounded original line diffs. Can ignore only the declared module name, preserving every body reference and literal. Does not prove behavioral equivalence or deployment history.")]
     public static Task<CallToolResult> CompareModules(
         SqlServerToolService service,
         [Description("Left module name.")] string name,
@@ -155,7 +155,7 @@ public static class SqlServerMcpTools
         [Description("Column name or search text.")] string column,
         [Description("When true, match the exact column name; otherwise use LIKE.")] bool exact = true,
         [Description("Maximum rows to return.")] int? limit = null,
-        [Description("Opaque pagination cursor returned by a previous find_column call.")] string? cursor = null,
+        [Description("Opaque pagination cursor returned by a previous find_objects column search.")] string? cursor = null,
         [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
@@ -209,7 +209,7 @@ public static class SqlServerMcpTools
         return service.GetForeignKeysAsync(schema, name, cancellationToken, database);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Search SQL module definitions by keyword and return snippets. Use get_module_definition with keyword/startLine for deeper inspection, or compare_module_to_file/compare_module_to_repo to confirm whether a local SQL file matches the database object.")]
+    [McpServerTool(ReadOnly = true), Description("Search SQL module definitions by keyword and return snippets. Use get_module_definition with keyword/startLine for deeper inspection, or compare_local_to_db to confirm whether a local SQL file matches the database object.")]
     public static Task<CallToolResult> SearchSqlModules(
         SqlServerToolService service,
         [Description("Keyword text to search in sys.sql_modules.definition.")] string keyword,
@@ -273,7 +273,7 @@ public static class SqlServerMcpTools
         return service.ValidateTsqlScriptAsync(script, sourceName, detailLevel, cancellationToken, database);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Read and statically validate one local .sql file without execution or writes. Defaults to summary output. For multiple module files prefer compare_modules_to_files; for mixed tables/modules/config patches prefer verify_deployment_set. Legacy readyToDeploy remains static-only; use deploymentReady or validate_deployment for a target-aware safety decision.")]
+    [McpServerTool(ReadOnly = true), Description("Read and statically validate one local .sql file without execution or writes. Defaults to summary output. For multiple modules or mixed deployment sets prefer verify_deployment_set. Legacy readyToDeploy remains static-only; use deploymentReady or validate_tsql with targetCheck for a target-aware safety decision.")]
     public static Task<CallToolResult> ValidateTsqlFile(
         SqlServerToolService service,
         [Description("Absolute local .sql file path.")] string filePath,
@@ -328,7 +328,7 @@ public static class SqlServerMcpTools
             database);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Compare one SQL Server module definition with a known local .sql file path. Use compare_modules_to_files for multiple modules. Reports current definition equivalence and local-vs-target differences; matching text does not prove execution history.")]
+    [McpServerTool(ReadOnly = true), Description("Compare one SQL Server module definition with a known local .sql file path. Use verify_deployment_set for multiple modules. Reports current definition equivalence and local-vs-target differences; matching text does not prove execution history.")]
     public static Task<CallToolResult> CompareModuleToFile(
         SqlServerToolService service,
         [Description("Module name (optionally schema-qualified, e.g. dbo.ProcName).")] string name,
@@ -407,7 +407,7 @@ public static class SqlServerMcpTools
             database);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Verify tables, SQL modules, and allow-listed configuration patch files as one deployment set. Returns deployed, not_deployed, partially_deployed, or definition_mismatch and defaults to differences only.")]
+    [McpServerTool(ReadOnly = true), Description("Verify tables, SQL modules, and allow-listed configuration patch files on one top-level connection and database. Split deployment sets by target. Returns deployed, not_deployed, partially_deployed, or definition_mismatch and defaults to differences only.")]
     public static Task<CallToolResult> VerifyDeploymentSet(
         SqlServerToolService service,
         [Description("Optional tables, each with name, absolute CREATE TABLE script filePath, and optional schema (defaults to dbo).")] DeploymentTableInput[]? tables = null,
@@ -780,7 +780,7 @@ public static class SqlServerMcpTools
         return service.ExplainQueryPlanSummaryAsync(sql, cancellationToken, database, sqlFile, timeoutSeconds, templateValues, sessionContext);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Run independent metadata lookups in parallel with per-request parameters. Supported operations: resolve_object, describe_table, get_indexes, find_column, get_module_definition, compare_module_to_file, compare_table_to_file, and verify_config_patch_file.")]
+    [McpServerTool(ReadOnly = true), Description("Validate all requests before parallel lookup on one top-level connection and database. Split batches by target. Supported operations: resolve_object, describe_table, get_indexes, find_column, get_module_definition, compare_module_to_file, compare_table_to_file, and verify_config_patch_file.")]
     public static Task<CallToolResult> BatchMetadata(
         SqlServerToolService service,
         [Description("Independent metadata requests; each item returns its own success or error result.")] MetadataBatchRequest[] requests,
@@ -803,17 +803,15 @@ public static class SqlServerMcpTools
 public sealed record DeploymentModuleInput(
     string Name,
     string FilePath,
-    string Schema = "dbo",
-    string? Database = null);
+    string Schema = "dbo");
 
 public sealed record DeploymentTableInput(
     string Name,
     string FilePath,
     string Schema = "dbo",
-    bool IncludeDescriptions = false,
-    string? Database = null);
+    bool IncludeDescriptions = false);
 
-public sealed record DeploymentConfigPatchInput(string FilePath, string? Profile = null, string? Database = null);
+public sealed record DeploymentConfigPatchInput(string FilePath, string? Profile = null);
 
 public sealed record GuardedReportPatchTarget(
     string Schema,

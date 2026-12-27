@@ -34,7 +34,7 @@ internal sealed class LocalWebApi(LocalManagementActions service, LocalSession s
                 BadHttpRequestException { StatusCode: 413 } => (413, "请求内容过大。"),
                 BadHttpRequestException { StatusCode: 415 } => (415, "请使用 UTF-8 编码的 application/json。"),
                 BadHttpRequestException or JsonException => (400, "请求格式或字段无效。"),
-                SqlMcpException safe => (400, safe.Message),
+                SqlMcpException errorResponse => (400, ManagementError.Message(errorResponse)),
                 _ => (500, "本机管理操作失败。")
             };
             await ErrorAsync(context, status, error);

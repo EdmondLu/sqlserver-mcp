@@ -23,7 +23,8 @@ internal sealed class SqlBackend
 // Scoped by the MCP SDK. Fail closed if a call ever bypasses the routing filter.
 internal sealed class SqlRequestRoute
 {
-    internal ConnectionRegistry? Registry { get; set; }
+    internal RuntimeCatalog.RequestLease? Lease { get; set; }
+    internal ConnectionRegistry? Registry => Lease?.Registry;
     private SqlServerToolService? _service;
     public SqlServerToolService Service => _service ?? throw new InvalidOperationException("Missing SQL request route.");
 

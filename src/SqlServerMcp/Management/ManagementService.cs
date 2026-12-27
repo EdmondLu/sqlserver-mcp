@@ -26,7 +26,7 @@ public sealed class ManagementService
     {
         var (config, revision) = _store.Read(allowMissing: true);
         return new(config, PermissionProfile.Builtins(), _vault.ListIds(), revision,
-            "保存后，MCP 在下次请求时读取新策略和凭据。已有任务沿用原版本。连接名、工具组或日志设置变更需重启 MCP 并刷新工具列表。可用 list_connections 核对生效版本。");
+            "策略与凭据支持下次请求生效。连接名、工具组或日志设置变更需重启 MCP 并刷新工具列表。保存后可用 list_connections 核对生效版本。");
     }
 
     public void SaveConfig(V4Config config, string revision) => _store.Save(config, revision);

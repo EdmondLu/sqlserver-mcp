@@ -68,13 +68,28 @@ internal sealed class ConnectionRegistry
     public CallToolResult OfflineResult(object result) =>
         JsonResponse.SuccessResult("catalog", result, Offline.Options, null, 0);
 
-    public object Summary()
+    internal SqlServerMcpOptions ResponseOptionsFor(IDictionary<string, JsonElement>? arguments)
     {
+        if (arguments != null && arguments.TryGetValue("connection", out var connection) &&
+            arguments.TryGetValue("database", out var database) &&
+            connection.ValueKind == JsonValueKind.String && database.ValueKind == JsonValueKind.String &&
+            _targets.TryGetValue((connection.GetString()!, database.GetString()!), out var backend))
+            return backend.Options;
+        return Offline.Options;
+    }
+
+    public object Summary(string? savedRevision = null, string[]? restartReasons = null)
+    {
+        var restartRequired = restartReasons is { Length: > 0 };
         var targets = _targets.Values.Select(x => x.Options);
         return new
         {
             revision = Revision,
-            connections = Names.Select(name => new
+            effectiveRevision = Revision,
+            savedRevision = savedRevision ?? Revision,
+            restartRequired,
+            restartReasons = restartReasons ?? [],
+            connections = (restartRequired ? Array.Empty<string>() : Names).Select(name => new
             {
                 connection = name,
                 Config.Connections[name].Description,
@@ -91,7 +106,7 @@ internal sealed class ConnectionRegistry
                     x.Policy.IndirectWriteRisk
                 })
             }),
-            nonReadOnly = WritableTargets(),
+            nonReadOnly = restartRequired ? [] : WritableTargets(),
             toolGroups = Config.ToolGroups
         };
     }
@@ -174,7 +189,8 @@ internal sealed class ConnectionRegistry
         if (!policy.Has(required)) throw Denied($"Tool '{tool}' requires {required}.");
         if (tool == "run_readonly_batch" && !policy.AllowTempBatch) throw Denied("Diagnostic batches are disabled.");
         if (V4Tools.IsLowCode(tool) ||
-            (tool == "verify_deployment_set" && args!.ContainsKey("configPatches")))
+            (tool == "verify_deployment_set" && args!.TryGetValue("configPatches", out var patches)
+                && (patches.ValueKind != JsonValueKind.Array || patches.GetArrayLength() != 0)))
             RequireLowCode(policy);
         if (tool == "compare_modules")
         {
@@ -201,49 +217,104 @@ internal sealed class RuntimeCatalog
     private readonly ConfigStore _store;
     private readonly IWindowsCredentialReader _reader;
     private readonly object _gate = new();
-    private ConnectionRegistry _active;
-    private (DateTime Modified, DateTime Created, long Length) _vaultStamp;
-    private readonly string _startup;
+    private readonly VaultFile _vault;
+    private Generation _active;
+    private string? _vaultRevision;
+
+    private sealed class Generation(ConnectionRegistry registry)
+    {
+        public ConnectionRegistry Registry { get; } = registry;
+        public int Users;
+    }
+
+    // A request keeps its generation alive through its last SQL call. Only the
+    // last release clears a retired pool, outside the catalog lock.
+    internal sealed class RequestLease(ConnectionRegistry registry, string savedRevision, string[] restartReasons,
+        Action release) : IDisposable
+    {
+        private Action? _release = release;
+        public ConnectionRegistry Registry { get; } = registry;
+        public object Summary() => Registry.Summary(savedRevision, restartReasons);
+        public void Dispose() => Interlocked.Exchange(ref _release, null)?.Invoke();
+    }
+
     public RuntimeCatalog(ConfigStore store, IWindowsCredentialReader? reader = null)
     {
         _store = store;
         _reader = reader ?? new CredentialVault(store.VaultPath);
-        _vaultStamp = VaultStamp();
+        _vault = new VaultFile(store.VaultPath);
+        _vaultRevision = _vault.Revision();
         var (config, revision) = store.Read();
-        _active = new ConnectionRegistry(config, store.FilePath, _reader) { Revision = revision };
-        _startup = StartupKey(_active.Config);
+        _active = NewGeneration(config, revision);
     }
 
-    private static string StartupKey(V4Config config) => JsonSerializer.Serialize(new
-    {
-        Names = config.Connections.Keys.Order(StringComparer.Ordinal),
-        Groups = config.ToolGroups.Order(StringComparer.Ordinal),
-        config.Logging
-    });
+    private Generation NewGeneration(V4Config config, string revision) =>
+        new(new ConnectionRegistry(config, _store.FilePath, _reader) { Revision = revision });
 
-    private (DateTime, DateTime, long) VaultStamp()
+    private static string[] RestartReasons(V4Config active, V4Config saved)
     {
-        var vault = new FileInfo(_store.VaultPath);
-        return (vault.LastWriteTimeUtc, vault.CreationTimeUtc, vault.Exists ? vault.Length : -1);
+        var changes = new List<string>();
+        if (!active.Connections.Keys.ToHashSet(StringComparer.Ordinal).SetEquals(saved.Connections.Keys))
+            changes.Add("connections");
+        if (!active.ToolGroups.ToHashSet(StringComparer.Ordinal).SetEquals(saved.ToolGroups))
+            changes.Add("toolGroups");
+        if (JsonSerializer.Serialize(active.Logging) != JsonSerializer.Serialize(saved.Logging))
+            changes.Add("logging");
+        return changes.ToArray();
     }
 
+    public ConnectionRegistry Current => Volatile.Read(ref _active).Registry;
+
+    // Only used to construct the startup catalog and by tests. Tool invocation uses Acquire.
     public ConnectionRegistry Snapshot()
     {
+        using var lease = Acquire();
+        return lease.Registry;
+    }
+
+    public RequestLease Acquire(bool discovery = false)
+    {
+        ConnectionRegistry? retire = null;
+        RequestLease lease;
         lock (_gate)
         {
             var bytes = _store.ReadBytes()!;
             var revision = ConfigStore.Revision(bytes);
-            var stamp = VaultStamp();
-            if (revision == _active.Revision && stamp == _vaultStamp) return _active;
-            var config = V4Config.Parse(bytes);
-            if (StartupKey(config) != _startup)
-                throw V4Config.Invalid("Connection names, tools or logging changed. Restart MCP and refresh the tool catalog.");
-            var updated = new ConnectionRegistry(config, _store.FilePath, _reader) { Revision = revision };
-            _active.Retire();
-            _active = updated;
-            _vaultStamp = stamp;
-            Log.Information("Applied configuration. Non-read-only targets: {@Targets}", _active.WritableTargets());
-            return _active;
+            var vaultRevision = _vault.Revision();
+            string[] reasons = [];
+            if (revision != _active.Registry.Revision || vaultRevision is null || vaultRevision != _vaultRevision)
+            {
+                var config = V4Config.Parse(bytes);
+                reasons = RestartReasons(_active.Registry.Config, config);
+                if (reasons.Length > 0)
+                {
+                    if (!discovery)
+                        throw V4Config.Invalid("Connection names, tools or logging changed. Restart MCP and refresh the tool catalog.");
+                }
+                else
+                {
+                    var prior = _active;
+                    Volatile.Write(ref _active, NewGeneration(config, revision));
+                    _vaultRevision = vaultRevision;
+                    if (prior.Users == 0) retire = prior.Registry;
+                    Log.Information("Applied configuration. Non-read-only targets: {@Targets}", _active.Registry.WritableTargets());
+                }
+            }
+
+            var generation = _active;
+            generation.Users++;
+            lease = new RequestLease(generation.Registry, revision, reasons, () => Release(generation));
         }
+        retire?.Retire();
+        return lease;
+    }
+
+    private void Release(Generation generation)
+    {
+        lock (_gate)
+        {
+            if (--generation.Users != 0 || ReferenceEquals(_active, generation)) return;
+        }
+        generation.Registry.Retire();
     }
 }

@@ -285,6 +285,14 @@ public sealed class LocalManagementWebTests
         var result = await SendAsync("/api/credentials", Credentials, api: Failing(safe));
         CheckError(400, result);
         Assert.Equal("safe message", Json(result).GetProperty("error").GetString());
+        const string hint = "Check the vault and its original key before restoring from a trusted backup.";
+        var damaged = new SqlMcpException(ErrorCodes.CredentialReadFailed,
+            "The credential vault is damaged, unsupported or could not be authenticated.", "synthetic-value", hint);
+        var recovery = await SendAsync("/api/credentials", Credentials, api: Failing(damaged));
+        CheckError(400, recovery);
+        Assert.Contains(hint, Json(recovery).GetProperty("error").GetString());
+        Assert.DoesNotContain("synthetic-value", Body(recovery));
+
         var failure = new InvalidOperationException("synthetic-value");
         var failed = await SendAsync("/api/credentials", Credentials, api: Failing(failure));
         CheckError(500, failed);

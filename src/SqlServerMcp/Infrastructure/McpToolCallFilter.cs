@@ -30,55 +30,77 @@ public static class McpToolCallFilter
 
             var stopwatch = Stopwatch.StartNew();
             var router = context.Services?.GetService<RuntimeCatalog>();
-            var options = context.Services?.GetService<SqlServerMcpOptions>();
+            var options = router?.Current.Offline.Options ?? context.Services?.GetService<SqlServerMcpOptions>();
             var connectionFactory = context.Services?.GetService<SqlConnectionFactory>();
             var logger = context.Services?.GetService<ILogger>();
             var toolName = context.Params?.Name ?? tool.ProtocolTool.Name;
             var arguments = context.Params?.Arguments;
 
-            var validation = ValidateAndSanitizeArguments(toolName, tool.ProtocolTool.InputSchema, arguments);
-            if (validation.Failure is not null)
-            {
-                stopwatch.Stop();
-                LogFilterError(logger, toolName, validation.Failure.ErrorCode, validation.Failure.Message);
-                return CreateErrorResult(
-                    toolName,
-                    validation.Failure.ErrorCode,
-                    validation.Failure.Message,
-                    validation.Failure.Detail,
-                    validation.Failure.Hint,
-                    validation.Failure.ErrorDetails,
-                    options,
-                    connectionFactory,
-                    arguments,
-                    stopwatch.ElapsedMilliseconds);
-            }
-
-            if (validation.SanitizedArguments is not null && context.Params is not null)
-            {
-                context.Params.Arguments = validation.SanitizedArguments;
-            }
-
             try
             {
-                if (router is not null)
+                using var lease = router?.Acquire(discovery: toolName == "list_connections");
+                if (lease != null)
+                {
+                    // Invalid arguments cannot give an offline tool a database context.
+                    var hasTarget = tool.ProtocolTool.InputSchema.TryGetProperty("properties", out var fields)
+                        && fields.TryGetProperty("database", out _) && fields.TryGetProperty("connection", out _);
+                    options = lease.Registry.ResponseOptionsFor(hasTarget ? arguments : null);
+                }
+
+                var validation = ValidateAndSanitizeArguments(toolName, tool.ProtocolTool.InputSchema, arguments);
+                if (validation.Failure is not null)
+                {
+                    stopwatch.Stop();
+                    LogFilterError(logger, toolName, validation.Failure.ErrorCode, validation.Failure.Message);
+                    return CreateErrorResult(
+                        toolName,
+                        validation.Failure.ErrorCode,
+                        validation.Failure.Message,
+                        validation.Failure.Detail,
+                        validation.Failure.Hint,
+                        validation.Failure.ErrorDetails,
+                        options,
+                        connectionFactory,
+                        arguments,
+                        stopwatch.ElapsedMilliseconds);
+                }
+
+                if (validation.SanitizedArguments is not null && context.Params is not null)
+                {
+                    context.Params.Arguments = validation.SanitizedArguments;
+                }
+
+                if (lease is not null)
                 {
                     if (toolName != tool.ProtocolTool.Name)
                         throw V4Config.Invalid("The selected tool and requested operation differ.");
-                    var snapshot = router.Snapshot();
+                    var snapshot = lease.Registry;
                     var inputs = context.Params?.Arguments;
                     var (target, comparison) = snapshot.Authorize(toolName, inputs);
                     options = target.Options;
                     connectionFactory = target.Connections;
                     var services = context.Services!;
                     var route = services.GetRequiredService<SqlRequestRoute>();
-                    route.Registry = snapshot;
+                    route.Lease = lease;
                     route.Bind(target, comparison, services.GetRequiredService<ILogger>()
                         .ForContext("connection", options.ConnectionName));
-                    var result = await next(context, cancellationToken);
-                    if (result.IsError != true && (toolName is "deploy_tsql_script" or "execute_procedure"))
-                        snapshot.InvalidateMetadata(target);
-                    return result;
+                    try
+                    {
+                        return await next(context, cancellationToken);
+                    }
+                    finally
+                    {
+                        // A procedure can commit before throwing. A deployment can
+                        // commit before post-deployment verification fails.
+                        if (toolName == "execute_procedure" ||
+                            (toolName == "deploy_tsql_script" && inputs!.TryGetValue("dryRun", out var preview)
+                                && preview.ValueKind == JsonValueKind.False))
+                        {
+                            snapshot.InvalidateMetadata(target);
+                            var current = router!.Current;
+                            if (!ReferenceEquals(current, snapshot)) current.InvalidateMetadata(target);
+                        }
+                    }
                 }
 
                 return await next(context, cancellationToken);
@@ -673,9 +695,7 @@ public static class McpToolCallFilter
     {
         var effectiveOptions = options ?? new SqlServerMcpOptions
         {
-            Server = "unknown",
-            Database = "unknown",
-            CredentialTarget = "unknown"
+            Server = "", Database = "", CredentialTarget = "", IsOffline = true
         };
 
         string? database = null;

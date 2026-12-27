@@ -47,7 +47,7 @@ public sealed partial class SqlMetadataService
             [.. QueryStoreWindowParameters(request, state.ObjectId),
              new("@snippetLen", SqlDbType.Int) { Value = request.SnippetLength },
              new("@take", SqlDbType.Int) { Value = request.Limit + 1 }],
-            reader => ReadQueryStoreSummaryItem(reader, request, database), cancellationToken);
+            reader => ReadQueryStoreSummaryItem(reader, request, _options.ConnectionName, database), cancellationToken);
 
         var waitStats = waitSql is not null
             ? await QueryStoreQueryAsync(waitSql,
@@ -92,7 +92,7 @@ public sealed partial class SqlMetadataService
         return result;
     }
 
-    internal static object ReadQueryStoreSummaryItem(DbDataReader reader, QueryStoreRequest request, string database)
+    internal static object ReadQueryStoreSummaryItem(DbDataReader reader, QueryStoreRequest request, string connection, string database)
     {
         var objectId = reader.GetInt64("object_id");
         var objectName = reader.IsDBNull("object_name") ? null : reader.GetString("object_name");
@@ -128,15 +128,16 @@ public sealed partial class SqlMetadataService
             queryTextSnippet = snippet,
             // LEFT can count surrogate pairs as one character. Compare actual UTF-16 byte lengths.
             queryTextTruncated = snippet is not null && reader.GetInt64("query_text_bytes") > 2L * snippet.Length,
-            nextRequest = BuildQueryStorePlanRequest(database, reader.GetInt64(1), objectId,
+            nextRequest = BuildQueryStorePlanRequest(connection, database, reader.GetInt64(1), objectId,
                 request.Schema ?? schema, request.Name ?? objectName)
         };
     }
 
-    internal static object BuildQueryStorePlanRequest(string database, long planId, long objectId, string? schema, string? name)
+    internal static object BuildQueryStorePlanRequest(string connection, string database, long planId, long objectId, string? schema, string? name)
     {
         var arguments = new Dictionary<string, string>
         {
+            ["connection"] = connection,
             ["database"] = database,
             ["planId"] = planId.ToString(CultureInfo.InvariantCulture)
         };

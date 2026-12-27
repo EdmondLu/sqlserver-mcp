@@ -127,12 +127,12 @@ public sealed class AuditGapRegressionTests
     {
         var module = new DeploymentModuleInput("P_Sample", "procs/P_Sample.sql");
         Assert.Equal("dbo", module.Schema);
-        Assert.Null(module.Database);
+        Assert.False(JsonSerializer.SerializeToElement(module, JsonResponse.Options).TryGetProperty("database", out _));
 
         var table = new DeploymentTableInput("Orders", "tables/Orders.sql");
         Assert.Equal("dbo", table.Schema);
         Assert.False(table.IncludeDescriptions);
-        Assert.Null(table.Database);
+        Assert.False(JsonSerializer.SerializeToElement(table, JsonResponse.Options).TryGetProperty("database", out _));
 
         var deserializedModule = JsonSerializer.Deserialize<DeploymentModuleInput>(
             """{"name":"P_Sample","filePath":"procs/P_Sample.sql"}""",

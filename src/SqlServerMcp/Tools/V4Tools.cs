@@ -84,8 +84,8 @@ internal static class V4Tools
         return tool;
     }
 
-    [McpServerTool(ReadOnly = true), Description("List logical connections, database profiles, operations and enabled extensions without opening a database.")]
-    public static CallToolResult ListConnections(SqlRequestRoute route) => route.Registry!.OfflineResult(route.Registry.Summary());
+    [McpServerTool(ReadOnly = true), Description("List active connections, database profiles, operations and extensions without opening a database. If restartRequired is true, check restartReasons and restart MCP before using other tools.")]
+    public static CallToolResult ListConnections(SqlRequestRoute route) => route.Registry!.OfflineResult(route.Lease!.Summary());
 
     [McpServerTool(ReadOnly = false, Destructive = false), Description("Invalidate cached credentials, connection pools and metadata. Also refreshes connections sharing credentials.")]
     public static CallToolResult ReloadConnection(SqlRequestRoute route, string connection) =>
@@ -119,20 +119,18 @@ internal static class V4Tools
             : SqlServerMcpTools.GetModuleDefinition(service, name, schema, keyword, keywords, startLine, endLine, contextLines,
                 beforeLines, afterLines, maxMatches, occurrence, collapseOverlaps, includeLineNumbers, database, cancellationToken, outline);
 
-    [McpServerTool(ReadOnly = true), Description("Trace dependencies. direction: callers (incoming), callees (outgoing) or both. Use maxDepth for a confirmed dependency graph. For both directions add includeTextMatches to scan source text.")]
+    [McpServerTool(ReadOnly = true), Description("Use outgoing or both for catalog dependencies of tables and modules. With both, includeTextMatches scans incoming references. Use callers (incoming) for caller analysis, callees for module call sites, or maxDepth for a confirmed graph.")]
     public static Task<CallToolResult> GetDependencies(SqlServerToolService service, string name,
         string schema = "dbo", string direction = "both", int? maxDepth = null, int? limit = null, bool includeTextMatches = false,
         string[]? objectTypes = null, string? database = null, CancellationToken cancellationToken = default)
     {
-        var mode = direction switch
-        {
-            "incoming" or "callers" => "callers",
-            "outgoing" or "callees" => "callees",
-            "both" => "both",
-            _ => throw V4Config.Invalid("direction must be callers, callees or both.")
-        };
+        var mode = direction?.Trim().ToLowerInvariant();
+        if (mode == "incoming") mode = "callers";
+        if (mode is not ("outgoing" or "both" or "callers" or "callees"))
+            throw V4Config.Invalid("direction must be incoming, outgoing, both, callers or callees.");
         if (maxDepth is not null)
-            return SqlServerMcpTools.GetDependencyGraph(service, name, schema, mode, maxDepth.Value, limit, database, cancellationToken);
+            return SqlServerMcpTools.GetDependencyGraph(service, name, schema, mode == "outgoing" ? "callees" : mode,
+                maxDepth.Value, limit, database, cancellationToken);
         return mode switch
         {
             "callers" => SqlServerMcpTools.GetCallers(service, name, schema, objectTypes, limit, database, cancellationToken),
@@ -209,5 +207,5 @@ internal static class V4Tools
     public static Task<CallToolResult> ExecuteProcedure(SqlServerToolService service, string procedure,
         JsonElement? parameters = null, bool rollbackOnly = true, CancellationToken cancellationToken = default)
         => service.RunBound("execute_procedure",
-            m => m.ExecuteProcedureAsync(procedure, parameters, rollbackOnly, cancellationToken), write: true);
+            m => m.ExecuteProcedureAsync(procedure, parameters, rollbackOnly, cancellationToken), write: true, procedure: procedure);
 }
