@@ -13,6 +13,45 @@ public sealed class ObjectOverviewPermissionTests
     private static Task<object[]> Rows(Exception? failure, string value) =>
         failure is null ? Task.FromResult<object[]>([value]) : Task.FromException<object[]>(failure);
 
+    private static readonly SqlMetadataService.DbObjectInfo Procedure =
+        new(1, "dbo", "Sample", "P", "SQL_STORED_PROCEDURE", default, default, null);
+
+    [Fact]
+    public async Task DirectOutgoingReturnsOnlyCatalogRowsWithoutReportingATextScan()
+    {
+        var reads = new SqlMetadataService.DependencyReads(Rows(null, "target"), null, null);
+        var result = JsonSerializer.SerializeToElement(await reads.CompleteAsync(Procedure), JsonResponse.Options);
+        Assert.Equal("target", Assert.Single(result.GetProperty("outgoing").EnumerateArray()).GetString());
+        Assert.False(result.GetProperty("textSearchIncluded").GetBoolean());
+        Assert.False(result.TryGetProperty("incoming", out var incoming) && incoming.ValueKind != JsonValueKind.Null);
+    }
+
+    [Theory]
+    [InlineData("P", true, true)]
+    [InlineData("P", false, false)]
+    [InlineData("U", true, false)]
+    public async Task CatalogDenialKeepsFailureAndOnlySuggestsSourceForOutgoingModules(
+        string type, bool outgoing, bool suggestSource)
+    {
+        var failure = Denied(229);
+        var reads = new SqlMetadataService.DependencyReads(
+            outgoing ? Rows(failure, "") : null, outgoing ? null : Rows(failure, ""), null);
+        var error = await Assert.ThrowsAsync<SqlMcpException>(() => reads.CompleteAsync(Procedure with { Type = type }));
+        Assert.Equal(failure.ErrorCode, error.ErrorCode);
+        Assert.Equal(229, error.SqlErrorNumber);
+        Assert.Equal(failure.Detail, error.Detail);
+        Assert.Contains("sys.sql_expression_dependencies", error.Hint);
+        Assert.Equal(suggestSource, error.Hint!.Contains("outline=true", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task OtherCatalogErrorsKeepTheirOriginalDiagnostics()
+    {
+        var failure = new SqlMcpException(ErrorCodes.SqlTimeout, "timeout");
+        var reads = new SqlMetadataService.DependencyReads(Rows(failure, ""), null, null);
+        Assert.Same(failure, await Assert.ThrowsAsync<SqlMcpException>(() => reads.CompleteAsync(Procedure)));
+    }
+
     private static async Task<JsonElement> OverviewAsync(
         Exception? storage = null, Exception? outgoing = null, Exception? incoming = null,
         Exception? structure = null, bool includeDependencies = true, string type = "U",

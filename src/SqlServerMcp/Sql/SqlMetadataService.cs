@@ -4376,8 +4376,7 @@ public sealed partial class SqlMetadataService
         }
 
         var reads = StartDependencyReads(dbObject, normalizedDirection, includeTextMatches, cancellationToken);
-        await Task.WhenAll(reads.Tasks);
-        return reads.ToResult(dbObject);
+        return await reads.CompleteAsync(dbObject);
     }
 
     private DependencyReads StartDependencyReads(
@@ -4396,6 +4395,26 @@ public sealed partial class SqlMetadataService
     internal sealed record DependencyReads(Task<object[]>? Outgoing, Task<object[]>? Incoming, Task<object[]>? Matches)
     {
         internal IEnumerable<Task<object[]>> Tasks => new[] { Outgoing, Incoming, Matches }.OfType<Task<object[]>>();
+
+        internal async Task<object> CompleteAsync(DbObjectInfo dbObject)
+        {
+            try
+            {
+                await Task.WhenAll(Tasks);
+            }
+            catch (SqlMcpException ex) when (ex.ErrorCode == ErrorCodes.SqlServerPermissionRequired
+                && ex.SqlErrorNumber == 229 && ex.Hint is null)
+            {
+                var hint = "Dependency lookup denied. Check access to sys.sql_expression_dependencies. " +
+                    "Missing results do not mean there are no dependencies.";
+                if (Outgoing is not null && dbObject.Type is "P" or "V" or "FN" or "IF" or "TF" or "TR")
+                    hint += " For readable SQL modules, get_module_definition with outline=true shows static " +
+                        "outgoing references only. These are not confirmed catalog dependencies.";
+                throw new SqlMcpException(ex.ErrorCode, ex.Message, ex.Detail, hint, ex, ex.SqlErrorNumber,
+                    ex.LineNumber, ex.Suggestions, ex.ErrorDetails);
+            }
+            return ToResult(dbObject);
+        }
 
         internal object ToResult(DbObjectInfo dbObject) => new
         {

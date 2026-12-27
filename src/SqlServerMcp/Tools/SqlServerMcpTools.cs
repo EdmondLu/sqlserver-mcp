@@ -102,7 +102,7 @@ public static class SqlServerMcpTools
         return service.ResolveObjectAsync(name, schema, objectTypes, limit, cancellationToken, database);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Check table/view columns, types or keys. Use mode=compact for a short column list. Check columnSelection.missing for requested columns that were not found.")]
+    [McpServerTool(ReadOnly = true), Description("Check columns, indexes and foreign keys without a storage or dependency lookup. Combine tables in batch_metadata. Use mode=compact for a short column list. Check columnSelection.missing for requested columns that were not found.")]
     public static Task<CallToolResult> DescribeTable(
         SqlServerToolService service,
         [Description("Table or view name (optionally schema-qualified, e.g. dbo.TableName).")] string name,
