@@ -97,6 +97,24 @@ To compare a synthetic module on two connections, pass the following to `compare
 
 Use `rowFormat=compact` for arrays of values in column order (`array` is also accepted). For detailed static SQL checks use `detailLevel=full` (`detailed` is also accepted). Defaults remain `objects` and `summary`.
 
+### Inspect related objects in one call
+
+Use `batch_metadata` for independent lookups on one target. Both `get_object_overview` and `get_dependencies` use direct catalog dependencies in a batch. For text matches, call `get_dependencies` separately with `direction="both"` and `includeTextMatches=true`. Use the standalone tool for a graph or call sites.
+
+```json
+{
+  "connection": "lab", "database": "SampleDb",
+  "requests": [
+    {"operation":"get_object_overview","name":"dbo.Orders","includeDependencies":false},
+    {"operation":"get_dependencies","name":"dbo.SaveOrder","direction":"outgoing"},
+    {"operation":"get_module_definition","name":"dbo.SaveOrder","outline":true},
+    {"operation":"get_module_definition","name":"dbo.SaveOrder","keywords":["OrderId","Total"],"includeLineNumbers":true}
+  ]
+}
+```
+
+Definition selections for the same resolved module share one read within a batch. A later call reads it again. Use `keywords` to merge overlapping excerpts. Check `selection.keywordsTruncated` and `selection.matchesTruncated` before treating a search as complete. An outline lists the first lines of static references. Check `analysisStatus` and `truncatedSections`, then read the relevant `startLine` and `endLine` to verify the logic. Static references cannot establish execution.
+
 ### Verify low-code configuration
 
 For a known page, call `inspect_lowcode_page` directly with a reference such as `dep:form:123`, `dep:query:456`, `menu:CODE` or `dyncui:Page`. To find pages affected by a table, column or procedure, start with `trace_lowcode_references` and a literal keyword. Check each hit's enabled state. Use a targeted query for any missing facts.

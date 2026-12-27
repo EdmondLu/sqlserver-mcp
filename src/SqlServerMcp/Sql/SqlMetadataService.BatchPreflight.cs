@@ -43,6 +43,15 @@ public sealed partial class SqlMetadataService
                 RequireBatchValue(target.Name, "name", op);
                 switch (op)
                 {
+                    case "get_object_overview":
+                    case "get_dependencies":
+                        // GetObjectAsync binds both identifiers as nvarchar(128).
+                        if (target.Name.Length > 128 || target.Name.Contains('\0') ||
+                            target.Schema is { } schema && (schema.Length is 0 or > 128 || schema.Contains('\0')))
+                            throw V4Config.Invalid("Object reference contains an invalid identifier.");
+                        if (item.Direction != null && item.Direction.Trim().ToLowerInvariant() is not ("both" or "outgoing"))
+                            throw V4Config.Invalid("direction must be both or outgoing.");
+                        break;
                     case "resolve_object":
                         if (!IsSafeIdentifier(target.Schema ?? "dbo") || !IsSafeIdentifier(target.Name))
                             throw V4Config.Invalid("Object reference contains an invalid identifier.");
@@ -75,6 +84,11 @@ public sealed partial class SqlMetadataService
             "find_column" => item with { Column = null, Name = null, Limit = null, Cursor = null, Exact = null },
             "verify_config_patch_file" => item with { FilePath = null, Profile = null, IncludeValues = null },
             "get_indexes" => item with { Schema = null, Name = null },
+            "get_dependencies" => item with { Schema = null, Name = null, Direction = null },
+            "get_object_overview" => item with
+            {
+                Schema = null, Name = null, IncludeColumns = null, IncludeIndexes = null, IncludeDependencies = null
+            },
             "resolve_object" => item with { Schema = null, Name = null, ObjectTypes = null, Limit = null },
             "describe_table" => item with
             {

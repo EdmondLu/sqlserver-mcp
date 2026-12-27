@@ -129,6 +129,7 @@ public sealed class V4IntegrationTests : IDisposable
         Assert.Contains("inspect_lowcode_page", enabled);
         Assert.Contains("trace_lowcode_references", enabled);
         Assert.Contains("connection and database", enabled);
+        Assert.Contains("batch_metadata", enabled);
         Assert.DoesNotContain("inspect_lowcode_page", Instructions(SqlServerRouterTests.Fixture));
         Assert.DoesNotContain("inspect_lowcode_page", Instructions(configured.Replace("\"lowcode\",", "")));
         Assert.Equal(0, _reader.Count);
@@ -137,6 +138,11 @@ public sealed class V4IntegrationTests : IDisposable
     [Fact]
     public void DiscoveryExposesUsableExamplesAndBoundsEvenWithShortDescriptions()
     {
+        var batch = _tools["batch_metadata"].ProtocolTool.Description!;
+        var preview = batch[..Math.Min(150, batch.Length)];
+        Assert.Contains("get_object_overview", preview);
+        Assert.Contains("get_dependencies", preview);
+        Assert.Contains("get_module_definition", preview);
         var inspect = _tools["inspect_lowcode_page"].ProtocolTool;
         var description = inspect.Description!;
         Assert.Contains("dep:form:", description[..Math.Min(description.Length, 155)]);

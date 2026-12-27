@@ -32,7 +32,8 @@ internal static class V4Tools
     internal static string Instructions(ConnectionRegistry registry)
     {
         const string common = "Supply connection and database explicitly. No default or fallback. Use list_connections if unsure. " +
-            "Read known procedure/view logic with get_module_definition. Use run_readonly_query for data or exact counts. ";
+            "Read known procedure/view logic with get_module_definition. Combine independent metadata reads in batch_metadata. " +
+            "Use run_readonly_query for data or exact counts. ";
         var pages = registry.Config.ToolGroups.Contains("lowcode") &&
             registry.Backends.Any(b => b.Options.Policy?.Extensions.Length > 0);
         return common + (pages
@@ -129,7 +130,7 @@ internal static class V4Tools
             cancellationToken, modifiedSince, sortBy);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Read SQL logic for a known procedure, view, trigger or function. Use keyword or startLine/endLine for excerpts, outline=true for structure.")]
+    [McpServerTool(ReadOnly = true), Description("Read SQL logic for a known procedure, view, trigger or function. Use keywords for merged excerpts or startLine/endLine for a range. outline=true locates static references by line. Combine separate selections in batch_metadata.")]
     public static Task<CallToolResult> GetModuleDefinition(SqlServerToolService service, string name, string schema = "dbo",
         string? keyword = null, string[]? keywords = null, int? startLine = null, int? endLine = null,
         int? contextLines = null, int? beforeLines = null, int? afterLines = null, int? maxMatches = null,
@@ -142,7 +143,7 @@ internal static class V4Tools
             : SqlServerMcpTools.GetModuleDefinition(service, name, schema, keyword, keywords, startLine, endLine, contextLines,
                 beforeLines, afterLines, maxMatches, occurrence, collapseOverlaps, includeLineNumbers, database, cancellationToken, outline);
 
-    [McpServerTool(ReadOnly = true), Description("Trace SQL dependencies of a known object. direction: both, outgoing, callers (incoming) or callees. Use maxDepth for a graph of confirmed dependencies.")]
+    [McpServerTool(ReadOnly = true), Description("Trace SQL dependencies of a known object. Use batch_metadata for multiple direct catalog lookups (both or outgoing). For callers, callees or a graph with maxDepth, use this tool.")]
     public static Task<CallToolResult> GetDependencies(SqlServerToolService service, string name,
         string schema = "dbo", string direction = "both", int? maxDepth = null, int? limit = null,
         [Description("With both and no maxDepth, also scan incoming text references.")] bool includeTextMatches = false,

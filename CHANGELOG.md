@@ -4,6 +4,9 @@ All notable changes to this project are documented here.
 
 ## 4.0.0 - Unreleased
 
+- Combine object overviews, direct catalog dependencies and source excerpts in one metadata batch. Share a module read across selections within the same request.
+- Show static object names and line numbers in module outlines. Report dynamic SQL, parse failures and clipped searches. Return bounded context for multiple procedure calls on the same long line.
+
 - Guide tool selection for known pages, procedures and data queries. Include optional DEP field links, button names and modification times. Omit null analysis fields on individual low-code evidence rows.
 - Accept `array` for compact rows and `detailed` for full static validation. Invalid object type filters now return an error. Add actionable SQL Server diagnostics for 8120, 8127 and 451.
 - Show direct cursor, table variable and procedure argument mappings with original positions and line numbers in DEP approval events.

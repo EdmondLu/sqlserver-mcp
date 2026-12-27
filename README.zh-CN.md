@@ -95,6 +95,24 @@ dotnet sqlserver_mcp.dll manage --config local.json
 
 需要按列顺序返回数组时，用 `rowFormat=compact`，也接受 `array`。需要详细静态校验时，用 `detailLevel=full`，也接受 `detailed`。默认值仍为 `objects` 和 `summary`。
 
+### 一次核对多个对象
+
+同一连接、同一库的独立查询可放进 `batch_metadata`。批量概览和依赖查询只查系统目录，支持双向 `both` 或向外 `outgoing` 的直接依赖。需要查找文本引用时单独调用 `get_dependencies`，传入 `direction="both"` 和 `includeTextMatches=true`。追踪调用点或多层依赖图也用单独调用。
+
+```json
+{
+  "connection": "lab", "database": "SampleDb",
+  "requests": [
+    {"operation":"get_object_overview","name":"dbo.Orders","includeDependencies":false},
+    {"operation":"get_dependencies","name":"dbo.SaveOrder","direction":"outgoing"},
+    {"operation":"get_module_definition","name":"dbo.SaveOrder","outline":true},
+    {"operation":"get_module_definition","name":"dbo.SaveOrder","keywords":["OrderId","Total"],"includeLineNumbers":true}
+  ]
+}
+```
+
+同批内，对同一模块的概要和切片只读取一次原文。下一次请求会重新读取。查多处逻辑时可用 `keywords` 合并重叠片段，注意 `selection.keywordsTruncated` 和 `selection.matchesTruncated`。概要标出静态引用首次出现的行号。先看 `analysisStatus` 和 `truncatedSections`，再用 `startLine` 和 `endLine` 核实代码。仅凭引用无法判断实际执行路径。
+
 ### 如何核实低代码配置
 
 已知页面可直接调用 `inspect_lowcode_page`，例如 `dep:form:123`、`dep:query:456`、`menu:CODE` 或 `dyncui:Page`。从表、列或过程查影响面时，先用 `trace_lowcode_references` 按字面值反查，核对每项是否启用。缺少证据时再按需补查。

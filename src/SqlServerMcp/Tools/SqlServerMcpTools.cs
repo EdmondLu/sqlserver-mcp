@@ -135,7 +135,7 @@ public static class SqlServerMcpTools
             includeTriggers);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Overview of a known SQL object: dates, structure, estimated storage, triggers and dependencies. For exact counts use run_readonly_query. Check incomplete and unavailableSections.")]
+    [McpServerTool(ReadOnly = true), Description("Overview of a known SQL object: structure, dates, storage, triggers and dependencies. Use batch_metadata for multiple catalog-only overviews. Check incomplete and unavailableSections. For exact counts use run_readonly_query.")]
     public static Task<CallToolResult> GetObjectOverview(
         SqlServerToolService service,
         [Description("Object name (optionally schema-qualified, e.g. dbo.ObjName).")] string name,
@@ -573,7 +573,7 @@ public static class SqlServerMcpTools
         return service.FindPageBySaveProcedureAsync(name, profile, limit, cancellationToken, database);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Read rows or compute exact totals with one guarded SELECT or CTE. rowFormat: objects (default) or compact (arrays). For shape only use describe_query_result. " + SqlFileGuidance)]
+    [McpServerTool(ReadOnly = true), Description("Read rows or compute exact totals with one guarded SELECT or CTE. Combine related facts when safe. Aggregate before joining different grains to avoid duplicate counts. rowFormat: objects (default) or compact (arrays). For shape only use describe_query_result. " + SqlFileGuidance)]
     public static Task<CallToolResult> RunReadonlyQuery(
         SqlServerToolService service,
         [Description("Single read-only SELECT or WITH CTE query.")] string? sql = null,
@@ -780,10 +780,14 @@ public static class SqlServerMcpTools
         return service.ExplainQueryPlanSummaryAsync(sql, cancellationToken, database, sqlFile, timeoutSeconds, templateValues, sessionContext);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Look up several known objects in one database in parallel. Set connection/database once at the top. Supported operations: resolve_object, describe_table, get_indexes, find_column, get_module_definition, compare_module_to_file, compare_table_to_file, verify_config_patch_file.")]
+    [McpServerTool(ReadOnly = true), Description("Combine get_object_overview, get_dependencies, get_module_definition and describe_table in one database. Set connection and database once at the top. " +
+        "Up to 20 parallel items. Dependencies are catalog only (both or outgoing). Overviews include columns, indexes and dependencies by default. " +
+        "Also supports resolve_object, get_indexes, find_column, compare_module_to_file, compare_table_to_file and verify_config_patch_file.")]
     public static Task<CallToolResult> BatchMetadata(
         SqlServerToolService service,
-        [Description("Independent metadata requests; each item returns its own success or error result.")] MetadataBatchRequest[] requests,
+        [Description("Invalid input rejects the batch. Runtime errors stay per item. Example: " +
+            """[{"operation":"get_object_overview","name":"dbo.T","includeDependencies":false},{"operation":"get_dependencies","name":"dbo.V","direction":"outgoing"}]""")]
+        MetadataBatchRequest[] requests,
         [Description("Physical database for every request. Split calls by database.")] string? database = null,
         CancellationToken cancellationToken = default)
     {
@@ -860,4 +864,7 @@ public sealed record MetadataBatchRequest(
     string[]? Fields = null,
     string? ColumnPattern = null,
     bool? IncludeTriggers = null,
-    bool Outline = false);
+    bool Outline = false,
+    bool? IncludeColumns = null,
+    bool? IncludeDependencies = null,
+    string? Direction = null);

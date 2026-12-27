@@ -71,14 +71,13 @@ public sealed partial class SqlMetadataService
     private static readonly string[] DefaultRepoComparePatterns = ["**/*.sql"];
     private static readonly string[] ModuleSearchNextActions =
     [
-        "Use get_module_definition with keyword/startLine for line-numbered slices.",
+        "Use get_module_definition with keywords or startLine/endLine and includeLineNumbers=true.",
         "Use compare_local_to_db with filePath to compare a known local SQL file.",
         "Use compare_local_to_db to auto-discover a matching repository .sql file and compare it with the database module."
     ];
     private static readonly string[] ModuleDefinitionNextActions =
     [
-        "Use compare_local_to_db with filePath to check definition equivalence, which does not establish deployment history.",
-        "Use compare_local_to_db to auto-discover a matching repository .sql file and compare it with this database module."
+        "compare_local_to_db checks equivalence, not deployment history. Supply filePath or let it find the repository file."
     ];
     private static readonly string[] ModuleCompareNextActions =
     [
@@ -1837,12 +1836,23 @@ public sealed partial class SqlMetadataService
         };
     }
 
-    public async Task<object> GetObjectOverviewAsync(
+    public Task<object> GetObjectOverviewAsync(
         string schema,
         string name,
         bool includeColumns,
         bool includeIndexes,
         bool includeDependencies,
+        CancellationToken cancellationToken)
+        => GetObjectOverviewCoreAsync(schema, name, includeColumns, includeIndexes, includeDependencies,
+            includeTextMatches: true, cancellationToken);
+
+    private async Task<object> GetObjectOverviewCoreAsync(
+        string schema,
+        string name,
+        bool includeColumns,
+        bool includeIndexes,
+        bool includeDependencies,
+        bool includeTextMatches,
         CancellationToken cancellationToken)
     {
         var structureResolution = MapStructureObjectName(name) is not null
@@ -1865,7 +1875,7 @@ public sealed partial class SqlMetadataService
                 await GetConstraintsCoreAsync(id, cancellationToken),
                 await GetForeignKeysCoreAsync(id, cancellationToken),
                 await GetTriggersCoreAsync(id, cancellationToken)),
-            includeDependencies ? () => StartDependencyReads(dbObject, "both", true, cancellationToken) : null,
+            includeDependencies ? () => StartDependencyReads(dbObject, "both", includeTextMatches, cancellationToken) : null,
             cancellationToken);
     }
 
@@ -2371,6 +2381,15 @@ public sealed partial class SqlMetadataService
     {
         ValidateModuleSelection(outline, keyword, keywords, startLine, endLine, occurrence);
         var module = await GetModuleDefinitionCoreAsync(schema, name, cancellationToken);
+        return ProjectModuleDefinition(module, keyword, keywords, startLine, endLine, contextLines, beforeLines,
+            afterLines, maxMatches, occurrence, collapseOverlaps, includeLineNumbers, outline);
+    }
+
+    private object ProjectModuleDefinition(
+        ModuleDefinitionInfo module, string? keyword, string[]? keywords, int? startLine, int? endLine,
+        int? contextLines, int? beforeLines, int? afterLines, int? maxMatches, int? occurrence,
+        bool collapseOverlaps, bool includeLineNumbers, bool outline)
+    {
         var definition = module.Definition;
         if (outline)
         {
@@ -2394,8 +2413,9 @@ public sealed partial class SqlMetadataService
             _options.Limits.MaxRows,
             includeLineNumbers);
 
-        var hint = slice.Truncated
-            ? "Use a narrower keyword, smaller line range, or lower contextLines."
+        var hint = slice.KeywordsTruncated ? "Split searches into groups of at most 20 distinct keywords."
+            : slice.MatchesTruncated ? "Use a narrower keyword, a specific occurrence, or a larger maxMatches."
+            : slice.Truncated ? "Use a narrower keyword, smaller line range, or lower contextLines."
             : null;
 
         var result = new
@@ -2414,18 +2434,16 @@ public sealed partial class SqlMetadataService
             selection = new
             {
                 slice.Reason,
-                keyword = string.IsNullOrWhiteSpace(keyword) ? null : keyword,
-                keywords = new[] { keyword }
-                    .Concat(keywords ?? [])
-                    .Where(value => !string.IsNullOrWhiteSpace(value))
-                    .Select(value => value!.Trim())
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToArray(),
+                keyword = string.IsNullOrWhiteSpace(keyword) ? null : keyword.Trim(),
+                slice.Keywords,
+                slice.KeywordsTruncated,
                 slice.ContextLines,
-                beforeLines = beforeLines ?? contextLines ?? DefaultModuleContextLines,
-                afterLines = afterLines ?? contextLines ?? DefaultModuleContextLines,
-                maxMatches,
-                occurrence,
+                slice.BeforeLines,
+                slice.AfterLines,
+                slice.MaxMatches,
+                slice.TotalMatchingLines,
+                slice.MatchesTruncated,
+                occurrence = slice.TotalMatchingLines.HasValue ? occurrence : null,
                 collapseOverlaps,
                 includeLineNumbers,
                 slice.StartLine,
@@ -2467,13 +2485,28 @@ public sealed partial class SqlMetadataService
         var visitor = new ModuleOutlineVisitor(definition);
         var parser = new TSql160Parser(initialQuotedIdentifiers: true);
         var tokens = parser.GetTokenStream(new StringReader(definition), out var lexicalErrors);
-        if (lexicalErrors.Count == 0)
+        var parseError = lexicalErrors.FirstOrDefault();
+        if (parseError is null)
         {
             var fragment = parser.Parse(tokens, out var errors);
-            if (errors.Count == 0)
+            parseError = errors.FirstOrDefault();
+            if (parseError is null)
             {
                 fragment.Accept(visitor);
             }
+        }
+
+        var truncatedSections = new List<string>();
+        T[] Limit<T>(string section, IEnumerable<T> items, int limit)
+        {
+            var result = items.Take(limit + 1).ToArray();
+            if (result.Length <= limit)
+            {
+                return result;
+            }
+
+            truncatedSections.Add(section);
+            return result[..limit];
         }
 
         // Scan comments independently so unsupported syntax does not hide navigation hints.
@@ -2481,11 +2514,9 @@ public sealed partial class SqlMetadataService
             .Select(t => t.Line).ToHashSet();
         var sectionComments = lines
             .Select((line, index) => new { line = index + 1, text = line.Trim() })
-            .Where(item => (lexicalErrors.Count > 0 || commentLines.Contains(item.line))
+            .Where(item => (commentLines.Contains(item.line) || (lexicalErrors.Count > 0 && item.line >= lexicalErrors[0].Line))
                 && IsModuleSectionComment(item.text, lines[item.line - 1].StartsWith("--", StringComparison.Ordinal)))
-            .Take(40)
-            .Select(item => new { item.line, text = item.text[..Math.Min(120, item.text.Length)] })
-            .ToArray();
+            .Select(item => new { item.line, text = item.text[..Math.Min(120, item.text.Length)] });
 
         return new
         {
@@ -2504,13 +2535,20 @@ public sealed partial class SqlMetadataService
             selection = new { mode = "outline", lineCount, includeLineNumbers = false },
             outline = new
             {
+                analysisStatus = parseError is not null ? "parse_failed"
+                    : visitor.FirstDynamicSqlLine.HasValue ? "partial_dynamic_sql" : "static_only",
+                parseErrorLine = parseError?.Line,
+                visitor.FirstDynamicSqlLine,
                 parameters = visitor.Parameters,
-                tempTables = visitor.TempTables.OrderBy(t => t.Line)
-                    .DistinctBy(t => t.Name, StringComparer.OrdinalIgnoreCase).Take(50).ToArray(),
-                tableVariables = visitor.TableVariables.Take(50).ToArray(),
-                ctes = visitor.Ctes.Take(50).ToArray(),
-                calledProcedures = visitor.CalledProcedures.Take(60).ToArray(),
-                sectionComments
+                tempTables = Limit("tempTables", visitor.TempTables.OrderBy(t => t.Line)
+                    .DistinctBy(t => t.Name, StringComparer.OrdinalIgnoreCase), 50),
+                tableVariables = Limit("tableVariables", visitor.TableVariables, 50),
+                ctes = Limit("ctes", visitor.Ctes, 50),
+                calledProcedures = Limit("calledProcedures", visitor.CalledProcedures, 60),
+                staticObjectReferences = Limit("staticObjectReferences", visitor.StaticObjectReferences,
+                    ModuleOutlineVisitor.ReferenceLimit),
+                sectionComments = Limit("sectionComments", sectionComments, 40),
+                truncatedSections
             }
         };
     }
@@ -2532,11 +2570,21 @@ public sealed partial class SqlMetadataService
 
     private sealed class ModuleOutlineVisitor(string definition) : TSqlFragmentVisitor
     {
+        public const int ReferenceLimit = 60;
+        private readonly Dictionary<string, int> _firstOffsets = new(StringComparer.Ordinal);
+        private readonly SortedList<int, OutlineReference> _references = [];
+        private readonly HashSet<string> _cteNames = new(StringComparer.OrdinalIgnoreCase);
+        private int _cteEndToken = -1;
+        private int _triggerEndToken = -1;
+        private NamedTableReference? _aliasTarget;
+
         public List<object> Parameters { get; } = [];
         public List<OutlineTempTable> TempTables { get; } = [];
         public List<OutlineReference> TableVariables { get; } = [];
         public List<OutlineReference> Ctes { get; } = [];
         public List<OutlineReference> CalledProcedures { get; } = [];
+        public IEnumerable<OutlineReference> StaticObjectReferences => _references.Values;
+        public int? FirstDynamicSqlLine { get; private set; }
 
         public override void Visit(ProcedureParameter node)
         {
@@ -2553,8 +2601,14 @@ public sealed partial class SqlMetadataService
         public override void Visit(CreateTableStatement node) =>
             AddTempTable(node.SchemaObjectName, "create_table");
 
-        public override void Visit(SelectStatement node) =>
+        public override void Visit(SelectStatement node)
+        {
             AddTempTable(node.Into, "select_into");
+            if (node.Into is { } target)
+            {
+                AddStaticObject(target);
+            }
+        }
 
         private void AddTempTable(SchemaObjectName? target, string kind)
         {
@@ -2567,14 +2621,112 @@ public sealed partial class SqlMetadataService
         public override void Visit(DeclareTableVariableStatement node) =>
             TableVariables.Add(new(node.Body.VariableName.Value, node.StartLine));
 
+        public override void Visit(StatementWithCtesAndXmlNamespaces node)
+        {
+            if (node.WithCtesAndXmlNamespaces is { } clause)
+            {
+                _cteNames.Clear();
+                _cteNames.UnionWith(clause.CommonTableExpressions.Select(cte => cte.ExpressionName.Value));
+                _cteEndToken = node.LastTokenIndex;
+            }
+        }
+
         public override void Visit(CommonTableExpression node) =>
             Ctes.Add(new(node.ExpressionName.Value, node.StartLine));
 
+        public override void Visit(TriggerStatementBody node) => _triggerEndToken = node.LastTokenIndex;
+
+        public override void Visit(UpdateDeleteSpecificationBase node)
+        {
+            if (node.Target is NamedTableReference { SchemaObject.Identifiers.Count: 1 } target
+                && node.FromClause?.TableReferences.Any(t => HasAlias(t, target.SchemaObject.BaseIdentifier.Value)) == true)
+            {
+                _aliasTarget = target;
+            }
+        }
+
+        // Only the outer FROM can supply the target alias, never a nested query.
+        private static bool HasAlias(TableReference source, string name) => source switch
+        {
+            JoinTableReference join => HasAlias(join.FirstTableReference, name) || HasAlias(join.SecondTableReference, name),
+            JoinParenthesisTableReference group => HasAlias(group.Join, name),
+            TableReferenceWithAlias table => string.Equals(table.Alias?.Value, name, StringComparison.OrdinalIgnoreCase),
+            _ => false
+        };
+
+        public override void Visit(NamedTableReference node)
+        {
+            var name = node.SchemaObject;
+            if (node == _aliasTarget) return;
+            if (name.Identifiers.Count == 1)
+            {
+                var id = name.BaseIdentifier.Value;
+                if (node.FirstTokenIndex <= _cteEndToken && _cteNames.Contains(id)) return;
+                if (node.FirstTokenIndex <= _triggerEndToken &&
+                    (id.Equals("inserted", StringComparison.OrdinalIgnoreCase)
+                     || id.Equals("deleted", StringComparison.OrdinalIgnoreCase))) return;
+            }
+
+            AddStaticObject(name);
+        }
+
+        private void AddStaticObject(SchemaObjectName name)
+        {
+            // ScriptDom can visit the outer query before its CTEs. Keep the earliest
+            // offsets in source order, plus one distinct name to signal truncation.
+            var offset = name.StartOffset;
+            if (name.BaseIdentifier.Value.StartsWith('#')
+                || (_references.Count > ReferenceLimit && offset >= _references.Keys[^1]))
+            {
+                return;
+            }
+
+            var display = string.Join(".", name.Identifiers.Select(id =>
+                id.Value.Contains('.') ? Identifier.EncodeIdentifier(id.Value) : id.Value));
+            if (_firstOffsets.TryGetValue(display, out var previous))
+            {
+                if (previous <= offset)
+                {
+                    return;
+                }
+
+                _references.Remove(previous);
+            }
+            else if (_references.Count > ReferenceLimit)
+            {
+                _firstOffsets.Remove(_references.Values[^1].Name);
+                _references.RemoveAt(ReferenceLimit);
+            }
+
+            _firstOffsets[display] = offset;
+            _references.Add(offset, new(display, name.StartLine));
+        }
+
+        private void MarkDynamic(int line) => FirstDynamicSqlLine = Math.Min(FirstDynamicSqlLine ?? line, line);
+
+        public override void Visit(ExecutableStringList node) => MarkDynamic(node.StartLine);
+
+        public override void Visit(OpenQueryTableReference node) => MarkDynamic(node.StartLine);
+
+        public override void Visit(OpenRowsetTableReference node)
+        {
+            if (node.Query is not null)
+            {
+                MarkDynamic(node.StartLine);
+            }
+        }
+
         public override void Visit(ExecutableProcedureReference node)
         {
-            if (node.ProcedureReference?.ProcedureReference?.Name is { } name)
+            var name = node.ProcedureReference?.ProcedureReference?.Name;
+            if (name is not null)
             {
                 CalledProcedures.Add(new(string.Join(".", name.Identifiers.Select(id => id.Value)), node.StartLine));
+            }
+
+            if (name is null || string.Equals(name.BaseIdentifier.Value, "sp_executesql", StringComparison.OrdinalIgnoreCase))
+            {
+                MarkDynamic(node.StartLine);
             }
         }
     }
@@ -4322,7 +4474,7 @@ public sealed partial class SqlMetadataService
             limit = effectiveLimit,
             nextActions = new[]
             {
-                "Use get_module_definition with the returned lineNumber to inspect a call site.",
+                "Use get_module_definition with startLine and endLine around the returned lineNumber.",
                 "Use search_config_text for page or low-code configuration callers."
             }
         };
@@ -4352,21 +4504,7 @@ public sealed partial class SqlMetadataService
             .ToArray();
         var module = moduleTask.Result;
         var analysis = TsqlScriptAnalyzer.Analyze(module.Definition);
-        var staticCalls = analysis.ObjectReferences
-            .Where(reference => reference.Kind == "procedure_call")
-            .Select(reference => new
-            {
-                schema = reference.Schema,
-                name = reference.Name,
-                type = "procedure",
-                source = "module_static_call",
-                confidence = 0.90,
-                lineNumber = reference.Line,
-                columnNumber = reference.Column,
-                context = GetDefinitionLine(module.Definition, reference.Line)
-            })
-            .Take(effectiveLimit)
-            .ToArray();
+        var staticCalls = BuildCalleeCallSites(module.Definition, analysis.ObjectReferences, effectiveLimit);
         var dynamicWarnings = analysis.Diagnostics
             .Where(diagnostic => diagnostic.Category == "dynamic_sql_unverified")
             .ToArray();
@@ -6416,9 +6554,15 @@ public sealed partial class SqlMetadataService
             errorDetails: new { expectedRows = 1, actualRows = "more_than_one" });
     }
 
-    public async Task<object> BatchMetadataAsync(
+    public Task<object> BatchMetadataAsync(
         MetadataBatchRequest[] requests,
         CancellationToken cancellationToken)
+        => BatchMetadataCoreAsync(requests, cancellationToken, GetModuleDefinitionCoreAsync);
+
+    internal async Task<object> BatchMetadataCoreAsync(
+        MetadataBatchRequest[] requests,
+        CancellationToken cancellationToken,
+        Func<string, string, CancellationToken, Task<ModuleDefinitionInfo>> loadModule)
     {
         if (requests is null || requests.Length == 0)
         {
@@ -6435,9 +6579,17 @@ public sealed partial class SqlMetadataService
         }
 
         PreflightBatch(requests);
+        cancellationToken.ThrowIfCancellationRequested();
+        // Only share source text inside this preflighted batch. Use ordinal keys even on
+        // case-insensitive servers so distinct objects are never conflated on a CS database.
+        var modules = new ConcurrentDictionary<(string Database, string Schema, string Name), Lazy<Task<ModuleDefinitionInfo>>>();
+        Task<ModuleDefinitionInfo> ReadOnce(string schema, string name) =>
+            modules.GetOrAdd((_connectionFactory.CurrentDatabase, schema, name),
+                key => new Lazy<Task<ModuleDefinitionInfo>>(() => loadModule(key.Schema, key.Name, cancellationToken))).Value;
+
         var stopwatch = Stopwatch.StartNew();
         var tasks = requests
-            .Select((request, index) => ExecuteMetadataBatchItemAsync(index, request, cancellationToken))
+            .Select((request, index) => ExecuteMetadataBatchItemAsync(index, request, ReadOnce, cancellationToken))
             .ToArray();
         var items = await Task.WhenAll(tasks);
         stopwatch.Stop();
@@ -6455,6 +6607,7 @@ public sealed partial class SqlMetadataService
     private async Task<MetadataBatchItemResult> ExecuteMetadataBatchItemAsync(
         int index,
         MetadataBatchRequest? request,
+        Func<string, string, Task<ModuleDefinitionInfo>> readModule,
         CancellationToken cancellationToken)
     {
         var itemDatabase = _connectionFactory.CurrentDatabase;
@@ -6470,7 +6623,8 @@ public sealed partial class SqlMetadataService
             var operation = request.Operation?.Trim().ToLowerInvariant();
             var resolvedSchema = request.Schema;
             var resolvedName = request.Name;
-            if (operation is "resolve_object" or "describe_table" or "get_indexes" or "get_module_definition" or "compare_module_to_file" or "compare_table_to_file"
+            if (operation is "resolve_object" or "describe_table" or "get_indexes" or "get_object_overview" or "get_dependencies"
+                or "get_module_definition" or "compare_module_to_file" or "compare_table_to_file"
                 && !string.IsNullOrWhiteSpace(request.Name))
             {
                 (itemDatabase, resolvedSchema, resolvedName) = _options.ResolveOptionalQualifiedObject(
@@ -6506,15 +6660,28 @@ public sealed partial class SqlMetadataService
                     resolvedSchema ?? "dbo",
                     RequireBatchValue(resolvedName, "name", operation),
                     cancellationToken),
+                "get_object_overview" => await GetObjectOverviewCoreAsync(
+                    resolvedSchema ?? "dbo",
+                    RequireBatchValue(resolvedName, "name", operation),
+                    request.IncludeColumns ?? true,
+                    request.IncludeIndexes ?? true,
+                    request.IncludeDependencies ?? true,
+                    includeTextMatches: false,
+                    cancellationToken),
+                "get_dependencies" => await GetDependenciesAsync(
+                    resolvedSchema ?? "dbo",
+                    RequireBatchValue(resolvedName, "name", operation),
+                    request.Direction ?? "both",
+                    cancellationToken,
+                    includeTextMatches: false),
                 "find_column" => await FindColumnAsync(
                     RequireBatchValue(request.Column ?? request.Name, "column", operation),
                     request.Exact ?? true,
                     request.Limit,
                     request.Cursor,
                     cancellationToken),
-                "get_module_definition" => await GetModuleDefinitionAsync(
-                    resolvedSchema ?? "dbo",
-                    RequireBatchValue(resolvedName, "name", operation),
+                "get_module_definition" => ProjectModuleDefinition(
+                    await readModule(resolvedSchema ?? "dbo", RequireBatchValue(resolvedName, "name", operation)),
                     request.Keyword,
                     request.Keywords,
                     request.StartLine,
@@ -6526,7 +6693,6 @@ public sealed partial class SqlMetadataService
                     request.Occurrence,
                     request.CollapseOverlaps ?? true,
                     request.IncludeLineNumbers ?? false,
-                    cancellationToken,
                     request.Outline),
                 "compare_module_to_file" => await CompareModuleToFileAsync(
                     resolvedSchema ?? "dbo",
@@ -6555,9 +6721,13 @@ public sealed partial class SqlMetadataService
                     ErrorCodes.ConfigInvalid,
                     "Unsupported metadata batch operation.",
                     request.Operation,
-                    "Use resolve_object, describe_table, get_indexes, find_column, get_module_definition, compare_module_to_file, compare_table_to_file, or verify_config_patch_file.")
+                    "Use resolve_object, describe_table, get_indexes, get_object_overview, get_dependencies, find_column, get_module_definition, compare_module_to_file, compare_table_to_file, or verify_config_patch_file.")
             };
             return new MetadataBatchItemResult(index, request.Operation ?? string.Empty, itemDatabase, true, result, null);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (SqlMcpException ex)
         {
@@ -7068,12 +7238,41 @@ public sealed partial class SqlMetadataService
                 .ToArray());
     }
 
-    private static string GetDefinitionLine(string definition, int lineNumber)
+    internal sealed record CalleeCallSite(
+        string Schema, string Name, int LineNumber, int ColumnNumber, string Context,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] int ContextStartColumn = 0,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] int ContextEndColumn = 0)
     {
+        public string Type => "procedure";
+        public string Source => "module_static_call";
+        public double Confidence => 0.90;
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool ContextTruncated => ContextStartColumn != 0;
+    }
+
+    internal static CalleeCallSite[] BuildCalleeCallSites(
+        string definition, IEnumerable<TsqlObjectReference> references, int limit)
+    {
+        var calls = references.Where(r => r.Kind == "procedure_call").Take(limit).ToArray();
+        if (calls.Length == 0) return [];
+
         var lines = SplitDefinitionLines(definition);
-        return lineNumber >= 1 && lineNumber <= lines.Length
-            ? lines[lineNumber - 1].Trim()
-            : string.Empty;
+        var counts = calls.CountBy(r => r.Line).ToDictionary();
+        return calls.Select(call =>
+        {
+            var line = call.Line >= 1 && call.Line <= lines.Length ? lines[call.Line - 1] : string.Empty;
+            const int width = 500;
+            if (counts[call.Line] == 1 || line.Length <= width || call.Column < 1 || call.Column > line.Length)
+                return new CalleeCallSite(call.Schema, call.Name, call.Line, call.Column, line.Trim());
+
+            // ScriptDom columns refer to the untrimmed line. Return 1-based inclusive UTF-16 bounds.
+            var start = Math.Clamp(call.Column - 1 - 200, 0, line.Length - width);
+            var end = start + width;
+            if (start > 0 && char.IsSurrogatePair(line, start - 1)) start++;
+            if (end < line.Length && char.IsSurrogatePair(line, end - 1)) end--;
+            return new CalleeCallSite(call.Schema, call.Name, call.Line, call.Column,
+                line[start..end], start + 1, end);
+        }).ToArray();
     }
 
     private async Task<object[]> GetOutgoingDependenciesAsync(int objectId, CancellationToken cancellationToken)
@@ -9648,13 +9847,17 @@ public sealed partial class SqlMetadataService
     {
         var lines = SplitDefinitionLines(definition);
         var totalLines = lines.Length;
+        const int keywordLimit = 20;
         var searchTerms = new[] { keyword }
             .Concat(keywords ?? [])
             .Where(value => !string.IsNullOrWhiteSpace(value))
             .Select(value => value!.Trim())
             .Distinct(StringComparer.OrdinalIgnoreCase)
-            .Take(20)
+            .Take(keywordLimit + 1)
             .ToArray();
+        var keywordsTruncated = searchTerms.Length > keywordLimit;
+        if (keywordsTruncated)
+            searchTerms = searchTerms[..keywordLimit];
         var hasLineRange = startLine.HasValue || endLine.HasValue;
         var effectiveMaxLines = Math.Clamp(maxLines, 1, 5000);
         var effectiveContextLines = Math.Clamp(contextLines ?? DefaultModuleContextLines, 0, MaxModuleContextLines);
@@ -9663,6 +9866,8 @@ public sealed partial class SqlMetadataService
         var effectiveMaxMatches = Math.Clamp(maxMatches ?? 100, 1, 1000);
         ValidateModuleSelection(false, keyword, keywords, startLine, endLine, occurrence);
 
+        ModuleDefinitionSlice slice;
+        int? totalMatchingLines = null;
         if (hasLineRange)
         {
             var start = startLine ?? 1;
@@ -9677,7 +9882,7 @@ public sealed partial class SqlMetadataService
             }
 
             end = Math.Min(end, totalLines);
-            return BuildSlice(
+            slice = BuildSlice(
                 lines,
                 [(start, end)],
                 searchTerms,
@@ -9688,8 +9893,7 @@ public sealed partial class SqlMetadataService
                 true,
                 includeLineNumbers);
         }
-
-        if (searchTerms.Length > 0)
+        else if (searchTerms.Length > 0)
         {
             var matchingLines = new List<int>();
             for (var i = 0; i < lines.Length; i++)
@@ -9700,6 +9904,7 @@ public sealed partial class SqlMetadataService
                 }
             }
 
+            totalMatchingLines = matchingLines.Count;
             var selectedMatches = occurrence.HasValue
                 ? matchingLines.Skip(occurrence.Value - 1).Take(1).ToArray()
                 : matchingLines.Take(effectiveMaxMatches).ToArray();
@@ -9709,7 +9914,7 @@ public sealed partial class SqlMetadataService
                     Math.Min(totalLines, lineNumber + effectiveAfterLines)))
                 .ToArray();
 
-            return BuildSlice(
+            slice = BuildSlice(
                 lines,
                 ranges,
                 searchTerms,
@@ -9720,17 +9925,33 @@ public sealed partial class SqlMetadataService
                 collapseOverlaps,
                 includeLineNumbers);
         }
+        else
+        {
+            slice = BuildSlice(
+                lines,
+                [(1, totalLines)],
+                [],
+                totalLines,
+                "full",
+                effectiveContextLines,
+                totalLines,
+                true,
+                includeLineNumbers);
+        }
 
-        return BuildSlice(
-            lines,
-            [(1, totalLines)],
-            [],
-            totalLines,
-            "full",
-            effectiveContextLines,
-            totalLines,
-            true,
-            includeLineNumbers);
+        // occurrence selects one hit from the entire scan, independently of maxMatches.
+        var matchesTruncated = !occurrence.HasValue && totalMatchingLines > effectiveMaxMatches;
+        return slice with
+        {
+            Keywords = searchTerms,
+            KeywordsTruncated = keywordsTruncated,
+            BeforeLines = effectiveBeforeLines,
+            AfterLines = effectiveAfterLines,
+            MaxMatches = totalMatchingLines.HasValue && !occurrence.HasValue ? effectiveMaxMatches : null,
+            TotalMatchingLines = totalMatchingLines,
+            MatchesTruncated = matchesTruncated,
+            Truncated = slice.Truncated || keywordsTruncated || matchesTruncated
+        };
     }
 
     private static ModuleDefinitionSlice BuildSlice(
@@ -12572,7 +12793,16 @@ public sealed partial class SqlMetadataService
         string Reason,
         int ContextLines,
         int[] MatchedLines,
-        ModuleDefinitionSliceSegment[] Slices);
+        ModuleDefinitionSliceSegment[] Slices)
+    {
+        public string[] Keywords { get; init; } = [];
+        public bool KeywordsTruncated { get; init; }
+        public int BeforeLines { get; init; }
+        public int AfterLines { get; init; }
+        public int? MaxMatches { get; init; }
+        public int? TotalMatchingLines { get; init; }
+        public bool MatchesTruncated { get; init; }
+    }
 
     internal sealed record ModuleDefinitionSliceSegment(
         int StartLine,
