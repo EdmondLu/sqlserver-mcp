@@ -244,7 +244,7 @@ public sealed partial class SqlMetadataService
         {
             throw new SqlMcpException(ErrorCodes.ObjectNotFound,
                 "The requested Query Store object is missing or not visible in the current database.",
-                hint: "Use resolve_object or find_objects to confirm the schema/name and metadata visibility.");
+                hint: "Use find_objects with resolve set to the object name and schema set to the expected schema. Check metadata visibility on the same connection and database.");
         }
         var states = await QueryStoreQueryAsync(
             "SELECT actual_state_desc, desired_state_desc, readonly_reason, interval_length_minutes FROM sys.database_query_store_options;",

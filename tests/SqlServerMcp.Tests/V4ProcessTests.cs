@@ -132,6 +132,51 @@ public sealed class V4ProcessTests : IDisposable
         });
 
     [Fact]
+    public Task StdioChecksEveryPermissionBeforeCredentialsAndHonorsRevocation() =>
+        WithServerAsync(async (client, store) =>
+        {
+            // This process has no vault. Passing authorization must stop at credential lookup.
+            const string deploy = "deploy_tsql_script";
+            object Preview(string script) => new { connection, database, script, dryRun = true };
+            object Change(string sql) => new { connection, database, sql, dryRun = true };
+            (string Grant, string Tool, object Arguments)[] cases =
+            [
+                ("SELECT", "run_readonly_query", new { connection, database, sql = "SELECT 1" }),
+                ("VIEW DEFINITION", "get_dependencies", new { connection, database, name = "Sample", direction = "outgoing" }),
+                ("SHOWPLAN", "explain_query_plan", new { connection, database, sql = "SELECT 1" }),
+                ("INSERT", "execute_dml", Change("INSERT dbo.Sample(Id) VALUES (1)")),
+                ("UPDATE", "execute_dml", Change("UPDATE dbo.Sample SET Qty = 1 WHERE Id = 1")),
+                ("DELETE", "execute_dml", Change("DELETE dbo.Sample WHERE Id = 1")),
+                ("EXECUTE", "execute_procedure", new { connection, database, procedure = "dbo.Seed", rollbackOnly = true }),
+                ("PROCEDURE", deploy, Preview("CREATE PROCEDURE dbo.P AS SELECT 1")),
+                ("FUNCTION", deploy, Preview("CREATE FUNCTION dbo.F() RETURNS int AS BEGIN RETURN 1; END")),
+                ("VIEW", deploy, Preview("EXEC sys.sp_refreshview N'dbo.V'")),
+                ("TRIGGER", deploy, Preview("CREATE TRIGGER dbo.Tr ON dbo.Sample AFTER INSERT AS BEGIN SET NOCOUNT ON; END")),
+                ("TYPE", deploy, Preview("CREATE TYPE dbo.Ids AS TABLE (Id int)")),
+                ("CREATE TABLE", deploy, Preview("CREATE TABLE dbo.Sample (Id int)")),
+                ("ALTER TABLE", deploy, Preview("ALTER TABLE dbo.Sample ADD Qty int NULL")),
+                ("MANAGE INDEX", deploy, Preview("CREATE INDEX IX_Sample ON dbo.Sample(Id)")),
+                ("DROP INDEX", deploy, Preview("DROP INDEX IX_Sample ON dbo.Sample"))
+            ];
+            Assert.Equal(DatabasePolicy.Names.Keys.Order(), cases.Select(item => item.Grant).Order());
+            foreach (var (grant, tool, arguments) in cases)
+            {
+                string[] prerequisites = grant == "SHOWPLAN" ? ["SELECT"] : [];
+                SavePermissions([.. prerequisites, grant]);
+                await client.CallAsync(tool, arguments, "CREDENTIAL_NOT_FOUND");
+                SavePermissions(prerequisites);
+                await client.CallAsync(tool, arguments, tool == deploy ? "DEPLOYMENT_NOT_ALLOWED" : "SQL_GUARD_REJECTED");
+            }
+
+            void SavePermissions(string[] permissions)
+            {
+                var (config, revision) = store.Read();
+                config.Profiles["writer"] = new PermissionProfile { Permissions = permissions, AllowedProcedures = ["dbo.Seed"] };
+                store.Save(config, revision);
+            }
+        });
+
+    [Fact]
     public Task StdioReportsPendingRestartWhileBlockingDatabaseCalls() =>
         WithServerAsync(async (client, store) =>
         {

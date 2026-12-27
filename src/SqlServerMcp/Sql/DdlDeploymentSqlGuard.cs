@@ -1303,15 +1303,17 @@ public sealed class DdlDeploymentSqlGuard
         List<GuardRejection> rejections)
     {
         var parts = rawName
-            .Split('.', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Split('.', StringSplitOptions.TrimEntries)
             .Select(SqlServerMcpOptions.NormalizeIdentifier)
             .ToArray();
-        if (parts.Length is 0 or > 2 || (_options.Policy != null && parts.Length != 2))
+        if (parts.Length > 2 || parts.Any(string.IsNullOrWhiteSpace) || (_options.Policy != null && parts.Length != 2))
         {
             rejections.Add(new GuardRejection(
                 node.StartLine,
                 node.StartColumn,
-                $"Object literal '{rawName}' must be a one-part or two-part name within the target database."));
+                _options.Policy is null
+                    ? "Object literal must be a view name or schema.view with no empty parts."
+                    : "Object literal for sp_refreshview must be schema.view with no empty parts."));
             return null;
         }
 

@@ -26,6 +26,7 @@ dotnet list SqlServerMcp.sln package --vulnerable --include-transitive
 ```
 
 - `V4ProcessTests` 在真实标准输入输出子进程上执行协议握手、工具发现、只读拒绝、权限热更新和合成报表检查。验证三种响应格式、无目标时不附连接信息、待重启时只报告版本和原因并隐藏旧授权。
+- `StdioChecksEveryPermissionBeforeCredentialsAndHonorsRevocation` 使用无凭据的临时配置。16 项操作分别授权一次，再撤销同一项并重新调用。授权时应在读取凭据处停止，撤销时应在读取前拒绝。此检查只覆盖 MCP 策略，无法证明 SQL Server 角色和实际执行结果。
 - `V4IntegrationTests`、`SqlServerRouterTests` 覆盖同名库、共享凭据、预检、保存冲突、配置版本和跨库目标。检查未授权请求在读取凭据前失败。
 - `ReadonlyBoundaryV4Tests` 覆盖只读查询、临时批处理、特殊表来源、跨库限定名及链接查询。`DeploymentPermissionTests` 和 `GuardedData*Tests` 覆盖部署权限、语句解析、参数绑定与模拟事务。模拟测试不能证明 SQL Server 已提交或回滚。
 - `ToolContractFixTests` 和 `QueryStoreTests` 核对批量预检、分页与计划请求、日志及事务响应。参数冲突时整批不启动，运行中对象查找失败时保留其他结果。
@@ -45,5 +46,7 @@ dotnet list SqlServerMcp.sln package --vulnerable --include-transitive
 ## 隔离库重点复测
 
 - 在大小写敏感和不敏感的库验证别名与目录排序规则。连接、实际写入库和链接服务器均按配置中的准确名称核对。使用专用只读远端登录验证链接查询的可见范围。
+- 用合成 XML 列验证有别名的 `value`、`query`、`exist` 调用以及 `nodes` 结果列。核对诊断提示中的括号写法在目标引擎能否执行且保留原来的列绑定。区分 SQL Server 对类型名的解析与 MCP 对 `SYSNAME` 大小写的兼容处理。
 - 在受控测试对象上分别检查事务被过程提前结束、连接中断、回滚失败、提交成功后检查失败。结果不确定时应收到 `TRANSACTION_OUTCOME_UNKNOWN`。提交成功后核查失败应返回 `transactionCommitted: true` 和警告。两种情况均不自动重试。
+- 在专用还原库使用无外部副作用的测试过程。分别让过程正常报错、提交原事务再开启新事务后报错、切换事务后返回超限结果。用另一个会话核实标记行是否已落库。原事务提前结束后不能将清理新事务视为原事务成功回滚。记录驱动版本、请求模式、错误码及是否建议重试。
 - 检查 SqlClient 8 对单节点、可用性组、连接池排队、登录超时的实际影响。用真实布局的合成页面复核编码菜单、短编号、重载脚本、缺失辅助表及间接依赖。菜单反查每组最多检查 8,192 个候选，截断时核对覆盖标记和耗时。

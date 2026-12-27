@@ -272,6 +272,16 @@ public sealed class DeploymentPermissionTests
     }
 
     [Theory]
+    [InlineData("V")]
+    [InlineData("dbo..V")]
+    [InlineData("dbo.[]")]
+    public void RefreshViewRequiresAnExplicitSchemaAndView(string name)
+    {
+        var error = AssertRejected(Target("VIEW"), $"EXEC sys.sp_refreshview N'{name}';");
+        Assert.Contains("schema.view", error.Detail);
+    }
+
+    [Theory]
     [InlineData("INSERT INTO dbo.Sample (Id) VALUES (1);")]
     [InlineData("UPDATE dbo.Sample SET Id = 2 WHERE Id = 1;")]
     [InlineData("DELETE FROM dbo.Sample WHERE Id = 2;")]

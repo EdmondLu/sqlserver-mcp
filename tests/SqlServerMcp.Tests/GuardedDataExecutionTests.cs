@@ -189,6 +189,27 @@ public sealed class GuardedDataExecutionTests
         Assert.Empty(transaction.Events);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ProcedureFailureAfterOriginalTransactionDetachesIsNotAConfirmedRollback(bool preview)
+    {
+        var transaction = new RecordingTransaction();
+        var failure = new SqlMcpException(ErrorCodes.ResultTooLarge, "Procedure results exceeded the limit.");
+        var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
+            GuardedDataTransaction.RunAsync(transaction, preview, () =>
+            {
+                // The command ended the original transaction before result processing failed.
+                transaction.Detached = true;
+                throw failure;
+            }, default));
+
+        var details = AssertUnknown(error, "rollback");
+        Assert.Same(failure, error.InnerException);
+        Assert.Equal(ErrorCodes.ResultTooLarge, details.GetProperty("originalErrorCode").GetString());
+        Assert.Empty(transaction.Events);
+    }
+
     [Fact]
     public async Task CancellationWithFailedRollbackDoesNotBecomeAnOrdinaryTimeout()
     {
@@ -350,7 +371,7 @@ public sealed class GuardedDataExecutionTests
         internal readonly List<string> Events = [];
         internal bool FailRollback { get; init; }
         internal bool FailCommit { get; init; }
-        internal bool Detached { get; init; }
+        internal bool Detached { get; set; }
         public override IsolationLevel IsolationLevel => IsolationLevel.ReadCommitted;
         private readonly SqlConnection _connection = new();
         protected override DbConnection? DbConnection => Detached ? null : _connection;

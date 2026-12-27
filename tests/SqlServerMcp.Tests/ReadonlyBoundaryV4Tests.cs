@@ -1,6 +1,10 @@
+using System.Text.Json;
+using ModelContextProtocol.Protocol;
+using Serilog;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
+using SqlServerMcp.Tools;
 
 namespace SqlServerMcp.Tests;
 
@@ -44,6 +48,9 @@ public sealed class ReadonlyBoundaryV4Tests
     [InlineData("SELECT * FROM PREDICT(MODEL = @m, DATA = dbo.Items AS i) WITH (score float) AS p")]
     [InlineData("SELECT dbo.Kind::Parse('x')")]
     [InlineData("SELECT CAST(1 AS dbo.Kind)")]
+    [InlineData("SELECT CAST('x' AS dbo.SYSNAME)")]
+    [InlineData("SELECT CAST('x' AS sys.Kind)")]
+    [InlineData("SELECT CAST('x' AS [sys.sysname])")]
     [InlineData("SELECT * FROM dbo.Items i CROSS APPLY ClosedDb.doc.nodes('/x') AS n(item)")]
     [InlineData("SELECT ClosedDb.dbo.value('(/x)[1]', 'int') FROM dbo.Items AS ClosedDb")]
     [InlineData("SELECT ClosedDb.dbo.query('/x') WHERE EXISTS (SELECT 1 FROM dbo.Items AS ClosedDb)")]
@@ -83,6 +90,10 @@ public sealed class ReadonlyBoundaryV4Tests
     public void RejectsUnsafeBatchConstructs(string sql) => Rejected(() => Guard().ValidateReadonlyBatch(sql));
 
     [Fact]
+    public void AllowsSysnameInDiagnosticBatch() =>
+        Guard().ValidateReadonlyBatch("DECLARE @name SYSNAME; CREATE TABLE #t (label Sys.SysName); SELECT @name FROM #t;");
+
+    [Fact]
     public void AllowsUnambiguousLocalWrites()
     {
         Guard().ValidateReadonlyBatch("""
@@ -98,7 +109,10 @@ public sealed class ReadonlyBoundaryV4Tests
 
     [Theory]
     [InlineData("SELECT CAST('x' AS sysname), CAST(1 AS int), CONVERT(nvarchar(12), 2)")]
+    [InlineData("SELECT CAST('x' AS SYSNAME), CONVERT(SysName, 'y')")]
+    [InlineData("SELECT CAST('x' AS sys.sysname), CONVERT([SyS].[SySnAmE], 'y')")]
     [InlineData("SELECT doc.query('/x'), (i.doc).value('(/x)[1]', 'int'), CAST(i.doc AS xml).exist('/x') FROM dbo.Items i")]
+    [InlineData("SELECT (i.doc).query('/x'), (i.doc).exist('/x') FROM dbo.Items i")]
     [InlineData("SELECT @doc.exist('/x'), (n.item).value('.', 'int') FROM @doc.nodes('/x') n(item)")]
     [InlineData("SELECT * FROM OPENJSON(N'[1]') j CROSS APPLY STRING_SPLIT('a,b', ',') s CROSS JOIN GENERATE_SERIES(1,2) g")]
     [InlineData("SELECT * FROM dbo.Items PIVOT (SUM(id) FOR label IN ([z])) AS p")]
@@ -116,12 +130,59 @@ public sealed class ReadonlyBoundaryV4Tests
     }
 
     [Theory]
+    [InlineData("Test", "SELECT i.doc.value('(/x)[1]', 'int') FROM dbo.Items i", "(i.doc).value(")]
+    [InlineData("Main", "SELECT n.item.value('.', 'int') FROM @doc.nodes('/x') n(item)", "(n.item).value(")]
+    [InlineData("Test", "SELECT i.doc.query('/x') FROM dbo.Items i", "(i.doc).query(")]
+    [InlineData("Main", "SELECT i.doc.exist('/x') FROM dbo.Items i", "(i.doc).exist(")]
+    public async Task AmbiguousXmlCallsReturnParenthesesHint(string database, string sql, string example)
+    {
+        var credentials = new SqlServerRouterTests.Credentials();
+        var target = SqlServerRouterTests.Router(credentials).Lookup("dev", database);
+        using var logger = new LoggerConfiguration().CreateLogger();
+        var service = new SqlServerToolService(target.Options, target.Connections, target.Metadata, logger);
+        foreach (var result in new[]
+        {
+            await SqlServerMcpTools.RunReadonlyQuery(service, sql),
+            await SqlServerMcpTools.RunReadonlyBatch(service, sql),
+            await V4Tools.ExplainQueryPlan(service, sql)
+        })
+        {
+            Assert.True(result.IsError);
+            var content = Assert.IsType<TextContentBlock>(Assert.Single(result.Content));
+            var error = JsonSerializer.Deserialize<JsonElement>(content.Text);
+            Assert.Equal(ErrorCodes.SqlGuardRejected, error.GetProperty("errorCode").GetString());
+            var hint = error.GetProperty("hint").GetString();
+            Assert.Contains("XML", hint);
+            Assert.Contains(example, hint);
+            Assert.Contains("保留库名", hint);
+            Assert.DoesNotContain("去掉库名前缀", hint);
+            Assert.DoesNotContain("schema.object", hint);
+        }
+        Assert.Equal(0, credentials.Reads);
+    }
+
+    [Theory]
+    [InlineData("SELECT OtherDb.dbo.value('(/x)[1]', 'int') FROM dbo.Items i")]
+    [InlineData("SELECT ClosedDb.dbo.value('(/x)[1]', 'int') FROM dbo.Items AS ClosedDb")]
+    [InlineData("SELECT OtherDb.dbo.query('/x') WHERE EXISTS (SELECT 1 FROM dbo.Items AS OtherDb)")]
+    [InlineData("SELECT Link.ClosedDb.dbo.exist('/x') FROM Link.ClosedDb")]
+    [InlineData("SELECT i.doc.value(1) FROM dbo.Items i")]
+    public void QualifiedFunctionsRetainDatabaseHint(string sql)
+    {
+        var error = Assert.Throws<SqlMcpException>(() => Guard(true).ValidateReadonlyQuery(sql));
+        Assert.Equal(ErrorCodes.SqlGuardRejected, error.ErrorCode);
+        Assert.Contains("database", error.Hint);
+        Assert.DoesNotContain("XML", error.Hint);
+    }
+
+    [Theory]
     [InlineData("SELECT 1 WHERE EXISTS (SELECT 1 FROM ReadDb.dbo.Items)")]
     [InlineData("SELECT ReadDb.dbo.Items.id, ReadDb.dbo.Items.* FROM ReadDb.dbo.Items")]
     [InlineData("SELECT * FROM CHANGETABLE(CHANGES ReadDb.dbo.Items, 0) AS c")]
     [InlineData("SELECT * FROM CONTAINSTABLE(ReadDb.dbo.Items, label, 'sample') AS f")]
     [InlineData("SELECT ReadDb.$PARTITION.p(1)")]
     [InlineData("SELECT ReadDb.dbo.value(1) FROM dbo.Items AS ReadDb")]
+    [InlineData("SELECT ReadDb.dbo.value('(/x)[1]', 'int') FROM dbo.Items AS ReadDb")]
     public void LocalReferencesRequireTheExactPermission(string sql)
     {
         Rejected(() => Guard().ValidateReadonlyQuery(sql));

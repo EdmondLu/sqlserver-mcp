@@ -111,25 +111,22 @@ public sealed class ReadonlySqlGuard
         var allErrors = batchVisitor.Errors.Concat(objectVisitor.Errors).Distinct().ToArray();
         if (allErrors.Length > 0)
         {
-            throw GuardRejected(allErrors, statementCount, objectVisitor.HasCrossDatabaseRejection);
+            throw GuardRejected(allErrors, statementCount, objectVisitor);
         }
     }
 
     private static SqlMcpException GuardRejected(
         IReadOnlyList<string> reasons,
         int statementCount,
-        bool hasCrossDatabaseRejection = false)
+        GuardVisitor? visitor = null)
     {
         const string baseHint = "Use SELECT result sets, IF/BEGIN..END, DECLARE, SET @local, safe session options such as SET NOCOUNT ON, CREATE/SELECT INTO local #temp, CREATE INDEX ON #temp, DROP TABLE #temp, TRUNCATE TABLE #temp, and INSERT/UPDATE/DELETE on local #temp or @table variables. The MCP-owned transaction is always rolled back. Use schema.object only after confirming the configured database is the intended target.";
-        var hint = hasCrossDatabaseRejection
-            ? $"当前库请去掉库名前缀（改用 schema.object），切换同实例允许的其他库请传 database 参数。{baseHint}"
-            : baseHint;
 
         return new SqlMcpException(
             ErrorCodes.SqlGuardRejected,
             "SQL batch was rejected by read-only guard.",
             string.Join("; ", reasons),
-            hint,
+            visitor?.RejectionHint(baseHint) ?? baseHint,
             errorDetails: new
             {
                 stage = "ast_validation",
@@ -213,15 +210,12 @@ public sealed class ReadonlySqlGuard
         if (visitor.Errors.Count > 0)
         {
             const string defaultHint = "Use only objects inside the configured database and avoid write or server-level operations. Database-qualified names are rejected when cross-database access is disabled, even when the qualifier names the current database. After verifying the configured target, use schema.object; do not remove a qualifier that points to a different database.";
-            var hint = visitor.HasCrossDatabaseRejection
-                ? $"当前库请去掉库名前缀（改用 schema.object），切换同实例允许的其他库请传 database 参数。{defaultHint}"
-                : defaultHint;
 
             throw new SqlMcpException(
                 ErrorCodes.SqlGuardRejected,
                 "SQL was rejected by read-only guard.",
                 string.Join("; ", visitor.Errors),
-                hint,
+                visitor.RejectionHint(defaultHint),
                 errorDetails: new { stage = "ast_validation", reasons = visitor.Errors.ToArray() });
         }
     }
@@ -289,6 +283,8 @@ public sealed class ReadonlySqlGuard
         private readonly string? _currentDatabase;
         private readonly SqlPermission _crossDatabasePermissions;
         private FromClause? _from;
+        private bool _hasCrossDatabaseRejection;
+        private bool _hasAmbiguousXmlCall;
 
         public GuardVisitor(
             SecurityOptions security, IReadOnlyCollection<string> allowedDatabases,
@@ -306,7 +302,17 @@ public sealed class ReadonlySqlGuard
 
         public List<string> Errors { get; } = [];
 
-        public bool HasCrossDatabaseRejection { get; private set; }
+        public string RejectionHint(string defaultHint)
+        {
+            if (_hasAmbiguousXmlCall)
+                return "XML 列方法与带库名的函数调用有歧义。若要读取 XML 列，请给列引用加括号，例如 "
+                    + "(i.doc).value('(/x)[1]', 'int')、(n.item).value('.', 'int')、(i.doc).query('/x') 或 (i.doc).exist('/x')。"
+                    + "若调用跨库函数，请保留库名并核对目标库权限。";
+
+            return _hasCrossDatabaseRejection
+                ? $"当前库请去掉库名前缀（改用 schema.object），切换同实例允许的其他库请传 database 参数。{defaultHint}"
+                : defaultHint;
+        }
 
         public override void Visit(TableReference node)
         {
@@ -351,7 +357,10 @@ public sealed class ReadonlySqlGuard
         public override void ExplicitVisit(UserDataTypeReference node)
         {
             // ScriptDom also classifies SQL Server's built-in sysname alias as a UDT.
-            if (node.Name.Identifiers is not ([{ Value: "sysname" }] or [{ Value: "sys" }, { Value: "sysname" }]))
+            var ids = node.Name.Identifiers;
+            if (ids.Count is not (1 or 2) ||
+                !string.Equals(ids[^1].Value, "sysname", StringComparison.OrdinalIgnoreCase) ||
+                (ids.Count == 2 && !string.Equals(ids[0].Value, "sys", StringComparison.OrdinalIgnoreCase)))
                 Errors.Add("User-defined data types are not allowed.");
             base.ExplicitVisit(node);
         }
@@ -401,10 +410,12 @@ public sealed class ReadonlySqlGuard
         public override void ExplicitVisit(FunctionCall node)
         {
             if (node.CallTarget is MultiPartIdentifierCallTarget target &&
-                target.MultiPartIdentifier.Identifiers is { Count: > 0 } ids &&
-                !IsStandaloneXmlMethod(node, ids))
+                target.MultiPartIdentifier.Identifiers is { Count: > 0 } ids)
             {
-                ValidateMultipartReference([.. ids.Select(i => i.Value), node.FunctionName.Value]);
+                // Only the standalone validator exempts scoped XML calls. V4 still checks the qualified name.
+                var xmlColumn = !_isRemote && MatchesXmlColumnMethod(node, ids);
+                if (_security.CrossDatabasePolicies is not null || !xmlColumn)
+                    ValidateMultipartReference([.. ids.Select(i => i.Value), node.FunctionName.Value], xmlColumn);
             }
             else if (node.CallTarget is ExpressionCallTarget &&
                      node.FunctionName.Value is not ("value" or "query" or "exist"))
@@ -414,12 +425,9 @@ public sealed class ReadonlySqlGuard
             base.ExplicitVisit(node);
         }
 
-        private bool IsStandaloneXmlMethod(FunctionCall call, IList<Identifier> ids)
+        private bool MatchesXmlColumnMethod(FunctionCall call, IList<Identifier> ids)
         {
-            // A multipart XML method and a database-qualified UDF have the same AST.
-            // Never infer an exemption for policy-bound v4 targets or remote SQL.
-            // The standalone validator retains scoped XML compatibility for direct callers.
-            if (_security.CrossDatabasePolicies is not null || _isRemote || _from is null ||
+            if (_from is null ||
                 call.FunctionName.Value is not ("value" or "query" or "exist") ||
                 call.Parameters.Count != (call.FunctionName.Value == "value" ? 2 : 1) ||
                 call.Parameters.Any(p => p is not StringLiteral))
@@ -473,7 +481,16 @@ public sealed class ReadonlySqlGuard
         private void ValidateIdentifier(IList<Identifier> ids) =>
             ValidateMultipartReference(ids.Select(i => i.Value).ToArray());
 
-        private void ValidateMultipartReference(string[] parts)
+        private void NoteCrossDatabaseRejection(string databaseName, bool xmlColumn)
+        {
+            _hasCrossDatabaseRejection = true;
+            // A table alias can also be a real database name. Keep the database hint for known targets.
+            if (xmlColumn && databaseName != _currentDatabase &&
+                _security.CrossDatabasePolicies is { } policies && !policies.ContainsKey(databaseName))
+                _hasAmbiguousXmlCall = true;
+        }
+
+        private void ValidateMultipartReference(string[] parts, bool xmlColumn = false)
         {
             if (parts.Length == 0 || string.IsNullOrWhiteSpace(parts[^1]))
             {
@@ -516,7 +533,7 @@ public sealed class ReadonlySqlGuard
                 }
                 if (!linkedCatalog && !_security.AllowCrossDatabase)
                 {
-                    HasCrossDatabaseRejection = true;
+                    NoteCrossDatabaseRejection(databaseName, xmlColumn);
                     var isSameDb = string.Equals(databaseName, _currentDatabase, StringComparison.Ordinal);
                     var sameDbNote = isSameDb
                         ? $" (matches current database '{_currentDatabase}'; omit database prefix and use schema.object)"
@@ -527,7 +544,7 @@ public sealed class ReadonlySqlGuard
 
                 if (!linkedCatalog && !HasDatabasePermission(databaseName))
                 {
-                    HasCrossDatabaseRejection = true;
+                    NoteCrossDatabaseRejection(databaseName, xmlColumn);
                     Errors.Add($"Database '{databaseName}' lacks required cross-database permissions ({_crossDatabasePermissions}).");
                     return;
                 }

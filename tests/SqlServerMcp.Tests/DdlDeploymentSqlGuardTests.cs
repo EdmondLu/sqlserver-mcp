@@ -97,6 +97,17 @@ public sealed class DdlDeploymentSqlGuardTests
         Assert.Contains(plan.ModulesToSnapshot, m => m.Kind == DdlTargetKind.Trigger && m.Name == "trg_ExternalAppConfig_Audit");
     }
 
+    [Theory]
+    [InlineData("V")]
+    [InlineData("[dbo].[V]")]
+    public void RefreshViewWithoutPolicy_AllowsOneOrTwoPartNames(string target)
+    {
+        var guard = CreateGuard(allowAdditiveTableDdl: true);
+        var plan = guard.ValidateAndBuildPlan($"EXEC sys.sp_refreshview N'{target}';");
+        var view = Assert.Single(plan.ModulesToSnapshot);
+        Assert.Equal(("dbo", "V"), (view.Schema, view.Name));
+    }
+
     [Fact]
     public void ValidateAndBuildPlan_AllowsTopLevelSetNocountOnAndStillRejectsDangerousSetOptions()
     {
@@ -152,6 +163,9 @@ public sealed class DdlDeploymentSqlGuardTests
     [InlineData("DELETE FROM dbo.ExternalAppConfig;", "DeleteStatement")]
     [InlineData("EXEC dbo.sp_ExternalApi_Save @sAppCode = 'AppDb';", "forbidden")]
     [InlineData("EXEC(N'DROP TABLE dbo.ExternalAppConfig');", "forbidden")]
+    [InlineData("EXEC sys.sp_refreshview N'.V';", "Object literal")]
+    [InlineData("EXEC sys.sp_refreshview N'V.';", "Object literal")]
+    [InlineData("EXEC sys.sp_refreshview N'dbo. .V';", "Object literal")]
     [InlineData("USE master;\r\nGO\r\nCREATE OR ALTER VIEW dbo.vw_x AS SELECT 1 AS c;", "UseStatement")]
     [InlineData("GRANT SELECT ON dbo.ExternalAppConfig TO public;", "GrantStatement")]
     [InlineData("CREATE TABLE OtherDb.dbo.tbl_cross (id INT PRIMARY KEY);", "Cross-database")]
