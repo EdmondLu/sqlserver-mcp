@@ -89,6 +89,13 @@ internal sealed class ConnectionRegistry
             savedRevision = savedRevision ?? Revision,
             restartRequired,
             restartReasons = restartReasons ?? [],
+            limits = restartRequired ? null : new
+            {
+                Config.Limits.CommandTimeoutSeconds,
+                Config.Limits.MaxCommandTimeoutSeconds,
+                Config.Limits.ConnectTimeoutSeconds,
+                Config.Limits.LockTimeoutMs
+            },
             connections = (restartRequired ? Array.Empty<string>() : Names).Select(name => new
             {
                 connection = name,

@@ -1,5 +1,11 @@
 {
   "configVersion": 1,
+  "limits": {
+    "commandTimeoutSeconds": 60,
+    "maxCommandTimeoutSeconds": 300,
+    "connectTimeoutSeconds": 10,
+    "lockTimeoutMs": 5000
+  },
   "toolGroups": [
     "core",
     "lowcode",

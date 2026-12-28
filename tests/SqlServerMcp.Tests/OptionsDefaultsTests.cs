@@ -49,8 +49,31 @@ public sealed class OptionsDefaultsTests
     public void LimitOptions_UseBoundedTimeoutDefaults()
     {
         var limits = new LimitOptions();
-        Assert.Equal(20, limits.CommandTimeoutSeconds);
-        Assert.Equal(60, limits.MaxCommandTimeoutSeconds);
+        Assert.Equal(60, limits.CommandTimeoutSeconds);
+        Assert.Equal(300, limits.MaxCommandTimeoutSeconds);
+        Assert.Equal(10, limits.ConnectTimeoutSeconds);
+        Assert.Equal(5000, limits.LockTimeoutMs);
+    }
+
+    [Theory]
+    [InlineData("{}", 60, 300)]
+    [InlineData("""{"commandTimeoutSeconds":20,"maxCommandTimeoutSeconds":60}""", 20, 60)]
+    [InlineData("""{"maxCommandTimeoutSeconds":30}""", 30, 30)]
+    [InlineData("""{"maxCommandTimeoutSeconds":90,"commandTimeoutSeconds":45}""", 45, 90)]
+    public void V4RespectsConfiguredTimeouts(string json, int expectedDefault, int expectedCap)
+    {
+        var config = $$"""{"configVersion":1,"connections":{},"limits":{{json}} }""";
+        var limits = V4Config.Parse(System.Text.Encoding.UTF8.GetBytes(config)).Limits;
+        Assert.Equal(expectedDefault, limits.CommandTimeoutSeconds);
+        Assert.Equal(expectedCap, limits.MaxCommandTimeoutSeconds);
+    }
+
+    [Fact]
+    public void V4RejectsExplicitTimeoutAboveConfiguredCap()
+    {
+        var error = Assert.Throws<SqlMcpException>(() => V4Config.Parse(
+            """{"configVersion":1,"connections":{},"limits":{"commandTimeoutSeconds":60,"maxCommandTimeoutSeconds":30}}"""u8));
+        Assert.Equal(ErrorCodes.ConfigInvalid, error.ErrorCode);
     }
 
     [Theory]

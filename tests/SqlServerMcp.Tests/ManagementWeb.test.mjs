@@ -26,8 +26,8 @@ function sample() {
     response: { format: "content_json" },
     limits: {
       defaultLimit: 50, maxRows: 500, maxResultMb: 5, maxTextLength: 1000, maxLobMb: 50,
-      maxLobChunkSize: 262144, lockTimeoutMs: 5000, commandTimeoutSeconds: 20,
-      maxCommandTimeoutSeconds: 60, connectTimeoutSeconds: 10
+      maxLobChunkSize: 262144, lockTimeoutMs: 5000, commandTimeoutSeconds: 60,
+      maxCommandTimeoutSeconds: 300, connectTimeoutSeconds: 10
     },
     profiles: { shared: structuredClone(readonly) },
     connections: { one: connection("Sample"), two: connection("Other") }
@@ -284,7 +284,7 @@ test("500 databases share a single connection and profile comparison per update"
 test("invalid limit values and server fields link back to the exact form controls", () => {
   const { config, errors } = sample();
   config.connections.one.server = "sample.invalid;invalid";
-  config.limits.commandTimeoutSeconds = 90;
+  config.limits.maxCommandTimeoutSeconds = 30;
   config.logging.maxRetainedFiles = 0;
   config.limits.maxLobChunkSize = 1;
   config.limits.maxRows = "";

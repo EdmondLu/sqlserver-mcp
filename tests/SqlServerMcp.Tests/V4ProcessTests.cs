@@ -75,6 +75,39 @@ public sealed class V4ProcessTests : IDisposable
     }
 
     [Fact]
+    public Task StdioPublishesAndEnforcesTimeoutChangesOnTheNextCall() =>
+        WithServerAsync(async (client, store) =>
+        {
+            var (config, revision) = store.Read();
+            config.Connections[connection].Databases[database] = new DatabaseBinding();
+            store.Save(config, revision);
+            var info = await client.CallAsync("list_connections", new { });
+            var limits = info.GetProperty("limits");
+            Assert.Equal(60, limits.GetProperty("commandTimeoutSeconds").GetInt32());
+            Assert.Equal(300, limits.GetProperty("maxCommandTimeoutSeconds").GetInt32());
+            Assert.Equal(10, limits.GetProperty("connectTimeoutSeconds").GetInt32());
+            Assert.Equal(5000, limits.GetProperty("lockTimeoutMs").GetInt32());
+
+            foreach (var tool in new[] { "run_readonly_query", "run_readonly_batch", "explain_query_plan" })
+            {
+                await client.CallAsync(tool, new { connection, database, sql = "SELECT 1", timeoutSeconds = 300 },
+                    "CREDENTIAL_NOT_FOUND");
+                await client.CallAsync(tool, new { connection, database, sql = "SELECT 1", timeoutSeconds = 301 },
+                    "CONFIG_INVALID");
+            }
+
+            config.Limits.CommandTimeoutSeconds = 20;
+            config.Limits.MaxCommandTimeoutSeconds = 60;
+            store.Save(config, info.GetProperty("revision").GetString()!);
+            var updated = await client.CallAsync("list_connections", new { });
+            Assert.False(updated.GetProperty("restartRequired").GetBoolean());
+            Assert.Equal(20, updated.GetProperty("limits").GetProperty("commandTimeoutSeconds").GetInt32());
+            Assert.Equal(60, updated.GetProperty("limits").GetProperty("maxCommandTimeoutSeconds").GetInt32());
+            await client.CallAsync("run_readonly_query", new { connection, database, sql = "SELECT 1", timeoutSeconds = 61 },
+                "CONFIG_INVALID");
+        });
+
+    [Fact]
     public Task StdioDiscoversTargetsAndEnforcesRevocationOnTheNextCallWithoutCredentials() =>
         WithServerAsync(async (client, store) =>
         {
@@ -195,6 +228,7 @@ public sealed class V4ProcessTests : IDisposable
 
             var catalog = await client.CallAsync("list_connections", new { }, format: "dual");
             Assert.True(catalog.GetProperty("restartRequired").GetBoolean());
+            Assert.Equal(JsonValueKind.Null, catalog.GetProperty("limits").ValueKind);
             Assert.Equal(effective, catalog.GetProperty("effectiveRevision").GetString());
             Assert.Equal(store.Read().Revision, catalog.GetProperty("savedRevision").GetString());
             Assert.Equal(new[] { "connections", "logging" },

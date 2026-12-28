@@ -7,6 +7,7 @@ namespace SqlServerMcp.Tools;
 [McpServerToolType]
 public static class SqlServerMcpTools
 {
+    internal const string TimeoutHelp = "Optional SQL command timeout in seconds. For known slow reads, set it up front. See list_connections.limits for the current default and maximum (normally 60 and 300). Minimum 1.";
     private const string SqlFileGuidance = "Prefer sqlFile (write to a local .sql file and iterate via small edits) for SQL over ~60 lines / 3 KB or any SQL run more than once; use inline sql only for short one-off queries.";
     private const string TemplateHelp = "Raw SQL fragments for numeric (0 or {0}) or case-sensitive named keys (include the colon, e.g. :PageIndex). Named keys skip literals, quoted identifiers and comments. Final SQL is guarded. Use parameters for data where supported.";
     private const string SessionHelp = "Set SESSION_CONTEXT for this call only, e.g. { \"curr.company.pt_id\": 1 }. Up to 20 keys (1-128 chars). Values: null, string (up to 4000 chars), number or boolean.";
@@ -583,7 +584,7 @@ public static class SqlServerMcpTools
         [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default,
         [Description("Absolute local SQL file path (up to 4 MiB). Supply exactly one of sql or sqlFile.")] string? sqlFile = null,
-        [Description("Command timeout in seconds, from 1 to limits.maxCommandTimeoutSeconds. Defaults to limits.commandTimeoutSeconds.")] int? timeoutSeconds = null,
+        [Description(TimeoutHelp)] int? timeoutSeconds = null,
         [Description("Include SQL type, nullability, length, precision and scale in columns.")] bool includeColumnTypes = false,
         [Description("objects (default) uses column keys. compact returns arrays in column ordinal order.")] string? rowFormat = null,
         [Description(TemplateHelp)] Dictionary<string, object?>? templateValues = null,
@@ -601,7 +602,7 @@ public static class SqlServerMcpTools
         [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default,
         [Description("Absolute local SQL file path (up to 4 MiB). Supply exactly one of sql or sqlFile.")] string? sqlFile = null,
-        [Description("Command timeout in seconds, from 1 to limits.maxCommandTimeoutSeconds. Defaults to limits.commandTimeoutSeconds.")] int? timeoutSeconds = null,
+        [Description(TimeoutHelp)] int? timeoutSeconds = null,
         [Description("Include SQL type, nullability, length, precision and scale in columns.")] bool includeColumnTypes = false,
         [Description("objects (default) uses column keys. compact returns arrays in column ordinal order.")] string? rowFormat = null,
         [Description(TemplateHelp)] Dictionary<string, object?>? templateValues = null,
@@ -759,7 +760,7 @@ public static class SqlServerMcpTools
         [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default,
         [Description("Absolute local SQL file path (up to 4 MiB). Supply exactly one of sql or sqlFile.")] string? sqlFile = null,
-        [Description("Command timeout in seconds, from 1 to limits.maxCommandTimeoutSeconds. Defaults to limits.commandTimeoutSeconds.")] int? timeoutSeconds = null,
+        [Description(TimeoutHelp)] int? timeoutSeconds = null,
         [Description(TemplateHelp)] Dictionary<string, object?>? templateValues = null,
         [Description(SessionHelp)] Dictionary<string, object?>? sessionContext = null)
     {
@@ -773,7 +774,7 @@ public static class SqlServerMcpTools
         [Description("Optional target database from allowedDatabases.")] string? database = null,
         CancellationToken cancellationToken = default,
         [Description("Absolute local SQL file path (up to 4 MiB). Supply exactly one of sql or sqlFile.")] string? sqlFile = null,
-        [Description("Command timeout in seconds, from 1 to limits.maxCommandTimeoutSeconds. Defaults to limits.commandTimeoutSeconds.")] int? timeoutSeconds = null,
+        [Description(TimeoutHelp)] int? timeoutSeconds = null,
         [Description(TemplateHelp)] Dictionary<string, object?>? templateValues = null,
         [Description(SessionHelp)] Dictionary<string, object?>? sessionContext = null)
     {

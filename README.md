@@ -84,6 +84,10 @@ For example, once the target is configured, pass these **arguments** to `run_rea
 {"connection":"lab","database":"SampleDb","sql":"SELECT @n AS sample_value","parameters":{"n":1}}
 ```
 
+V4 uses one `limits` section for all connections. SQL commands default to 60 seconds. For a known slow read, set `timeoutSeconds` on the first call to `run_readonly_query`, `run_readonly_batch` or `explain_query_plan`. For example, `180` applies only to that call. The accepted range is 1 through `maxCommandTimeoutSeconds` (300 by default). No automatic retry occurs.
+
+Check the active values in `list_connections.limits`. Explicit settings in existing configurations still apply. A cap below 60 seconds also lowers the default when the command timeout is omitted. Connection timeouts (10 seconds) and lock waits (5,000 ms) have independent defaults. Allow extra time for connection and response handling in gateway and client tool deadlines.
+
 To compare a synthetic module on two connections, pass the following to `compare_modules`.
 
 ```json

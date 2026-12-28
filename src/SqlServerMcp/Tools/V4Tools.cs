@@ -107,7 +107,7 @@ internal static class V4Tools
         return tool;
     }
 
-    [McpServerTool(ReadOnly = true), Description("List active connections, database profiles, operations and extensions without opening a database. If restartRequired is true, check restartReasons and restart MCP before using other tools.")]
+    [McpServerTool(ReadOnly = true), Description("List active connections, database profiles, operations, timeouts and extensions without opening a database. If restartRequired is true, check restartReasons and restart MCP before using other tools.")]
     public static CallToolResult ListConnections(SqlRequestRoute route) => route.Registry!.OfflineResult(route.Lease!.Summary());
 
     [McpServerTool(ReadOnly = false, Destructive = false), Description("Invalidate cached credentials, connection pools and metadata. Also refreshes connections sharing credentials.")]
@@ -201,7 +201,8 @@ internal static class V4Tools
 
     [McpServerTool(ReadOnly = true), Description("Estimate a guarded read-only SELECT without running it. Returns a compact summary unless includeXml is requested.")]
     public static Task<CallToolResult> ExplainQueryPlan(SqlServerToolService service, string? sql = null, bool includeXml = false,
-        string? sqlFile = null, int? timeoutSeconds = null, Dictionary<string, object?>? templateValues = null,
+        string? sqlFile = null, [Description(SqlServerMcpTools.TimeoutHelp)] int? timeoutSeconds = null,
+        Dictionary<string, object?>? templateValues = null,
         Dictionary<string, object?>? sessionContext = null, string? database = null, CancellationToken cancellationToken = default)
         => includeXml
             ? SqlServerMcpTools.ExplainQueryPlan(service, sql, true, database, cancellationToken, sqlFile, timeoutSeconds, templateValues, sessionContext)

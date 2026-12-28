@@ -65,6 +65,12 @@ dotnet sqlserver_mcp.dll manage --config local.json
 
 连接失败时先停止重试。打开连接失败仍返回 `SQL_CONNECTION_FAILED`，可查看 `sqlErrorNumber` 和 `errorDetails.reason`。例如 `18456` 表示服务器拒绝登录，不能仅凭此判断密码错误。若同时返回 `4060`，优先核对目标库名称、状态和访问权限。仅当有网络故障证据且目标依赖内网时才建议检查 VPN。建立连接超时与执行 SQL 超时分开处理。
 
+### 重查询的等待时间
+
+V4 所有连接共用一套 `limits`。新配置默认每条 SQL 命令等待 60 秒。预期查询较慢时，可在首次调用 `run_readonly_query`、`run_readonly_batch` 或 `explain_query_plan` 时显式传 `timeoutSeconds`，例如 `180`。允许范围从 1 秒到 `maxCommandTimeoutSeconds`，默认上限 300 秒。单次设置不改变后续请求，也不触发自动重试。
+
+通过 `list_connections` 返回的 `limits` 核对生效值。已有配置的显式值继续有效。若只指定低于 60 秒的上限，默认命令超时也随之降低。连接超时默认 10 秒，锁等待默认 5,000 毫秒，二者独立于命令超时。网关和客户端另有单次调用时限，需要给连接、执行和返回结果留出时间。配置示例见 `sqlserver_mcp.example.json`。
+
 ## 按用途选工具
 
 从 `list_connections` 复制名称，保留大小写。目标参数放在调用顶层，即使只有一个库也要填写。查看数据库响应中的 `connectionContext`（连接信息），比较模块时同时核对 `left` 和 `right` 两侧。

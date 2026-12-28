@@ -410,9 +410,17 @@ public sealed class LimitOptions
 
     public int LockTimeoutMs { get; set; } = 5000;
 
-    public int CommandTimeoutSeconds { get; set; } = 20;
+    private int? _commandTimeoutSeconds;
 
-    public int MaxCommandTimeoutSeconds { get; set; } = 60;
+    // Respect a tighter cap when the default is omitted. Explicit conflicts
+    // remain visible to V4Config.Validate in either JSON property order.
+    public int CommandTimeoutSeconds
+    {
+        get => _commandTimeoutSeconds ?? Math.Min(60, MaxCommandTimeoutSeconds);
+        set => _commandTimeoutSeconds = value;
+    }
+
+    public int MaxCommandTimeoutSeconds { get; set; } = 300;
 
     public int ConnectTimeoutSeconds { get; set; } = 10;
 
