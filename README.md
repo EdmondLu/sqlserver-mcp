@@ -36,7 +36,9 @@ Open the one-time link in a local browser within five minutes. The loopback sess
 1. In **凭据管理** (Credentials), add a least-privilege SQL login under an ID such as `lab-reader`. Credential changes take effect independently of the configuration draft. All connections sharing that ID use the updated login.
 2. In **连接与数据库** (Connections and databases), add a connection, enter the server address, select the ID and list the physical databases. Start with `readonly`. Check encryption and certificate validation.
 3. In **权限模板** (Permission profiles), copy a built-in profile if you need a custom one. In **基础设置** (Settings), review tool groups, timeouts, result limits, response format and logging.
-4. Choose **预览并保存** (Preview and save). Review every affected database. **测试连接** (Test connection) contacts the saved target and checks that database only.
+4. Choose **预览并保存** (Preview and save). Review each database and check whether procedure calls cover an entire schema. **测试连接** (Test connection) contacts the saved target and checks that database only.
+
+Check the affected connections before adding a missing login or updating a shared one. The page tracks separate versions for the configuration and the credential vault. A stale page cannot overwrite a newer configuration or test a changed server. A change to any vault entry also blocks stale credential writes. The page refreshes after a conflict and keeps configuration edits. If the conflict persists, use **核对草稿** (Review draft) to note your changes, then discard the draft and reapply them to the current configuration.
 
 For a terminal, use `dotnet sqlserver_mcp.dll cred set lab-reader --config local.json` with hidden, interactive input. `cred list` lists IDs and `cred remove lab-reader` removes an unreferenced ID. Use the same `--config` for every command. The encrypted file is `local.json.vault`. Windows Credential Manager or macOS Keychain holds its unlock key. Keep secrets out of JSON and command arguments.
 

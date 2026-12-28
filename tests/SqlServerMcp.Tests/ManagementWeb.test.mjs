@@ -1,7 +1,10 @@
 // Run with node --test tests/SqlServerMcp.Tests/ManagementWeb.test.mjs (Node 22.7+).
 import assert from "node:assert/strict";
 import test from "node:test";
-import { requiresRestart, canTest, impacts, keyError, renameProfile, validate } from "../../src/SqlServerMcp/Management/Web/app.js";
+import {
+  canTest, connectionTestEligibility, credentialReferences, impacts, keyError, reconcile, renameProfile,
+  requiresRestart, validate
+} from "../../src/SqlServerMcp/Management/Web/app.js";
 
 function sample() {
   const readonly = {
@@ -46,6 +49,43 @@ test("initial setup accepts no credentials or connections", () => {
   assert.deepEqual(errors(), []);
 });
 
+test("a missing local credential can already affect saved connections, including ones removed in the draft", () => {
+  const { original, config } = sample();
+  delete config.connections.one;
+  config.connections.new = structuredClone(config.connections.two);
+  config.connections.new.credentialId = "EXAMPLE";
+  assert.deepEqual(credentialReferences(original, config, "Example"), {
+    saved: ["one", "two"], draftOnly: ["new"]
+  });
+  assert.deepEqual(credentialReferences(original, config, ""), { saved: [], draftOnly: [] });
+});
+
+test("re-reading credentials preserves a draft binding and a conflicting configuration keeps its original revision", () => {
+  const { original, config } = sample();
+  const saved = { config: original, revision: "r1", credentials: ["example"], vaultRevision: "v1" };
+  const updated = { ...saved, credentials: ["example", "fresh"], vaultRevision: "v2" };
+  config.connections.one.credentialId = "fresh";
+  const refresh = reconcile(saved, config, updated);
+  assert.equal(refresh.conflict, false);
+  assert.equal(refresh.draft.connections.one.credentialId, "fresh");
+  assert.equal(refresh.saved.config.connections.one.credentialId, "example");
+  assert.equal(refresh.saved.vaultRevision, "v2");
+
+  const external = { ...updated, config: structuredClone(original), revision: "r2", vaultRevision: "v3" };
+  external.config.connections.one.server = "other.invalid";
+  const conflict = reconcile(refresh.saved, refresh.draft, external);
+  assert.equal(conflict.conflict, true);
+  assert.equal(conflict.saved.revision, "r1");
+  assert.equal(conflict.saved.vaultRevision, "v3");
+  assert.deepEqual(conflict.draft, config);
+  const discard = reconcile(conflict.saved, conflict.draft, external, true);
+  assert.equal(discard.conflict, false);
+  assert.equal(discard.saved.revision, "r2");
+  assert.deepEqual(discard.draft, external.config);
+  assert.notEqual(discard.draft, discard.saved.config);
+  assert.deepEqual(reconcile(saved, structuredClone(original), external), discard);
+});
+
 test("ID and database validators reject case collisions, system databases and reserved characters", () => {
   assert.ok(keyError("ReadOnly", ["readonly"]));
   assert.ok(keyError("a".repeat(65), []));
@@ -85,6 +125,63 @@ test("shared template changes highlight direct and indirect writes and relaxed l
     assert.match(row.risks.join(" "), /2000/);
     assert.match(row.risks.join(" "), /间接写入/);
   }
+});
+
+test("adding a read-only database shows dbo only as an inactive preset", () => {
+  const { original, config, diff } = sample();
+  original.connections = {};
+  delete config.connections.two;
+  config.connections.one.databases.Sample.profile = "readonly";
+  const [row] = diff();
+  assert.deepEqual(row.risks, []);
+  assert.ok(row.details.includes("部署架构 dbo（仅预设，未启用）"));
+  assert.doesNotMatch(row.details.join(" "), /新增部署架构/);
+});
+
+test("enabling EXECUTE shows existing procedures and whole schemas on each target", () => {
+  const { original, profile, diff, errors } = sample();
+  for (const p of [original.profiles.shared, profile]) {
+    p.allowedProcedures = ["sales.CloseDay"];
+    p.procedureSchemas = ["dbo"];
+  }
+  profile.permissions.push("EXECUTE");
+  profile.maxAffectedRows = 1;
+  assert.deepEqual(errors(), []);
+  const rows = diff();
+  assert.equal(rows.length, 2);
+  for (const row of rows) {
+    assert.match(row.risks.join(" "), /指定过程 sales\.CloseDay/);
+    assert.match(row.risks.join(" "), /全部过程的架构 dbo/);
+    assert.ok(row.details.includes("直接 DML 行数上限 1000 → 1（仅预设，未启用）"));
+  }
+  profile.procedureSchemas = ["app"];
+  assert.ok(diff()[0].details.some(line => line.startsWith("移除预设") && line.includes("dbo")));
+});
+
+test("each new deployment permission shows its full final scope, including on rebind", () => {
+  const { config, original, profile, diff } = sample();
+  profile.allowedSchemas.push("sales");
+  profile.procedureSchemas.push("dbo");
+  assert.deepEqual(diff()[0].risks, []);
+  profile.permissions.push("VIEW");
+  assert.ok(diff()[0].risks.includes("部署架构 dbo、sales"));
+  original.profiles.shared = structuredClone(profile);
+  config.profiles.indexer = { ...profile, permissions: [...profile.permissions, "DROP INDEX"] };
+  config.connections.one.databases.Sample.profile = "indexer";
+  const rows = diff();
+  assert.equal(rows.length, 1);
+  assert.ok(rows[0].risks.includes("部署架构 dbo、sales"));
+  assert.doesNotMatch(rows[0].risks.join(" "), /过程/);
+});
+
+test("direct writes show preset limits and only UPDATE or DELETE use WHERE", () => {
+  const { profile, original, diff } = sample();
+  original.profiles.shared.requireWhere = profile.requireWhere = false;
+  profile.permissions.push("INSERT");
+  assert.ok(diff()[0].details.includes("直接 DML 行数上限 1000"));
+  assert.doesNotMatch(diff()[0].risks.join(" "), /WHERE/);
+  profile.permissions.push("DELETE");
+  assert.ok(diff()[0].risks.includes("DELETE 不要求 WHERE"));
 });
 
 test("linked read allow-list additions, removals and wildcard rejection", () => {
@@ -147,6 +244,43 @@ test("test connection requires the saved target and policy", () => {
   assert.equal(allowed(), false);
 });
 
+test("eligibility checks all bindings in the connection and only the selected database's policy", () => {
+  const { original, config, builtins } = sample();
+  for (const cfg of [original, config]) cfg.connections.one.databases.Extra = { profile: "readonly", extensions: [] };
+  const check = () => connectionTestEligibility(original, config, builtins, "one");
+  config.profiles.shared.permissions.push("UPDATE");
+  assert.equal(check()("Extra"), true);
+  assert.equal(check()("Sample"), false);
+  assert.equal(check()("constructor"), false);
+  config.connections.one.databases.Sample.extensions.push("dep");
+  assert.equal(check()("Extra"), false);
+  delete config.connections.one;
+  assert.equal(check()("Extra"), false);
+  assert.equal(canTest(config, original, builtins, "one", "Extra"), false);
+});
+
+test("500 databases share a single connection and profile comparison per update", () => {
+  const { original, config, builtins } = sample();
+  const names = Array.from({ length: 500 }, (_, i) => "db" + i);
+  let connections = 0, profiles = 0;
+  for (const cfg of [original, config]) {
+    const main = cfg.connections.one;
+    main.databases = Object.fromEntries(names.map(name => [name, { profile: "shared" }]));
+    // Count serialization visits independently of timing or machine speed.
+    Object.defineProperty(main, "description", { get() { connections++; return ""; } });
+    Object.defineProperty(cfg.profiles.shared, "name", { get() { profiles++; return "shared"; } });
+  }
+  const eligible = connectionTestEligibility(original, config, builtins, "one");
+  assert.ok(names.every(eligible));
+  assert.equal(connections, 2);
+  assert.equal(profiles, 2);
+  config.connections.one.databases.db499.profile = "readonly";
+  const changed = connectionTestEligibility(original, config, builtins, "one");
+  assert.ok(names.every(name => !changed(name)));
+  assert.equal(connections, 4);
+  assert.equal(profiles, 2);
+});
+
 test("invalid limit values and server fields link back to the exact form controls", () => {
   const { config, errors } = sample();
   config.connections.one.server = "sample.invalid;invalid";
@@ -180,4 +314,15 @@ test("startup warning persists across later policy saves until acknowledged", ()
   assert.equal(requiresRestart(enabled, { ...enabled, toolGroups: [...enabled.toolGroups].reverse() }), false);
   assert.equal(requiresRestart(config, { ...config, connections: {} }), true);
   assert.equal(requiresRestart(config, { ...config, logging: { ...config.logging, logSql: true }}), true);
+});
+
+test("logging alone requires restart even with no database diff, target edits do not", () => {
+  const { original, config, diff } = sample();
+  config.logging.maxRetainedFiles++;
+  assert.deepEqual(diff(), []);
+  assert.equal(requiresRestart(original, config), true);
+  config.logging.maxRetainedFiles--;
+  config.connections.one.server = "other.invalid";
+  config.connections.one.databases.Extra = { profile: "readonly", extensions: [] };
+  assert.equal(requiresRestart(original, config), false);
 });

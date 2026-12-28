@@ -9,12 +9,13 @@ internal sealed record LocalManagementActions(
     Func<ManagementState> GetState,
     Action<V4Config, string> SaveConfig,
     Action<string, string, string> SetCredential,
+    Action<string, CredentialMode, WindowsCredential?, string, string> ChangeWebCredential,
     Action<string> RemoveCredential,
-    Func<string, string, CancellationToken, Task> TestAsync)
+    Func<string, string, string, CancellationToken, Task> TestAsync)
 {
     internal LocalManagementActions(ManagementService service)
         : this(service.GetState, service.SaveConfig, service.SetCredential,
-            service.RemoveCredential, service.TestAsync) { }
+            service.ChangeWebCredential, service.RemoveCredential, service.TestAsync) { }
 }
 
 public static class LocalCommands

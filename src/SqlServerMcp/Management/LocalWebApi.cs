@@ -34,6 +34,7 @@ internal sealed class LocalWebApi(LocalManagementActions service, LocalSession s
                 BadHttpRequestException { StatusCode: 413 } => (413, "请求内容过大。"),
                 BadHttpRequestException { StatusCode: 415 } => (415, "请使用 UTF-8 编码的 application/json。"),
                 BadHttpRequestException or JsonException => (400, "请求格式或字段无效。"),
+                SqlMcpException { ErrorCode: ManagementConflict.Code } => (409, ManagementConflict.Message),
                 SqlMcpException errorResponse => (400, ManagementError.Message(errorResponse)),
                 _ => (500, "本机管理操作失败。")
             };
@@ -101,7 +102,7 @@ internal sealed class LocalWebApi(LocalManagementActions service, LocalSession s
             var state = service.GetState();
             await JsonAsync(context, new
             {
-                state.Config, state.Builtins, state.Credentials, state.Revision, csrf, state.Activation
+                state.Config, state.Builtins, state.Credentials, state.Revision, state.VaultRevision, csrf, state.Activation
             });
             return;
         }
@@ -172,14 +173,22 @@ internal sealed class LocalWebApi(LocalManagementActions service, LocalSession s
                 message = "配置已保存。";
                 break;
             case "/api/credentials":
-                var set = await ReadCommandAsync<CredentialRequest>();
-                service.SetCredential(Required(set.Id), Required(set.UserName),
-                    !string.IsNullOrEmpty(set.Password) ? set.Password : throw new JsonException());
+                var set = await ReadCommandAsync<SetCredentialRequest>();
+                var mode = set.Mode switch
+                {
+                    "create" => CredentialMode.Create,
+                    "update" => CredentialMode.Update,
+                    _ => throw new JsonException()
+                };
+                if (string.IsNullOrEmpty(set.Password)) throw new JsonException();
+                service.ChangeWebCredential(Required(set.Id), mode, new WindowsCredential(Required(set.UserName), set.Password),
+                    Required(set.Revision), Required(set.VaultRevision));
                 message = "凭据已保存。";
                 break;
             case "/api/credentials/delete":
-                var delete = await ReadCommandAsync<DeleteRequest>();
-                service.RemoveCredential(Required(delete.Id));
+                var delete = await ReadCommandAsync<CredentialRequest>();
+                service.ChangeWebCredential(Required(delete.Id), CredentialMode.Delete, null,
+                    Required(delete.Revision), Required(delete.VaultRevision));
                 message = "凭据已移除。";
                 break;
             case "/api/test":
@@ -189,7 +198,8 @@ internal sealed class LocalWebApi(LocalManagementActions service, LocalSession s
                     return;
                 }
                 var test = await ReadCommandAsync<TestRequest>();
-                await service.TestAsync(Required(test.Connection), Required(test.Database), context.RequestAborted);
+                await service.TestAsync(Required(test.Connection), Required(test.Database),
+                    Required(test.Revision), context.RequestAborted);
                 message = "连接测试成功。";
                 break;
             default:
@@ -301,20 +311,23 @@ internal sealed class LocalWebApi(LocalManagementActions service, LocalSession s
         public required string Revision { get; init; }
     }
 
-    private sealed class CredentialRequest
+    private sealed class SetCredentialRequest : CredentialRequest
     {
-        public required string Id { get; init; }
+        public required string Mode { get; init; }
         public required string UserName { get; init; }
         public required string Password { get; init; }
     }
 
-    private sealed class DeleteRequest
+    private class CredentialRequest
     {
         public required string Id { get; init; }
+        public required string Revision { get; init; }
+        public required string VaultRevision { get; init; }
     }
 
     private sealed class TestRequest
     {
+        public required string Revision { get; init; }
         public required string Connection { get; init; }
         public required string Database { get; init; }
     }

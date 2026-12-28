@@ -66,6 +66,12 @@ function usages(cfg, id) {
 function references(cfg, id) {
   return Object.keys(cfg.connections).filter(key => fold(cfg.connections[key].credentialId) === fold(id));
 }
+export function credentialReferences(config, draft, id) {
+  const saved = id ? references(config, id) : [];
+  const active = new Set(saved);
+  const draftOnly = id ? references(draft, id).filter(key => !active.has(key)) : [];
+  return { saved, draftOnly };
+}
 function validId(id) {
   return Boolean(id.trim()) && id === id.trim() && !/\p{Cc}/u.test(id);
 }
@@ -162,43 +168,48 @@ function policyChanges(old, next) {
   const removed = before.filter(key => !after.includes(key));
   const risks = [];
   const details = [];
-  if (!old && next) {
-    for (const [key, label] of Object.entries(switches)) {
-      if (key !== "requireWhere" && next[key]) {
-        const change = `开启${label}`;
-        details.push(change);
-        if (key !== "allowTempBatch") risks.push(change);
-      }
-    }
-    if (hasWrite(after)) {
-      details.push(`影响行数上限 ${next.maxAffectedRows}`);
-      if (!next.requireWhere) risks.push("更新和删除不要求 WHERE");
-    }
-  }
-  if (old && next) {
-    if (!next.requireWhere && old.requireWhere) risks.push("取消 WHERE 要求");
-    if (next.maxAffectedRows > old.maxAffectedRows) risks.push(`影响行数放宽至 ${next.maxAffectedRows}`);
-    for (const [key, name] of Object.entries(switches)) {
-      if (next[key] !== old[key]) {
-        const detail = `${next[key] ? "开启" : "关闭"}${name}`;
-        details.push(detail);
-        if (key !== "requireWhere" && next[key]) risks.push(detail);
-      }
-    }
-    if (old.maxAffectedRows !== next.maxAffectedRows)
-      details.push(`行数上限 ${old.maxAffectedRows} → ${next.maxAffectedRows}`);
-  }
   if (next) {
-    for (const [key, name] of [["allowedSchemas", "部署架构"], ["allowedProcedures", "过程"], ["procedureSchemas", "过程架构"], ["linkedReadServers", "只读 OPENQUERY 链接服务器"]]) {
+    for (const [key, name] of Object.entries(switches)) {
+      if (key === "requireWhere" || next[key] === (old?.[key] ?? false)) continue;
+      const detail = `${next[key] ? "开启" : "关闭"}${name}`;
+      details.push(detail);
+      if (next[key] && (old || key !== "allowTempBatch")) risks.push(detail);
+    }
+    const preset = "（仅预设，未启用）";
+    const filtered = after.filter(key => key === "UPDATE" || key === "DELETE");
+    if (filtered.some(key => added.includes(key)) || (old && old.requireWhere !== next.requireWhere)) {
+      const detail = `${filtered.join(" / ") || "UPDATE / DELETE"} ${next.requireWhere ? "要求" : "不要求"} WHERE${filtered.length ? "" : preset}`;
+      details.push(detail);
+      if (filtered.length && !next.requireWhere) risks.push(detail);
+    }
+    const limitChanged = old && old.maxAffectedRows !== next.maxAffectedRows;
+    if (hasWrite(added) || limitChanged) {
+      const limit = limitChanged ? `${old.maxAffectedRows} → ${next.maxAffectedRows}` : next.maxAffectedRows;
+      const detail = `直接 DML 行数上限 ${limit}${hasWrite(after) ? "" : preset}`;
+      details.push(detail);
+      if (hasWrite(after) && limitChanged && next.maxAffectedRows > old.maxAffectedRows) risks.push(detail);
+    }
+    // A newly granted operation also activates entries already present in the profile.
+    const canExecute = items => items.includes("EXECUTE");
+    for (const [key, name, enabled] of [
+      ["allowedSchemas", "部署架构", hasDeployment],
+      ["allowedProcedures", "指定过程", canExecute],
+      ["procedureSchemas", "可调用全部过程的架构", canExecute],
+      ["linkedReadServers", "只读 OPENQUERY 链接服务器", null]
+    ]) {
+      const active = !enabled || enabled(after);
+      const granted = enabled && enabled(added);
       const prior = old?.[key] ?? [];
-      const plus = (next[key] ?? []).filter(x => !prior.includes(x));
-      const minus = prior.filter(x => !next[key]?.includes(x));
+      const values = next[key] ?? [];
+      const plus = granted ? values : values.filter(x => !prior.includes(x));
+      const minus = prior.filter(x => !values.includes(x));
       if (plus.length) {
-        const summary = `新增${name} ${plus.join("、")}`;
+        const scope = `${name} ${plus.join("、")}`;
+        const summary = !active ? scope + preset : granted ? scope : "新增" + scope;
         details.push(summary);
-        if (key === "linkedReadServers" || (key === "allowedSchemas" && old) || (key !== "allowedSchemas" && after.includes("EXECUTE"))) risks.push(summary);
+        if (active) risks.push(summary);
       }
-      if (minus.length) details.push(`移除${name} ${minus.join("、")}`);
+      if (minus.length) details.push(`移除${enabled && !enabled(before) ? "预设" : ""}${name} ${minus.join("、")}`);
     }
   }
   if (hasWrite(added)) risks.push("新增直接写入权限");
@@ -234,13 +245,23 @@ export function impacts(before, next, builtins) {
   }
   return result;
 }
-export function canTest(before, next, builtins, connection, database) {
+// Rebuild this predicate on each update: the draft is edited in place.
+export function connectionTestEligibility(before, next, builtins, connection) {
   const a = get(before.connections, connection);
   const b = get(next.connections, connection);
-  if (!a || !b || !Object.hasOwn(a.databases, database) || !Object.hasOwn(b.databases, database)) return false;
-  const db = b.databases[database];
-  return equal(a, b) && equal(before.limits, next.limits) &&
-    equal(get(allProfiles(before, builtins), profileId(db)), get(allProfiles(next, builtins), profileId(db)));
+  if (!a || !b || !equal(a, b) || !equal(before.limits, next.limits)) return () => false;
+  const previous = allProfiles(before, builtins);
+  const current = allProfiles(next, builtins);
+  const unchanged = new Map();
+  return database => {
+    if (!Object.hasOwn(a.databases, database) || !Object.hasOwn(b.databases, database)) return false;
+    const id = profileId(b.databases[database]);
+    if (!unchanged.has(id)) unchanged.set(id, equal(get(previous, id), get(current, id)));
+    return unchanged.get(id);
+  };
+}
+export function canTest(before, next, builtins, connection, database) {
+  return connectionTestEligibility(before, next, builtins, connection)(database);
 }
 
 const icons = {
@@ -380,9 +401,9 @@ function choice(obj, key, item, title, hint, order) {
 let saved, draft, csrf, busy = false, conflict = false, refreshPending = false;
 let restartPending = false;
 const restartKey = "sql-mcp.restart-pending";
-const restartMessage = "本次管理期间修改过启动设置。旧 MCP 进程需重启并刷新工具列表。请通过 list_connections 核对已生效版本。";
+const restartMessage = "连接 ID、工具组或日志设置与运行中的 MCP 不一致时，只有 list_connections 可用。请重启 MCP 并刷新工具列表，再核对生效版本。";
 let route = { page: "connections", id: null };
-let updateDetails;
+let updateDetails, activeIssue;
 let modalEdited = false;
 const dirty = () => draft && !equal(draft, saved.config);
 const profiles = () => allProfiles(draft, saved.builtins);
@@ -401,6 +422,7 @@ function errorText(error) {
   return error instanceof ApiError ? error.message : "无法连接本机管理服务，请检查服务状态后重试。";
 }
 class ApiError extends Error {}
+class StateConflict extends ApiError {}
 async function api(path, body) {
   const headers = { Accept: "application/json" };
   if (body) {
@@ -416,14 +438,16 @@ async function api(path, body) {
   if (response.status === 401 || response.status === 403)
     throw new ApiError("管理会话无效或已过期，请从本机管理命令重新打开链接。");
   if (!response.ok) {
+    if (response.status === 409) {
+      if (path === "test") throw new StateConflict("目标配置已变更，本次未连接服务器。请核对目标后重新测试。");
+      if (path === "credentials") throw new StateConflict("配置或凭据库已变更，本次未写入凭据。请核对现有凭据和引用。");
+      if (path === "credentials/delete") throw new StateConflict("配置或凭据库已变更，本次未删除凭据。请重新核对。");
+      throw new StateConflict("配置已在其他位置更新，本次未覆盖。");
+    }
+    if (response.status === 429) throw new ApiError("操作过于频繁，请稍后再试。");
     // Never relay a credential submission's response text; it could quote a secret.
     if (path === "credentials") throw new ApiError("凭据保存失败，请检查 ID、用户名、密码和本机凭据库状态。");
     if (path === "session") throw new ApiError("登录失败，请使用最新的一次性管理链接。");
-    if (path === "config" && (response.status === 409 || /changed since it was opened/i.test(result?.error))) {
-      conflict = true;
-      throw new ApiError("配置已在其他位置更新，无法覆盖。请返回核对草稿，刷新后再编辑。");
-    }
-    if (response.status === 429) throw new ApiError("操作过于频繁，请稍后再试。");
     if (path === "test")
       throw new ApiError(`${body.connection} / ${body.database} · ${typeof result?.error === "string" ? result.error : "连接测试失败，请核对目标配置。"}`);
     throw new ApiError(typeof result?.error === "string" ? result.error : `操作失败（HTTP ${response.status}），请重试。`);
@@ -433,25 +457,25 @@ async function api(path, body) {
 }
 async function readState() {
   const state = await api("state");
-  if (!state.csrf || !state.revision || !state.config || !state.builtins || !Array.isArray(state.credentials))
+  if (!state.csrf || !state.revision || !state.vaultRevision || !state.config || !state.builtins || !Array.isArray(state.credentials))
     throw new ApiError("管理数据不完整，请重新读取。");
   if (state.config.configVersion !== 1) throw new ApiError("配置版本不兼容，请更新管理界面。");
   csrf = state.csrf;
   return state;
 }
+export function reconcile(saved, draft, state, replace = false) {
+  // A credential write or connection test must not rebase local edits onto someone else's revision.
+  const keep = !replace && saved && !equal(draft, saved.config);
+  if (keep && !equal(state.config, saved.config)) {
+    const snapshot = { ...saved, credentials: state.credentials, vaultRevision: state.vaultRevision, activation: state.activation };
+    return { saved: snapshot, draft, conflict: true };
+  }
+  return { saved: state, draft: keep ? draft : clone(state.config), conflict: false };
+}
 function adopt(state, replace = false) {
   if (saved && saved.revision !== "new" && requiresRestart(saved.config, state.config))
     rememberRestart(true);
-  // A credential write or connection test must not rebase local edits onto someone else's revision.
-  if (!replace && dirty() && !equal(state.config, saved.config)) {
-    conflict = true;
-    saved.credentials = state.credentials;
-    saved.activation = state.activation;
-  } else {
-    if (replace || !dirty()) draft = clone(state.config);
-    saved = state;
-    conflict = false;
-  }
+  ({ saved, draft, conflict } = reconcile(saved, draft, state, replace));
   refreshPending = false;
 }
 function block(value, text) {
@@ -495,7 +519,10 @@ function modal(title, content, submitLabel, submit, danger = false) {
     event.preventDefault();
     if (!busy && !confirm.disabled) submit();
   });
-  form.addEventListener("input", () => { modalEdited = true; });
+  form.addEventListener("input", () => {
+    modalEdited = true;
+    error.replaceChildren();
+  });
   dialog.replaceChildren(form);
   dialog.showModal();
   (form.querySelector("input:not([disabled])") ?? (danger ? $("dialog button") : confirm)).focus({ preventScroll: true });
@@ -514,10 +541,19 @@ async function perform(label, task) {
   try {
     await task();
   } catch (error) {
-    if ($("dialog").open) {
-      modalError(errorText(error));
-      if (conflict) $("dialog button[type=submit]").disabled = true;
-    } else feedback(errorText(error), "error");
+    if (error instanceof StateConflict) {
+      if ($("dialog").open) closeDialog();
+      // Refresh the snapshot, never replay the failed operation automatically.
+      try {
+        adopt(await readState());
+        render();
+        feedback(error.message, "warn");
+      } catch (readError) {
+        conflict = true;
+        feedback(`${error.message} ${errorText(readError)}`, "error");
+      }
+    } else if ($("dialog").open) modalError(errorText(error));
+    else feedback(errorText(error), "error");
   } finally {
     block(false);
     if (saved) changed();
@@ -547,10 +583,10 @@ function rememberRestart(pending) {
 }
 
 function needsRestart() {
-  return !!draft && requiresRestart(saved.config, draft, restartPending);
+  return !!draft && saved.revision !== "new" && requiresRestart(saved.config, draft, restartPending);
 }
-async function write(path, body, message, after) {
-  if (refreshPending || (path === "config" && conflict)) return;
+async function write(path, body, message, onSaved) {
+  if (refreshPending || conflict) return;
   await perform(path === "test" ? "正在测试已保存的目标…" : "正在保存…", async () => {
     const restart = path === "config" && needsRestart();
     const result = await api(path, body);
@@ -560,9 +596,11 @@ async function write(path, body, message, after) {
       saved.config = clone(draft);
       conflict = false;
     }
+    // A successful credential save binds the draft even if the subsequent read fails.
+    onSaved?.();
     refreshPending = true;
     let text = path === "credentials" ? message : result.message || message;
-    if (path === "config" && !restartPending) text += " 可用 list_connections 核对生效版本。";
+    if (path === "config" && !restartPending) text += "可用 list_connections 核对生效版本。";
     if (path === "test") text = `${body.connection} / ${body.database} · ${text}`;
     try {
       adopt(await readState());
@@ -571,20 +609,22 @@ async function write(path, body, message, after) {
       feedback(`${text} 刷新失败，暂不能再次提交。${errorText(error)}`, "warn");
       return;
     }
-    after?.();
     render();
     feedback(text);
   });
 }
 
 function theme(mode) {
+  const restoreFocus = $("#theme").contains(document.activeElement);
   document.documentElement.dataset.theme = mode;
   $("#theme").replaceChildren(...[["auto", "自动"], ["light", "浅色"], ["dark", "深色"]].map(([key, label]) => {
     const node = button(label, () => theme(key), "", key);
     node.setAttribute("aria-pressed", String(mode === key));
+    node.setAttribute("aria-label", label);
     node.title = key === "auto" ? "跟随系统外观" : label;
     return node;
   }));
+  if (restoreFocus) $("#theme [aria-pressed=true]").focus({ preventScroll: true });
 }
 function discard() {
   confirmAction("放弃所有草稿？", "连接、模板和基础设置将恢复为本机保存的版本。已写入的凭据不会回退。",
@@ -594,8 +634,8 @@ function status() {
   const pending = dirty();
   const restart = needsRestart();
   const state = conflict ? "版本冲突" : refreshPending ? "待刷新" : pending ? (restart ? "保存后需重启" : "未保存") : saved.revision === "new" ? "尚未创建配置" : "已保存 · " + saved.revision.slice(0,8);
-  const submit = button(conflict ? "核对草稿" : "预览并保存", review, "primary");
-  submit.disabled = (!pending && saved.revision !== "new") || refreshPending;
+  const submit = button(conflict && pending ? "核对草稿" : "预览并保存", review, "primary");
+  submit.disabled = (!pending && (conflict || saved.revision !== "new")) || refreshPending;
   const reload = iconButton("刷新本机状态，保留草稿", () => refresh(), "refresh");
   const area = $("#actions");
   area.replaceChildren(div(`status ${pending || refreshPending ? "pending" : ""}`, state), reload);
@@ -607,12 +647,24 @@ function status() {
     rememberRestart(false);
     status();
   })));
-  if (conflict) warning.append(banner("本机配置已在别处更新。草稿已保留，请预览并核对修改，放弃草稿并刷新后重新编辑。", "warn"));
+  if (conflict) warning.append(banner(pending
+    ? "本机状态有变化。草稿已保留，请核对修改。若刷新后仍有冲突，请记下改动，放弃草稿后重新编辑。"
+    : "请重新读取本机状态，再继续操作。", "warn", button("重新读取", () => refresh())));
   else if (refreshPending) warning.append(banner("上次操作已成功。请刷新本机状态后再继续。", "warn", button("重新读取", () => refresh())));
 }
 function changed() {
   status();
   updateDetails?.();
+  // A related control can resolve the problem, e.g. raising the maximum timeout.
+  if (activeIssue) {
+    const { err, notice } = activeIssue;
+    const stillInvalid = validate(draft, saved.builtins, saved.credentials)
+      .some(issue => issue.page === err.page && issue.id === err.id && issue.field === err.field && issue.message === err.message);
+    if (!stillInvalid) {
+      notice.remove();
+      activeIssue = undefined;
+    }
+  }
 }
 function go(page, id = null) {
   route = { page, id };
@@ -643,6 +695,7 @@ function render() {
   path.append(name);
   $("#activation").textContent = saved.activation;
   updateDetails = undefined;
+  activeIssue = undefined;
   const views = {
     connections: route.id ? connectionEditor : connectionList,
     profiles: route.id ? profileEditor : profileList,
@@ -665,7 +718,7 @@ function showErrors(errors) {
         notice.role = "alert";
         field.after(notice);
         const control = group.matches("input, select, textarea") ? group : group.querySelector("input, button, select");
-        group.addEventListener("input", () => notice.remove(), { once: true });
+        activeIssue = { err, notice };
         field.scrollIntoView({ block: "center" });
         control?.focus({ preventScroll: true });
       } else feedback(err.message, "error");
@@ -685,15 +738,17 @@ function targetDiff(diff) {
   const change = diff.from === diff.to ? diff.to : `${diff.from || "未列入"} → ${diff.to || "移除"}`;
   return div("change-row", div("wrap", icon("db"), strong(`${diff.connection} / ${diff.database}`), code(change)), diffBlock(diff));
 }
-function riskNote(p) {
-  const execution = p.permissions.includes("EXECUTE");
-  const deployment = hasDeployment(p.permissions);
+function riskNote(input) {
+  const policies = Array.isArray(input) ? input : [input];
+  const execution = policies.some(p => p.permissions.includes("EXECUTE"));
+  const deployment = policies.some(p => hasDeployment(p.permissions));
   if (!execution && !deployment) return null;
   const advice = [];
-  if (execution && deployment) advice.push("同时允许部署和执行，可通过修改过程或其依赖间接写入。");
-  else if (execution) advice.push("执行获准的过程仍可能间接写入数据。");
+  if (policies.some(p => p.permissions.includes("EXECUTE") && hasDeployment(p.permissions)))
+    advice.push("同一模板允许部署和执行，可通过修改过程或其依赖间接写入。");
+  if (execution) advice.push("过程内部写入不受直接 DML 的行数上限和 WHERE 要求限制。");
   if (deployment) advice.push("部署变更可能影响已有对象和业务行为，请核对目标架构。");
-  if (execution || p.permissions.includes("TRIGGER"))
+  if (execution || policies.some(p => p.permissions.includes("TRIGGER")))
     advice.push("事务回滚和数据库备份无法撤回已发送的消息或外部调用。");
   return banner(advice.join(""), "warn");
 }
@@ -701,10 +756,10 @@ function configurationChanges() {
   const base = saved.config;
   const list = div("summary");
   function row(label, old, value) {
-    if (equal(old, value)) return;
+    if (equal(old, value) || (old == null && (value === "" || (Array.isArray(value) && !value.length)))) return;
     const repr = val => typeof val === "boolean" ? (val ? "开启" : "关闭") :
-      Array.isArray(val) ? val.join("、") : String(val || "空");
-    list.append(div("kv", strong(label), div("", repr(old), " → ", repr(value))));
+      Array.isArray(val) ? val.join("、") || "空" : String(val || "空");
+    list.append(div("kv", strong(label), div("", old == null ? repr(value) : `${repr(old)} → ${repr(value)}`)));
   }
   row("工具组", base.toolGroups, draft.toolGroups);
   row("响应格式", base.response.format, draft.response.format);
@@ -746,17 +801,19 @@ function review() {
   if (errors.length && !conflict) return showErrors(errors);
   const affected = impacts(saved.config, draft, saved.builtins);
   const risky = affected.filter(item => item.risks.length);
+  const restart = saved.revision !== "new" && needsRestart();
   const body = div("stack");
   if (conflict) body.append(banner("版本已变更。本次预览以打开时的配置为基准，不能提交。", "warn"));
+  if (restart) body.append(banner(restartMessage, "warn"));
   if (risky.length) body.append(banner(`${risky.length} 个库有新增能力、放宽限制或连接目标变化，请逐项核对。`, "warn"));
   if (affected.length) {
     body.append(el("h3", "", `影响 ${affected.length} 个数据库`), div("summary", affected.map(targetDiff)));
     const policies = affected.filter(x => x.to).map(x => get(profiles(), x.to)).filter(Boolean);
-    const combined = policies.find(p => p.permissions.includes("EXECUTE") && hasDeployment(p.permissions));
-    const warning = combined ? riskNote(combined) : policies.map(riskNote).find(Boolean);
+    const warning = riskNote(policies);
     if (warning) body.append(warning);
   }
-  body.append(el("h3", "", "配置变更"), dirty() ? configurationChanges() : note("使用默认设置创建配置，暂不开放任何数据库。"), banner(saved.activation));
+  body.append(el("h3", "", "配置变更"), dirty() ? configurationChanges() : note("使用默认设置创建配置，暂不开放任何数据库。"));
+  if (!restart) body.append(banner(saved.activation));
   if (conflict) return modal("核对草稿", body, "返回", closeDialog);
   modal("保存前确认", body, risky.length ? "确认变更并保存" : "保存配置",
     () => write("config", { config: draft, revision: saved.revision }, "配置已保存。"), risky.length > 0);
@@ -814,28 +871,54 @@ function editActions(isBuiltin = false) {
     button(isBuiltin ? "复制为自定义模板" : "复制", () => addEntry(page, id), isBuiltin ? "primary" : "", "copy"),
     !isBuiltin && iconButton("移除", () => removeEntry(page, id), "remove", "red"));
 }
+function focusDatabase(name) {
+  const row = [...document.querySelectorAll(".database")].find(node => node.dataset.db === name);
+  const picker = row?.querySelector("select");
+  picker?.scrollIntoView({ block: "center" });
+  picker?.focus({ preventScroll: true });
+}
 function targetLinks(items) {
   return div("wrap", items.map(({ connection, database }) =>
     button(`${connection} / ${database}`, () => {
       if ($("dialog").open) closeDialog();
       go("connections", connection);
-      [...document.querySelectorAll(".database")].find(node => node.dataset.db === database)?.scrollIntoView({ block: "center" });
+      focusDatabase(database);
     }, "link", "db")));
 }
 
 function credentialForm(id, assignTo) {
   if (refreshPending || conflict) return feedback("请刷新本机状态并解决配置冲突后再管理凭据。", "warn");
   const updating = id !== undefined;
-  const key = input(id ?? "", null, "凭据 ID");
+  const connection = assignTo && get(draft.connections, assignTo);
+  const missing = connection?.credentialId && !has(saved.credentials, connection.credentialId);
+  const key = input(id ?? (missing ? connection.credentialId : ""), null, "凭据 ID");
   key.disabled = updating;
   const user = input("", null, "输入登录名");
   const password = input("", null, "输入密码", "password");
   password.autocomplete = "new-password";
-  const linked = updating ? [...new Set([...references(saved.config, id), ...references(draft, id)])] : [];
+  const impact = div("credential-impact");
+  impact.setAttribute("aria-live", "polite");
+  const confirm = el("input");
+  confirm.type = "checkbox";
+  let reviewedId;
+  function showReferences() {
+    reviewedId = key.value;
+    confirm.checked = false;
+    impact.replaceChildren();
+    if (!updating && keyError(reviewedId, saved.credentials)) return;
+    const links = credentialReferences(saved.config, draft, reviewedId);
+    if (links.saved.length) {
+      const message = `保存凭据后，${links.saved.length} 条已保存的连接会使用新登录信息，无需再保存配置。`;
+      impact.append(banner(message + "\n" + links.saved.join("、"), "warn"),
+        el("label", "check", confirm, "我已核对受影响的连接"));
+    }
+    if (links.draftOnly.length) impact.append(note(`另有草稿引用此凭据 · ${links.draftOnly.join("、")}`));
+  }
+  key.addEventListener("input", showReferences);
+  showReferences();
   const body = div("stack",
-    linked.length ? banner(`更新将影响以下连接：${linked.join("、")}。`, "warn") : null,
     field("凭据 ID", key, updating ? "ID 保持不变，请重新填写用户名和密码。" : idHint),
-    field("用户名", user), field("密码", password),
+    field("用户名", user), field("密码", password), impact,
     note("凭据单独写入本机加密凭据库，保存后无法在这里查看。放弃配置草稿不会撤销此操作。"));
   modal(updating ? "更新凭据" : "新增凭据", body, updating ? "立即更新" : "保存凭据", () => {
     const value = key.value;
@@ -843,30 +926,48 @@ function credentialForm(id, assignTo) {
     if (error) { modalError(error); key.focus(); return; }
     if (!user.value.trim()) { modalError("请输入用户名。"); user.focus(); return; }
     if (!password.value) { modalError("请输入密码。"); password.focus(); return; }
-    const body = { id: value, userName: user.value, password: password.value };
+    if (value !== reviewedId) showReferences();
+    if (confirm.isConnected && !confirm.checked) {
+      modalError("请先核对已保存的连接，再勾选确认。");
+      confirm.focus();
+      return;
+    }
+    const body = { id: value, userName: user.value, password: password.value,
+      revision: saved.revision, vaultRevision: saved.vaultRevision, mode: updating ? "update" : "create" };
     password.value = "";
-    write("credentials", body, "凭据已保存到本机。", () => {
-      if (assignTo && get(draft.connections, assignTo)) draft.connections[assignTo].credentialId = value;
+    const bind = connection && fold(connection.credentialId) !== fold(value);
+    const message = "凭据已保存到本机。" + (bind ? "已在草稿中选中，请保存配置以更新连接。" : "");
+    write("credentials", body, message, () => {
+      if (!updating) saved.credentials.push(value);
+      if (bind) connection.credentialId = value;
     });
-  }, linked.length > 0);
+  }, updating);
 }
 function removeCredential(id) {
   if (refreshPending || conflict) return feedback("请刷新本机状态并解决配置冲突后再管理凭据。", "warn");
-  const linked = [...new Set([...references(saved.config, id), ...references(draft, id)])];
+  const refs = credentialReferences(saved.config, draft, id);
+  const linked = [...refs.saved, ...refs.draftOnly];
   if (linked.length) {
     modal("凭据仍被使用", note(`已保存的配置或草稿中仍有连接引用此凭据：${linked.join("、")}。请先更换凭据并保存配置。`), "返回", closeDialog);
     return;
   }
   modal(`移除凭据“${id}”？`, note("这会立即从本机凭据库删除登录信息，无法通过放弃草稿恢复。"),
-    "立即移除", () => write("credentials/delete", { id }, "凭据已移除。"), true);
+    "立即移除", () => write("credentials/delete",
+      { id, revision: saved.revision, vaultRevision: saved.vaultRevision }, "凭据已移除。"), true);
 }
 function credentialList() {
+  function showConnection(key) {
+    go("connections", key);
+    const picker = $("[data-field=credentialId]");
+    picker.scrollIntoView({ block: "center" });
+    picker.focus({ preventScroll: true });
+  }
   const add = button("新增凭据", () => credentialForm(), "primary", "add");
   const rows = saved.credentials.map(id => {
     const used = references(draft, id);
     const past = references(saved.config, id).filter(key => !used.includes(key));
     return div("record", div("symbol teal", icon("key")), div("flex",
-      el("h3", "", id), used.length ? div("wrap", used.map(key => button(key, () => go("connections", key), "link"))) : note("草稿中未引用"),
+      el("h3", "", id), used.length ? div("wrap", used.map(key => button(key, () => showConnection(key), "link"))) : note("草稿中未引用"),
       past.length ? note(`保存前仍被引用 · ${past.join("、")}`) : null),
     actions(button("更新", () => credentialForm(id), "", "edit"), iconButton(`移除 ${id}`, () => removeCredential(id), "remove", "red")));
   });
@@ -930,7 +1031,8 @@ function connectionList() {
         div("symbol", icon("server")),
         div("flex", div("wrap", button(id, open, "name"), dirtyHere && badge("草稿"),
           c.tags.map(t => badge(t))),
-        div("meta", code(c.server || "待填写地址"), el("span", "", icon("key"), c.credentialId || "待选凭据")),
+        div("meta", code(c.server || "待填写地址"), el("span", "", icon("key"), c.credentialId || "待选凭据"),
+          c.credentialId && !has(saved.credentials, c.credentialId) ? badge("本机缺少凭据", "caution") : null),
         c.description && note(c.description)),
         div("scope", strong(`${names.length} 个库`), names.length ? summaryBadges(capabilities) : note("待添加")),
         actions(iconButton(`复制 ${id}`, () => addEntry("connections", id), "copy"),
@@ -955,27 +1057,34 @@ function dbDialog(connection, name, copy = false) {
   idDialog(title, Object.keys(c.databases).filter(key => !renaming || key !== name), id => {
     c.databases = renaming ? rename(c.databases, name, id) : { ...c.databases, [id]: model };
     render();
-    [...document.querySelectorAll(".database")].find(node => node.dataset.db === id)?.scrollIntoView({ block: "center" });
+    focusDatabase(id);
   }, { initial: name ?? "", database: true, fields, hint: "仅修改允许访问的库清单，不会创建、重命名或复制实际数据库。" });
 }
 function profileLabel(id, profile) {
   return profile.name && profile.name !== id ? `${profile.name} · ${id}` : id;
 }
-function databaseRow(id, c, name, db, updaters) {
-  const options = Object.entries(profiles()).map(([id, p]) => [id, profileLabel(id, p)]);
+function databaseRow(id, c, name, db, updaters, all, options) {
   const picker = select(profileId(db), options, value => { db.profile = value; changed(); });
+  picker.setAttribute("aria-label", `${name} 的权限模板`);
   const description = div("db-scope");
   const test = button("测试连接", () => {
     if (!canTest(saved.config, draft, saved.builtins, id, name) || conflict || refreshPending) return;
-    write("test", { connection: id, database: name }, "连接测试成功。");
+    write("test", { connection: id, database: name, revision: saved.revision }, "连接测试成功。");
   }, "", "test");
   const state = el("span", "note");
-  updaters.push(() => {
-    const p = get(profiles(), profileId(db));
-    description.replaceChildren(summaryBadges(p));
-    if (p) description.append(button("查看模板", () => go("profiles", profileId(db)), "link"));
-    test.disabled = conflict || refreshPending || !canTest(saved.config, draft, saved.builtins, id, name);
-    state.textContent = test.disabled ? (conflict || refreshPending ? "刷新后可测试" : "保存后可测试") : "测试已保存目标";
+  let shownProfile;
+  updaters.push(eligible => {
+    const key = profileId(db);
+    if (shownProfile !== key) {
+      shownProfile = key;
+      const p = get(all, key);
+      description.replaceChildren(summaryBadges(p));
+      if (p) description.append(button("查看模板", () => go("profiles", key), "link"));
+    }
+    const disabled = conflict || refreshPending || !eligible(name);
+    const message = disabled ? (conflict || refreshPending ? "刷新后可测试" : "保存后可测试") : "测试已保存目标";
+    if (test.disabled !== disabled) test.disabled = disabled;
+    if (state.textContent !== message) state.textContent = message;
   });
   const remove = () => confirmAction(`从连接移除“${name}”？`, "保存后，此连接将无法再访问该库。实际数据库不受影响。", "移除", () => {
     delete c.databases[name];
@@ -997,6 +1106,8 @@ function connectionEditor() {
   const id = route.id;
   const c = current();
   const updaters = [];
+  const all = profiles();
+  const options = Object.entries(all).map(([key, p]) => [key, profileLabel(key, p)]);
   const driverWarning = div("");
   const attach = button("新增凭据", () => credentialForm(undefined, id), "quiet", "add");
   const credentials = select(c.credentialId, saved.credentials.map(key => [key, key]),
@@ -1006,13 +1117,14 @@ function connectionEditor() {
   const dbs = Object.entries(c.databases);
   const list = mark(section(heading(`数据库 · ${dbs.length}`, button("添加数据库", () => dbDialog(id), "", "add")),
     !draft.toolGroups.includes("lowcode") && note("基础设置中的低代码工具组未启用。可以预先选择扩展，启用工具组后才可使用。"),
-    dbs.length ? div("db-list", dbs.map(([name, db]) => databaseRow(id, c, name, db, updaters))) :
+    dbs.length ? div("db-list", dbs.map(([name, db]) => databaseRow(id, c, name, db, updaters, all, options))) :
       banner("请添加至少一个数据库，未列出的库不可访问。新增库默认使用只读模板。")), "databases");
   updateDetails = () => {
     driverWarning.replaceChildren();
     if (!c.driver.encrypt || c.driver.trustServerCertificate)
       driverWarning.append(banner("关闭加密或跳过证书验证可能暴露登录信息，请核对服务器安全设置。", "warn"));
-    updaters.forEach(update => update());
+    const eligible = connectionTestEligibility(saved.config, draft, saved.builtins, id);
+    updaters.forEach(update => update(eligible));
   };
   return div("stack", section(heading("连接信息", editActions()),
     div("grid two", textField(c, "server", "服务器", "主机名,端口 或 主机名\\实例名", "只填服务器地址，最长 256 个字符。"),

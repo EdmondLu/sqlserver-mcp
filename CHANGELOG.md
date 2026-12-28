@@ -4,6 +4,9 @@ All notable changes to this project are documented here.
 
 ## 4.0.0 - Unreleased
 
+- Check configuration and vault revisions in local management. Reject stale credential changes and connection tests, preserve draft bindings through failed refreshes and show shared credential references before saving.
+- Show the full procedure and deployment scope when permissions activate a preset. Keep keyboard focus on the selected database and reuse connection checks across its database list.
+
 - Keep `SQL_CONNECTION_FAILED` and report the driver error number and connection failure reason. Distinguish rejected logins, database access, network, TLS and connection timeouts in MCP and local connection tests.
 
 - Focus DyncUI inspections on requested fields and their associated scripts. Use `detailLevel="full"` to retain other page evidence when passing `fields`.

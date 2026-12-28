@@ -22,6 +22,13 @@ internal sealed class ConfigStore(string path)
 
     public static string Revision(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
 
+    public V4Config ReadExpected(string revision)
+    {
+        var snapshot = Read(allowMissing: true);
+        if (snapshot.Revision != revision) throw ManagementConflict.Create();
+        return snapshot.Config;
+    }
+
     // Hot permission revocations must be seen even when a writer preserves length and mtime.
     public byte[]? ReadBytes(bool allowMissing = false)
     {
@@ -88,8 +95,7 @@ internal sealed class ConfigStore(string path)
         if (bytes.Length > MaxBytes) throw V4Config.Invalid("Configuration is too large.");
         Exclusive(() =>
         {
-            if (Read(allowMissing: true).Revision != revision)
-                throw V4Config.Invalid("Configuration changed since it was opened. Refresh before saving.");
+            ReadExpected(revision);
             var temporary = FilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
             if (!OperatingSystem.IsWindows()) options.UnixCreateMode = PrivateFile;

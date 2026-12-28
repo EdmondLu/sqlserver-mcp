@@ -27,32 +27,34 @@ public sealed class CredentialVault : IWindowsCredentialReader
         return vault?.Payload.Read(target) ?? throw NotFound();
     });
 
-    public IReadOnlyList<string> ListIds() => Protect(() =>
+    public IReadOnlyList<string> ListIds() => ListSnapshot().Ids;
+
+    // Same representation as VaultFile.Revision(), using the exact envelope we opened.
+    private static string Revision(byte[]? envelope) =>
+        envelope is null ? "missing" : Convert.ToHexString(SHA256.HashData(envelope));
+
+    internal (IReadOnlyList<string> Ids, string Revision) ListSnapshot() => Protect(() =>
     {
-        using var vault = Open(_file.Read());
-        return vault?.Payload.ListIds() ?? [];
+        var original = _file.Read();
+        using var vault = Open(original);
+        return (vault?.Payload.ListIds() ?? [], Revision(original));
     });
 
-    public void Set(string id, string userName, string password)
+    public void Set(string id, string userName, string password) =>
+        Update(id, new WindowsCredential(userName, password));
+
+    public void Remove(string id) => Update(id, null);
+
+    internal void Update(string id, WindowsCredential? replacement, Action<string, bool>? check = null) => Protect(() =>
     {
         ValidateId(id);
-        if (string.IsNullOrWhiteSpace(userName) || string.IsNullOrEmpty(password))
+        if (replacement is not null &&
+            (string.IsNullOrWhiteSpace(replacement.UserName) || string.IsNullOrEmpty(replacement.Password)))
         {
             throw new SqlMcpException(ErrorCodes.ConfigInvalid, "A credential requires a user name and password.");
         }
 
-        Update(id, new WindowsCredential(userName, password));
-    }
-
-    public void Remove(string id)
-    {
-        ValidateId(id);
-        Update(id, null);
-    }
-
-    private void Update(string id, WindowsCredential? replacement) => Protect(() =>
-    {
-        if (replacement is null && !_file.Exists())
+        if (check is null && replacement is null && !_file.Exists())
         {
             throw NotFound();
         }
@@ -61,7 +63,9 @@ public sealed class CredentialVault : IWindowsCredentialReader
         using var writer = _file.AcquireWriter();
         var original = _file.Read();
         using var current = Open(original);
-        var plaintext = (current?.Payload ?? new VaultPayload(default)).Change(id, replacement);
+        var payload = current?.Payload ?? new VaultPayload(default);
+        check?.Invoke(Revision(original), payload.Contains(id));
+        var plaintext = payload.Change(id, replacement);
         try
         {
             using var created = current is null ? Unlock(Guid.NewGuid(), create: true) : null;

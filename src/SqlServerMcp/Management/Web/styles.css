@@ -308,6 +308,8 @@ input[type=checkbox] { accent-color: var(--blue); width: 17px; height: 17px; mar
 .number span { color: var(--dim); font-size: .84rem; position: absolute; right: 12px; top: 50%; transform: translateY(-50%) }
 .credential-picker { position: relative }
 .credential-picker button { position: absolute; right: -7px; top: -7px; color: var(--blue); font-size: .8rem; min-height: 28px }
+.credential-impact:empty { display: none }
+.credential-impact { display: grid; gap: 10px }
 .check, .toggle { display: flex; gap: 10px; align-items: start; cursor: pointer }
 .check-copy { font-size: .89rem }
 .check-copy small { display: block; color: var(--dim); font-size: .79rem; margin-top: 2px; font-weight: 400 }
@@ -487,7 +489,7 @@ dialog form { display: flex; flex-direction: column; max-height: inherit }
   :root { --space: 12px }
   .brand { gap: 7px; font-size: .81rem }
   .brand svg { width: 27px }
-  .permission-grid { grid-template-columns: 1fr }
+  .permission-grid, .grid.three { grid-template-columns: 1fr }
   header button { font-size: .79rem }
   .record .symbol { display: none }
   .record { grid-template-columns: 0 minmax(0, 1fr) auto; padding-left: 4px }

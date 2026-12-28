@@ -6,7 +6,16 @@ namespace SqlServerMcp.Management;
 
 public sealed record ManagementState(V4Config Config,
     IReadOnlyDictionary<string, PermissionProfile> Builtins,
-    IReadOnlyList<string> Credentials, string Revision, string Activation);
+    IReadOnlyList<string> Credentials, string Revision, string VaultRevision, string Activation);
+
+internal enum CredentialMode { Create, Update, Delete }
+
+internal static class ManagementConflict
+{
+    internal const string Code = "MANAGEMENT_CONFLICT";
+    internal const string Message = "配置或凭据状态已变化，请刷新后核对并重试。";
+    internal static SqlMcpException Create() => new(Code, Message);
+}
 
 /// <summary>Host-neutral local administration API. Never register as an MCP tool.</summary>
 public sealed class ManagementService
@@ -25,8 +34,10 @@ public sealed class ManagementService
     public ManagementState GetState()
     {
         var (config, revision) = _store.Read(allowMissing: true);
-        return new(config, PermissionProfile.Builtins(), _vault.ListIds(), revision,
-            "策略与凭据支持下次请求生效。连接名、工具组或日志设置变更需重启 MCP 并刷新工具列表。保存后可用 list_connections 核对生效版本。");
+        var (ids, vaultRevision) = _vault.ListSnapshot();
+        return new(config, PermissionProfile.Builtins(), ids, revision, vaultRevision,
+            "连接 ID、工具组或日志设置变更后，请重启 MCP 并刷新工具列表。其他设置和凭据在下次请求时生效。" +
+            "连接测试只验证保存的目标。用 list_connections 核对生效版本，换密不改变配置版本。");
     }
 
     public void SaveConfig(V4Config config, string revision) => _store.Save(config, revision);
@@ -37,21 +48,48 @@ public sealed class ManagementService
         _store.Exclusive(() => _vault.Set(id, userName, password));
     }
 
+    internal void ChangeWebCredential(string id, CredentialMode mode, WindowsCredential? value,
+        string revision, string vaultRevision)
+    {
+        if (!V4Config.ValidId(id)) throw V4Config.Invalid("Invalid credential ID.");
+        if ((mode == CredentialMode.Delete) != (value is null)) throw V4Config.Invalid("Invalid credential operation.");
+        _store.Exclusive(() =>
+        {
+            var config = _store.ReadExpected(revision);
+            _vault.Update(id, value, (currentRevision, exists) =>
+            {
+                var requiresExisting = mode != CredentialMode.Create;
+                if (currentRevision != vaultRevision || exists != requiresExisting)
+                    throw ManagementConflict.Create();
+                if (mode == CredentialMode.Delete) EnsureUnreferenced(config, id);
+            });
+        });
+    }
+
+    private static void EnsureUnreferenced(V4Config config, string id)
+    {
+        if (config.Connections.Values.Any(c => string.Equals(c.CredentialId, id, StringComparison.OrdinalIgnoreCase)))
+            throw V4Config.Invalid("This credential is still referenced by a saved connection.");
+    }
+
     public void RemoveCredential(string id)
     {
         if (!V4Config.ValidId(id)) throw V4Config.Invalid("Invalid credential ID.");
         _store.Exclusive(() =>
         {
-            var (config, _) = _store.Read(allowMissing: true);
-            if (config.Connections.Values.Any(c => string.Equals(c.CredentialId, id, StringComparison.OrdinalIgnoreCase)))
-                throw V4Config.Invalid("This credential is still referenced by a saved connection.");
+            EnsureUnreferenced(_store.Read(allowMissing: true).Config, id);
             _vault.Remove(id);
         });
     }
 
-    public async Task TestAsync(string connection, string database, CancellationToken cancellationToken)
+    public Task TestAsync(string connection, string database, CancellationToken cancellationToken) =>
+        TestAsync(_store.Read().Config, connection, database, cancellationToken);
+
+    internal Task TestAsync(string connection, string database, string revision, CancellationToken cancellationToken) =>
+        TestAsync(_store.ReadExpected(revision), connection, database, cancellationToken);
+
+    private async Task TestAsync(V4Config config, string connection, string database, CancellationToken cancellationToken)
     {
-        var (config, _) = _store.Read();
         var target = config.Targets(_store.FilePath).SingleOrDefault(o =>
             o.ConnectionName == connection && o.Database == database);
         if (target is null) throw V4Config.Invalid("Select a saved connection and database.");

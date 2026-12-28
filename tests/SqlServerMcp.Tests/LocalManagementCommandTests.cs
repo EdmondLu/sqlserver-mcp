@@ -11,21 +11,28 @@ internal sealed class LocalManagementStub
     internal int Reads { get; private set; }
     internal (V4Config Config, string Revision)? Saved { get; private set; }
     internal (string Id, string UserName, string Password)? Credential { get; private set; }
+    internal (string Revision, string VaultRevision, CredentialMode Mode)? WebWrite { get; private set; }
     internal string? Removed { get; private set; }
-    internal (string Connection, string Database, CancellationToken Cancellation)? Tested { get; private set; }
+    internal (string Connection, string Database, string Revision, CancellationToken Cancellation)? Tested { get; private set; }
 
     internal LocalManagementActions Actions => new(
         () =>
         {
             Reads++;
-            return new ManagementState(V4Config.Empty(), PermissionProfile.Builtins(), ["sample"], "r1", "activation");
+            return new ManagementState(V4Config.Empty(), PermissionProfile.Builtins(), ["sample"], "r1", "v1", "activation");
         },
         (config, revision) => Saved = (config, revision),
         (id, userName, password) => Credential = (id, userName, password),
-        id => Removed = id,
-        (connection, database, cancellation) =>
+        (id, mode, value, revision, vaultRevision) =>
         {
-            Tested = (connection, database, cancellation);
+            if (value is null) Removed = id;
+            else Credential = (id, value.UserName, value.Password);
+            WebWrite = (revision, vaultRevision, mode);
+        },
+        id => Removed = id,
+        (connection, database, revision, cancellation) =>
+        {
+            Tested = (connection, database, revision, cancellation);
             return Task.CompletedTask;
         });
 }
@@ -73,6 +80,7 @@ public sealed class LocalManagementCommandTests
     public async Task SetUsesPromptOrExplicitOneTimeImportAndNeverPrintsEitherValue()
     {
         Assert.Equal(0, await RunAsync(["cred", "set", "example"]));
+        Assert.Null(_stub.WebWrite);
         Assert.Equal(1, _prompts);
         Assert.Null(_imported);
         Assert.Equal(("example", "sample-user", "  synthetic-value  "), _stub.Credential);

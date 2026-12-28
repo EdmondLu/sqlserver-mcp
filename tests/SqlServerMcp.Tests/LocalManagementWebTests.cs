@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Credentials;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Management;
 
@@ -13,7 +14,8 @@ public sealed class LocalManagementWebTests
     private const int Port = 32123;
     private const string Host = "127.0.0.1:32123";
     private const string Origin = "http://" + Host;
-    private const string Credentials = """{"id":"sample","userName":"sample-user","password":"  synthetic-value  "}""";
+    private const string Credentials = """{"id":"sample","userName":"sample-user","password":"  synthetic-value  ","revision":"r1","vaultRevision":"v1","mode":"update"}""";
+    private const string Target = """{"connection":"sample","database":"example","revision":"r1"}""";
 
     private sealed class Clock : TimeProvider
     {
@@ -87,6 +89,43 @@ public sealed class LocalManagementWebTests
         Assert.Equal("no-store", response.Headers.CacheControl.ToString());
     }
 
+    private static void CheckConflict(HttpResponse response)
+    {
+        CheckError(409, response);
+        Assert.Equal("配置或凭据状态已变化，请刷新后核对并重试。", Json(response).GetProperty("error").GetString());
+    }
+
+    private sealed class MemoryKeys : IVaultKeyStore
+    {
+        private readonly Dictionary<Guid, byte[]> _keys = new();
+        internal Action? OnRead { get; set; }
+        public void Create(Guid keyId, byte[] key) => _keys.Add(keyId, key.ToArray());
+        public void Read(Guid keyId, byte[] destination)
+        {
+            _keys[keyId].CopyTo(destination, 0);
+            OnRead?.Invoke();
+        }
+    }
+
+    private sealed class LocalStore : IDisposable
+    {
+        private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("management-web-");
+        internal MemoryKeys Keys { get; } = new();
+        internal VaultFile File { get; }
+        internal CredentialVault Vault { get; }
+        internal ManagementService Manager { get; }
+
+        internal LocalStore()
+        {
+            var store = new ConfigStore(Path.Combine(_directory.FullName, "config.json"));
+            File = new VaultFile(store.VaultPath);
+            Vault = new CredentialVault(store.VaultPath, Keys);
+            Manager = new ManagementService(store, Vault);
+        }
+
+        public void Dispose() => _directory.Delete(recursive: true);
+    }
+
     private async Task LoginAsync()
     {
         var entry = _session.EntryToken!;
@@ -120,11 +159,12 @@ public sealed class LocalManagementWebTests
         var result = await SendAsync("/api/state");
         Assert.Equal(200, result.StatusCode);
         var data = Json(result);
-        Assert.Equal(6, data.EnumerateObject().Count());
+        Assert.Equal(7, data.EnumerateObject().Count());
         Assert.Equal(1, data.GetProperty("config").GetProperty("configVersion").GetInt32());
         Assert.True(data.GetProperty("builtins").TryGetProperty("readonly", out _));
         Assert.Equal("sample", Assert.Single(data.GetProperty("credentials").EnumerateArray()).GetString());
         Assert.Equal("r1", data.GetProperty("revision").GetString());
+        Assert.Equal("v1", data.GetProperty("vaultRevision").GetString());
         Assert.Equal("activation", data.GetProperty("activation").GetString());
         Assert.Equal(_csrf, data.GetProperty("csrf").GetString());
         Assert.DoesNotContain("password", Body(result), StringComparison.OrdinalIgnoreCase);
@@ -206,6 +246,159 @@ public sealed class LocalManagementWebTests
     }
 
     [Fact]
+    public async Task ConcurrentCreatesHaveOneWinnerAndUpdateRequiresAnExistingId()
+    {
+        await LoginAsync();
+        using var local = new LocalStore();
+        var api = new LocalWebApi(new LocalManagementActions(local.Manager), _session, _clock);
+        var state = local.Manager.GetState();
+        var revision = state.Revision;
+        var vaultRevision = state.VaultRevision;
+        Assert.Equal("new", revision);
+        Assert.Equal("missing", vaultRevision);
+        Task<HttpResponse> Write(string id, string userName, string mode) =>
+            SendAsync("/api/credentials", JsonSerializer.Serialize(new
+            {
+                id, userName, password = "synthetic-value", revision, vaultRevision, mode
+            }), api: api);
+
+        var results = await Task.WhenAll(
+            Task.Run(() => Write("shared", "first", "create")),
+            Task.Run(() => Write("SHARED", "second", "create")));
+        Assert.Single(results, r => r.StatusCode == 200);
+        CheckConflict(Assert.Single(results, r => r.StatusCode != 200));
+        Assert.Equal(results[0].StatusCode == 200 ? "first" : "second",
+            local.Vault.ReadGenericCredential("shared").UserName);
+        CheckConflict(await Write("another", "stale", "create"));
+        vaultRevision = local.Manager.GetState().VaultRevision;
+        CheckConflict(await Write("Shared", "duplicate", "create"));
+        Assert.Equal(200, (await Write("Shared", "replacement", "update")).StatusCode);
+        Assert.Equal("replacement", local.Vault.ReadGenericCredential("shared").UserName);
+        local.Manager.RemoveCredential("SHARED");
+        vaultRevision = local.Manager.GetState().VaultRevision;
+        CheckConflict(await Write("shared", "stale", "update"));
+        CheckConflict(await SendAsync("/api/credentials/delete",
+            JsonSerializer.Serialize(new { id = "shared", revision, vaultRevision }), api: api));
+        Assert.Empty(local.Manager.GetState().Credentials);
+    }
+
+    [Fact]
+    public async Task StateReportsIdsAndCiphertextRevisionFromOneSnapshot()
+    {
+        await LoginAsync();
+        using var local = new LocalStore();
+        var api = new LocalWebApi(new LocalManagementActions(local.Manager), _session, _clock);
+        local.Manager.SetCredential("first", "private-user", "synthetic-value");
+        var original = local.File.Revision();
+        // Publish a second envelope after the first has been read, during key lookup.
+        local.Keys.OnRead = () =>
+        {
+            local.Keys.OnRead = null;
+            local.Manager.SetCredential("second", "private-user", "synthetic-value");
+        };
+        var response = await SendAsync("/api/state", api: api);
+        var state = Json(response);
+        Assert.Equal("first", Assert.Single(state.GetProperty("credentials").EnumerateArray()).GetString());
+        Assert.Equal(original, state.GetProperty("vaultRevision").GetString());
+        Assert.DoesNotContain("private-user", Body(response));
+        Assert.DoesNotContain("synthetic-value", Body(response));
+        var latest = local.Manager.GetState();
+        Assert.Equal(["first", "second"], latest.Credentials);
+        Assert.NotEqual(original, latest.VaultRevision);
+        Assert.Equal(local.File.Revision(), latest.VaultRevision);
+        local.Manager.SetCredential("second", "private-user", "synthetic-value");
+        Assert.NotEqual(latest.VaultRevision, local.Manager.GetState().VaultRevision);
+    }
+
+    [Fact]
+    public async Task RotationRejectsStaleUpdateAndDeleteWithoutChangingTheNewCredential()
+    {
+        await LoginAsync();
+        using var local = new LocalStore();
+        var manager = local.Manager;
+        var api = new LocalWebApi(new LocalManagementActions(manager), _session, _clock);
+        manager.SaveConfig(V4Config.Empty(), "new");
+        manager.SetCredential("shared", "example", "value-A");
+        var before = manager.GetState();
+        var revision = before.Revision;
+        Task<HttpResponse> Update(string vaultRevision, string password) =>
+            SendAsync("/api/credentials", JsonSerializer.Serialize(new
+            {
+                id = "shared", mode = "update", userName = "example", password, revision, vaultRevision
+            }), api: api);
+        Task<HttpResponse> Delete(string vaultRevision) => SendAsync("/api/credentials/delete",
+            JsonSerializer.Serialize(new { id = "SHARED", revision, vaultRevision }), api: api);
+
+        Assert.Equal(200, (await Update(before.VaultRevision, "value-B")).StatusCode);
+        var after = manager.GetState();
+        Assert.Equal(revision, after.Revision);
+        Assert.NotEqual(before.VaultRevision, after.VaultRevision);
+        CheckConflict(await Update(before.VaultRevision, "value-C"));
+        CheckConflict(await Delete(before.VaultRevision));
+        Assert.Equal(after.VaultRevision, local.File.Revision());
+        Assert.Equal("value-B", local.Vault.ReadGenericCredential("shared").Password);
+        Assert.Equal(200, (await Delete(after.VaultRevision)).StatusCode);
+        Assert.Empty(manager.GetState().Credentials);
+    }
+
+    [Fact]
+    public async Task ChangedServerRejectsStaleTestsAndWritesBeforeUsingCredentials()
+    {
+        await LoginAsync();
+        using var local = new LocalStore();
+        var manager = local.Manager;
+        var api = new LocalWebApi(new LocalManagementActions(manager), _session, _clock);
+        static V4Config Config(string server)
+        {
+            var config = V4Config.Empty();
+            config.Connections["sample"] = new ConnectionDefinition
+            {
+                Server = server, CredentialId = "missing", Databases = new() { ["example"] = new() }
+            };
+            return config;
+        }
+
+        manager.SaveConfig(Config("old.invalid"), "new");
+        var state = manager.GetState();
+        Assert.Contains("list_connections", state.Activation);
+        Assert.Contains("连接测试", state.Activation);
+        manager.SaveConfig(Config("changed.invalid"), state.Revision);
+
+        Task<HttpResponse> Test(string revision) => SendAsync("/api/test",
+            JsonSerializer.Serialize(new { connection = "sample", database = "example", revision }), api: api);
+        CheckConflict(await Test(state.Revision));
+        var missing = await Test(manager.GetState().Revision);
+        CheckError(400, missing);
+        Assert.Contains("找不到", Json(missing).GetProperty("error").GetString());
+
+        CheckConflict(await SendAsync("/api/config",
+            JsonSerializer.Serialize(new { state.Config, state.Revision }, V4Config.JsonOptions), api: api));
+        manager.SetCredential("existing", "original", "synthetic-value");
+        var vaultRevision = manager.GetState().VaultRevision;
+        CheckConflict(await SendAsync("/api/credentials/delete",
+            JsonSerializer.Serialize(new { id = "existing", revision = state.Revision, vaultRevision }), api: api));
+        foreach (var (id, mode) in new[] { ("fresh", "create"), ("existing", "update") })
+        {
+            CheckConflict(await SendAsync("/api/credentials", JsonSerializer.Serialize(new
+            {
+                id, mode, userName = "stale", password = "synthetic-secret", revision = state.Revision, vaultRevision
+            }), api: api));
+        }
+        Assert.Equal("existing", Assert.Single(manager.GetState().Credentials));
+        Assert.Equal("original", local.Vault.ReadGenericCredential("existing").UserName);
+
+        manager.SetCredential("MISSING", "referenced", "synthetic-value");
+        var current = manager.GetState();
+        var blocked = await SendAsync("/api/credentials/delete", JsonSerializer.Serialize(new
+        {
+            id = "missing", revision = current.Revision, vaultRevision = current.VaultRevision
+        }), api: api);
+        CheckError(400, blocked);
+        Assert.Contains("still referenced", Json(blocked).GetProperty("error").GetString());
+        Assert.Equal(current.VaultRevision, local.File.Revision());
+    }
+
+    [Fact]
     public async Task WritesForwardOnlyValidatedFieldsAndRetainPasswordWhitespace()
     {
         await LoginAsync();
@@ -214,9 +407,8 @@ public sealed class LocalManagementWebTests
         HttpResponse[] results = [
             await SendAsync("/api/config", config),
             await SendAsync("/api/credentials", Credentials),
-            await SendAsync("/api/test", """{"connection":"sample","database":"example"}""",
-                c => c.RequestAborted = cts.Token),
-            await SendAsync("/api/credentials/delete", """{"id":"sample"}""")
+            await SendAsync("/api/test", Target,
+                c => c.RequestAborted = cts.Token)
         ];
         foreach (var result in results)
         {
@@ -227,7 +419,13 @@ public sealed class LocalManagementWebTests
         Assert.Equal("r1", _stub.Saved?.Revision);
         Assert.Equal(1, _stub.Saved?.Config.ConfigVersion);
         Assert.Equal(("sample", "sample-user", "  synthetic-value  "), _stub.Credential);
-        Assert.Equal(("sample", "example", cts.Token), _stub.Tested);
+        Assert.Equal(("r1", "v1", CredentialMode.Update), _stub.WebWrite);
+        Assert.Equal(("sample", "example", "r1", cts.Token), _stub.Tested);
+        var delete = await SendAsync("/api/credentials/delete", """{"id":"sample","revision":"r2","vaultRevision":"v2"}""");
+        Assert.Equal(200, delete.StatusCode);
+        Assert.Equal("message", Assert.Single(Json(delete).EnumerateObject()).Name);
+        Assert.DoesNotContain("synthetic-value", Body(delete));
+        Assert.Equal(("r2", "v2", CredentialMode.Delete), _stub.WebWrite);
         Assert.Equal("sample", _stub.Removed);
     }
 
@@ -235,12 +433,25 @@ public sealed class LocalManagementWebTests
     [InlineData("/api/config", """{"config":{"configVersion":1,"connections":{},"password":"hidden"},"revision":"r1"}""")]
     [InlineData("/api/config", """{"config":{"configVersion":1,"connections":{}}}""")]
     [InlineData("/api/config", """{"config":null,"revision":"r1"}""")]
-    [InlineData("/api/credentials", """{"id":"a","id":"b","userName":"name","password":"hidden"}""")]
-    [InlineData("/api/credentials", """{"id":"a","userName":"name","password":null}""")]
-    [InlineData("/api/credentials/delete", """{"Id":"a"}""")]
-    [InlineData("/api/credentials/delete", """{"id":""}""")]
-    [InlineData("/api/test", """{"connection":"a","database":"b","server":"hidden"}""")]
-    [InlineData("/api/test", """{"connection":"a","database":"b","password":"hidden"}""")]
+    [InlineData("/api/credentials", """{"id":"a","id":"b","userName":"name","password":"hidden","mode":"update","revision":"r1","vaultRevision":"v1"}""")]
+    [InlineData("/api/credentials", """{"id":"a","userName":"name","password":null,"mode":"update","revision":"r1","vaultRevision":"v1"}""")]
+    [InlineData("/api/credentials", """{"id":"a","userName":"name","password":"hidden","mode":"create","vaultRevision":"v1"}""")]
+    [InlineData("/api/credentials", """{"id":"a","userName":"name","password":"hidden","mode":"update","revision":" ","vaultRevision":"v1"}""")]
+    [InlineData("/api/credentials", """{"id":"a","userName":"name","password":"hidden","revision":"r1","vaultRevision":"v1"}""")]
+    [InlineData("/api/credentials", """{"id":"a","userName":"name","password":"hidden","mode":"upsert","revision":"r1","vaultRevision":"v1"}""")]
+    [InlineData("/api/credentials", """{"id":"a","userName":"name","password":"hidden","mode":"Create","revision":"r1","vaultRevision":"v1"}""")]
+    [InlineData("/api/credentials/delete", """{"Id":"a","revision":"r1","vaultRevision":"v1"}""")]
+    [InlineData("/api/credentials/delete", """{"id":"","revision":"r1","vaultRevision":"v1"}""")]
+    [InlineData("/api/credentials", """{"id":"a","userName":"name","password":"hidden","mode":"create","revision":"r1"}""")]
+    [InlineData("/api/credentials", """{"id":"a","userName":"name","password":"hidden","mode":"update","revision":"r1","vaultRevision":" "}""")]
+    [InlineData("/api/credentials/delete", """{"id":"a","revision":"r1"}""")]
+    [InlineData("/api/credentials/delete", """{"id":"a","vaultRevision":"v1"}""")]
+    [InlineData("/api/credentials/delete", """{"id":"a","revision":" ","vaultRevision":"v1"}""")]
+    [InlineData("/api/credentials/delete", """{"id":"a","revision":"r1","vaultRevision":""}""")]
+    [InlineData("/api/test", """{"connection":"a","database":"b","revision":"r1","server":"hidden"}""")]
+    [InlineData("/api/test", """{"connection":"a","database":"b","revision":"r1","password":"hidden"}""")]
+    [InlineData("/api/test", """{"connection":"a","database":"b"}""")]
+    [InlineData("/api/test", """{"connection":"a","database":"b","revision":""}""")]
     [InlineData("/api/test", "null")]
     [InlineData("/api/test", "{")]
     public async Task InvalidBodiesFailClosedWithoutEchoingInput(string path, string body)
@@ -279,9 +490,9 @@ public sealed class LocalManagementWebTests
         var failure = SqlConnectionFailure.Create([18456], new Exception("synthetic-private-detail"));
         var api = new LocalWebApi(_stub.Actions with
         {
-            TestAsync = (_, _, _) => throw failure
+            TestAsync = (_, _, _, _) => throw failure
         }, _session, _clock);
-        var result = await SendAsync("/api/test", """{"connection":"sample","database":"example"}""", api: api);
+        var result = await SendAsync("/api/test", Target, api: api);
         CheckError(400, result);
         var message = Json(result).GetProperty("error").GetString();
         Assert.Contains("18456", message);
@@ -296,7 +507,7 @@ public sealed class LocalManagementWebTests
         await LoginAsync();
         LocalWebApi Failing(Exception ex) => new(_stub.Actions with
         {
-            SetCredential = (_, _, _) => throw ex
+            ChangeWebCredential = (_, _, _, _, _) => throw ex
         }, _session, _clock);
 
         var safe = new SqlMcpException("TEST", "safe message", "synthetic-value", "private hint");
@@ -329,12 +540,11 @@ public sealed class LocalManagementWebTests
         Assert.True(denied.Headers.ContainsKey("Retry-After"));
         _clock.Ticks += TimeSpan.FromMinutes(1).Ticks;
         await LoginAsync();
-        const string target = """{"connection":"sample","database":"example"}""";
         for (var test = 0; test < 12; test++)
         {
-            Assert.Equal(200, (await SendAsync("/api/test", target)).StatusCode);
+            Assert.Equal(200, (await SendAsync("/api/test", Target)).StatusCode);
         }
-        CheckError(429, await SendAsync("/api/test", target));
+        CheckError(429, await SendAsync("/api/test", Target));
         Assert.Equal(200, (await SendAsync("/api/state")).StatusCode);
     }
 

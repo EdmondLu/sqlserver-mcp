@@ -34,6 +34,7 @@ internal sealed class VaultPayload
     }
 
     internal string[] ListIds() => _entries.Keys.Order(StringComparer.OrdinalIgnoreCase).ToArray();
+    internal bool Contains(string id) => _entries.ContainsKey(id);
 
     internal WindowsCredential Read(string id) =>
         _entries.TryGetValue(id, out var entry)
