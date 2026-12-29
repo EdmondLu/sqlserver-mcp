@@ -1,5 +1,6 @@
 using System.Globalization;
 using static SqlServerMcp.Core.SqlText;
+using static SqlServerMcp.Sql.MetadataPatterns;
 using static SqlServerMcp.Sql.ModuleDiff;
 using static SqlServerMcp.Sql.ModuleRisk;
 using static SqlServerMcp.Sql.ModuleSlices;

@@ -1,22 +1,13 @@
 using System.Data;
 using System.Text.RegularExpressions;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
+using static SqlServerMcp.Sql.MetadataPatterns;
 using static SqlServerMcp.Sql.ModuleSlices;
 
 namespace SqlServerMcp.Sql;
 
 internal static class ModuleText
 {
-    internal static readonly Regex SqlBatchSeparatorRegex = new(@"^\s*GO(?:\s+\d+)?\s*;?\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-    internal static readonly Regex SqlModuleCreateRegex = new(
-        @"^\s*(?:CREATE\s+OR\s+ALTER|CREATE|ALTER)\s+(PROC(?:EDURE)?|FUNCTION|VIEW|TRIGGER)\b",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-    internal static readonly Regex SqlSessionSetRegex = new(
-        @"^\s*SET\s+(?:ANSI_NULLS|QUOTED_IDENTIFIER|NOCOUNT)\s+(?:ON|OFF)\s*;?\s*$",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
     internal static string NormalizeTextForComparison(string text)
     {
         return string.Join(

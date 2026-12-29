@@ -4,6 +4,7 @@ using SqlServerMcp.Core;
 using SqlServerMcp.DataAccess;
 using static SqlServerMcp.Sql.ColumnSuggestions;
 using static SqlServerMcp.Sql.ErrorReferences;
+using static SqlServerMcp.Sql.MetadataPatterns;
 
 namespace SqlServerMcp.Features.Metadata;
 

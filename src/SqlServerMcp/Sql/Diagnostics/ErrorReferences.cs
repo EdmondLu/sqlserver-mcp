@@ -2,24 +2,13 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 using static SqlServerMcp.Sql.ColumnSuggestions;
+using static SqlServerMcp.Sql.MetadataPatterns;
 using static SqlServerMcp.Sql.ModuleRisk;
 
 namespace SqlServerMcp.Sql;
 
 internal static class ErrorReferences
 {
-    private static readonly Regex Sql207InvalidColumnRegex = new(
-        @"(?:Invalid column name\s+'(?<value>[^']+)'|列名\s*'(?<value>[^']+)'\s*无效)",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
-
-    internal static readonly Regex QuotedReferenceRegex = new(
-        @"'(?<value>[^']+)'",
-        RegexOptions.CultureInvariant | RegexOptions.Compiled);
-
-    private static readonly Regex FallbackReferencedTableRegex = new(
-        @"\b(?:FROM|JOIN)\s+(?<target>(?:\[(?:[^\]\r\n]|\]\])+\]|[\p{L}_][\p{L}\p{N}_$#@]*)(?:\s*\.\s*(?:\[(?:[^\]\r\n]|\]\])+\]|[\p{L}_][\p{L}\p{N}_$#@]*)?)*)",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
-
     internal static string[] ExtractInvalidColumnNames(string? message)
     {
         if (string.IsNullOrWhiteSpace(message))

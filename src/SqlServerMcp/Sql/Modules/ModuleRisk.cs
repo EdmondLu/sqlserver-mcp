@@ -1,5 +1,6 @@
 using System.Data;
 using System.Text.RegularExpressions;
+using static SqlServerMcp.Sql.MetadataPatterns;
 using static SqlServerMcp.Sql.ModuleDiff;
 using static SqlServerMcp.Sql.ModuleSlices;
 
@@ -7,10 +8,6 @@ namespace SqlServerMcp.Sql;
 
 internal static class ModuleRisk
 {
-    private static readonly Regex SqlIdentifierCandidateRegex = new(
-        @"\[[^\]\r\n]+\]|[@#]?[\p{L}_][\p{L}\p{N}_$#@]*",
-        RegexOptions.CultureInvariant | RegexOptions.Compiled);
-
     internal static readonly HashSet<string> SqlIdentifierKeywords = new(StringComparer.OrdinalIgnoreCase)
     {
         "ADD", "ALL", "ALTER", "AND", "AS", "ASC", "BEGIN", "BY", "CASE", "CATCH", "COMMIT", "CREATE",

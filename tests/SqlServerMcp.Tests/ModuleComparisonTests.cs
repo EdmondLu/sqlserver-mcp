@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Reflection;
+using System.Runtime.Loader;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
@@ -6,6 +9,41 @@ namespace SqlServerMcp.Tests;
 
 public sealed class ModuleComparisonTests
 {
+    [Theory]
+    [InlineData("en-US", "tr-TR")]
+    [InlineData("tr-TR", "en-US")]
+    public void ModuleHeadersKeepTheCultureOfTheFirstMetadataPattern(string initial, string later)
+    {
+        // Run each case with fresh static fields, independent of other tests and their execution order.
+        static string NormalizeAfterLookup(string first, string second)
+        {
+            var original = CultureInfo.CurrentCulture;
+            var context = new AssemblyLoadContext(null, isCollectible: true);
+            try
+            {
+                var assembly = context.LoadFromAssemblyPath(typeof(ModuleText).Assembly.Location);
+                const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic;
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(first);
+                var diagnostics = assembly.GetType(typeof(ErrorReferences).FullName!, throwOnError: true)!;
+                diagnostics.GetMethod(nameof(ErrorReferences.ExtractInvalidColumnNames), flags)!
+                    .Invoke(null, ["Invalid column name 'Id'."]);
+
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(second);
+                var text = assembly.GetType(typeof(ModuleText).FullName!, throwOnError: true)!;
+                var normalize = text.GetMethod(nameof(ModuleText.NormalizeSqlModuleTextForComparison), flags)!
+                    .CreateDelegate<Func<string, string>>();
+                return normalize("alter view dbo.T AS SELECT 1 AS Id");
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = original;
+                context.Unload();
+            }
+        }
+
+        Assert.Equal(NormalizeAfterLookup(initial, initial), NormalizeAfterLookup(initial, later));
+    }
+
     [Theory]
     [InlineData("CREATE PROC dbo.A AS SELECT 1;", "ALTER PROCEDURE other.B AS SELECT 1;")]
     [InlineData("CREATE VIEW dbo.A AS SELECT 1 AS id;", "CREATE OR ALTER VIEW dbo.B AS SELECT 1 AS id;")]

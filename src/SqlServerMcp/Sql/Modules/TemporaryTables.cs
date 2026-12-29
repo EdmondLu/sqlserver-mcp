@@ -1,13 +1,12 @@
 using System.Data;
 using System.Text.RegularExpressions;
+using static SqlServerMcp.Sql.MetadataPatterns;
 using static SqlServerMcp.Sql.ModuleSlices;
 
 namespace SqlServerMcp.Sql;
 
 internal static class TemporaryTables
 {
-    private static readonly Regex TempTableNameRegex = new(@"(?<![#\w])#[A-Za-z_][A-Za-z0-9_]*", RegexOptions.Compiled);
-
     internal static TempTableAnalysis AnalyzeTempTables(string definition)
     {
         var lines = SplitDefinitionLines(definition);
