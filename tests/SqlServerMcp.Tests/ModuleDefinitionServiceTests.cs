@@ -1,7 +1,10 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Features;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Mcp;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -92,6 +95,79 @@ public sealed class ModuleDefinitionServiceTests
             Assert.Equal(mode == "keyword" ? "4: SELECT 2;" : "2: CREATE TABLE #t(id int);",
                 json.GetProperty("definition").GetString());
             Assert.Equal(mode == "line_range", info.GetProperty("truncated").GetBoolean());
+        }
+    }
+
+    [Fact]
+    public async Task OnlyClippedContinuousRangesOfferTheFirstUnreadLine()
+    {
+        var reader = new Reader();
+        var service = new ModuleDefinitionService(reader, 2, (_, _) => { });
+        async Task<JsonElement> Read(int? start, int? end, string[]? terms = null)
+        {
+            var value = await service.GetModuleDefinitionAsync("dbo", "P", null, terms, start, end, 1, null,
+                null, null, null, true, true, default);
+            var json = JsonSerializer.SerializeToElement(value, JsonResponse.Options);
+            Assert.Equal(json.GetProperty("hint").GetString(), json.GetProperty("resultInfo").GetProperty("hint").GetString());
+            return json;
+        }
+
+        var page = await Read(2, 4);
+        Assert.Equal(3, page.GetProperty("selection").GetProperty("endLine").GetInt32());
+        Assert.Contains("startLine=4", page.GetProperty("hint").GetString());
+        Assert.Contains("startLine=3", (await Read(null, 4)).GetProperty("hint").GetString());
+        Assert.Contains("startLine=4", (await Read(2, null)).GetProperty("hint").GetString());
+        var last = await Read(4, 4);
+        Assert.Equal("4: SELECT 2;", last.GetProperty("definition").GetString());
+        Assert.Null(last.GetProperty("hint").GetString());
+        Assert.Null((await Read(3, 40)).GetProperty("hint").GetString());
+        Assert.Null((await Read(null, null)).GetProperty("hint").GetString());
+
+        var terms = Enumerable.Range(1, 21).Select(n => $"term{n}").ToArray();
+        var termsOnly = await Read(1, 2, terms);
+        Assert.True(termsOnly.GetProperty("selection").GetProperty("truncated").GetBoolean());
+        Assert.Contains("20", termsOnly.GetProperty("hint").GetString());
+        Assert.DoesNotContain("startLine", termsOnly.GetProperty("hint").GetString());
+        var both = (await Read(1, 4, terms)).GetProperty("hint").GetString();
+        Assert.Contains("startLine=3", both);
+        Assert.Contains("20", both);
+        var hits = await Read(null, null, ["SELECT"]);
+        Assert.True(hits.GetProperty("selection").GetProperty("truncated").GetBoolean());
+        Assert.DoesNotContain("startLine", hits.GetProperty("hint").GetString());
+    }
+
+    [Theory]
+    [InlineData(ResponseOptions.ContentJson)]
+    [InlineData(ResponseOptions.StructuredOnly)]
+    [InlineData(ResponseOptions.Dual)]
+    public void RangeHintsFitAtThePreviousResponseBoundary(string format)
+    {
+        // Offline format keeps the measured bytes deterministic. Fill the rest of a batch to the
+        // previous limit, including the 256 bytes normally reserved for the connection context.
+        var options = new OfflineResponse(format, new ExecutionLimits(new LimitOptions { MaxResultMb = 1 }));
+        var budget = new ResponseBudget(options.Limits.MaxResultMb);
+        var service = new ModuleDefinitionService(new Reader(), 1, (_, _) => { });
+        var module = new ModuleDefinitionInfo("dbo", "P", "procedure", "SQL_STORED_PROCEDURE",
+            default, default, true, false, Script);
+        foreach (var many in new[] { false, true })
+        {
+            var terms = many ? Enumerable.Range(0, 21).Select(i => $"term{i}").ToArray() : null;
+            var current = service.ProjectModuleDefinition(module, null, terms, 2, 4, 0, null, null,
+                null, null, true, false, false);
+            var prior = JsonSerializer.SerializeToNode(current, JsonResponse.Options)!.AsObject();
+            var oldHint = many ? "Split searches into groups of at most 20 distinct keywords."
+                : "Use a narrower keyword, smaller line range, or lower contextLines.";
+            prior["hint"] = oldHint;
+            prior["resultInfo"]!["hint"] = oldHint;
+            long Measure(object item, string pad) =>
+                ToolResponse.GetSuccessPayloadLengthBytes(new { items = new[] { item }, pad }, options);
+            var copies = format == ResponseOptions.Dual ? 2 : 1;
+            var pad = new string('x', (int)((budget.MaxBytes - 256 - Measure(prior, "")) / copies));
+            var before = Measure(prior, pad);
+            var after = Measure(current, pad);
+            Assert.InRange(budget.MaxBytes - 256 - before, 0, 1);
+            Assert.True(after < before);
+            budget.EnsureFits(after, reserveBytes: 256);
         }
     }
 

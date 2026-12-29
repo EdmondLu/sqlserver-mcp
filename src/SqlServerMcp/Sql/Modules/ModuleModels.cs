@@ -15,6 +15,7 @@ internal sealed record ModuleDefinitionSlice(
     int[] MatchedLines,
     ModuleDefinitionSliceSegment[] Slices)
 {
+    internal int? NextRangeStart { get; init; }
     public string[] Keywords { get; init; } = [];
     public bool KeywordsTruncated { get; init; }
     public int BeforeLines { get; init; }

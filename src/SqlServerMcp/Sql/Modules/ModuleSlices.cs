@@ -155,6 +155,8 @@ internal static class ModuleSlices
         var matchesTruncated = !occurrence.HasValue && totalMatchingLines > effectiveMaxMatches;
         return slice with
         {
+            // Capture the line budget before keyword and match limits also set Truncated.
+            NextRangeStart = hasLineRange && slice.Truncated ? slice.EndLine + 1 : null,
             Keywords = searchTerms,
             KeywordsTruncated = keywordsTruncated,
             BeforeLines = effectiveBeforeLines,

@@ -35,7 +35,7 @@ internal static class StdioBaseline
         ("core", "get_dependencies",
             "1aV5qYRCA2dVycg0R38MQtFPFrY0yqZ+5hYYbkfGVoQ=", "M1N3P8q04D4gD0wVJtxUF87gQJHi0FE1qC1ETE6w7ao=", "byiqMjlwpu7UPQlMYWX7GJM5rOa+L2oEhAvGWacZehI="),
         ("core", "get_module_definition",
-            "hyK03kl1XTz0cgouSLscsyn5sg5MA3TTpGVRe8A+V6Y=", "JCPavT4L0Q9c2qG3EXqxUH6ED7IA5s3CYjzqbYoD1Jg=", "koXTpS0P0GGAwhKZ1pdo9k9nEjJM9lYCjtKIvIU0xlQ="),
+            "3qBWW9H6gLL8uY80L8F8JwxLvo/W9osO3+IvTg7VRho=", "mk74Rkb4Z/KRQF/Sqxs1kuZ6KxD0pfIoZhAzpsgk3hU=", "koXTpS0P0GGAwhKZ1pdo9k9nEjJM9lYCjtKIvIU0xlQ="),
         ("core", "get_object_overview",
             "HN77u8EWqyn3+kncV0fW2umQAc5VGa2omszE7DjKNOM=", "G5sKRYFuuUq1urEywipROPQdAbvh3gZzG1YBOCD9tnE=", "Q6S4UT3pdm54tPy/hha2GKYXIyPdf1ej37vNGQOFsX0="),
         ("core", "get_query_store_plan",

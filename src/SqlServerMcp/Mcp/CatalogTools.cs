@@ -110,7 +110,9 @@ internal static class CatalogTools
             limit, cursor, cancellationToken));
     }
 
-    [McpServerTool(ReadOnly = true), Description("Read SQL logic for a known procedure, view, trigger or function. Use keywords for merged excerpts or startLine/endLine for a range. outline=true locates static references by line. Combine separate selections in batch_metadata.")]
+    [McpServerTool(ReadOnly = true), Description("Read SQL logic. Check exit conditions and where later statements read from. Use outline=true alone for references. " +
+        "Batch same-module ranges in batch_metadata. For a truncated line range, resume at selection.endLine + 1. " +
+        "Use keywords for merged excerpts or startLine/endLine for a continuous range in a procedure, view, trigger or function.")]
     internal static Task<CallToolResult> GetModuleDefinition(RequestContext<CallToolRequestParams> context, string name, string schema = "dbo",
         string? keyword = null, string[]? keywords = null, int? startLine = null, int? endLine = null,
         int? contextLines = null, int? beforeLines = null, int? afterLines = null, int? maxMatches = null,

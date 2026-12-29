@@ -46,6 +46,11 @@ internal static class ModuleOutline
             : slice.MatchesTruncated ? "Use a narrower keyword, a specific occurrence, or a larger maxMatches."
             : slice.Truncated ? "Use a narrower keyword, smaller line range, or lower contextLines."
             : null;
+        // Both copies of the hint count toward the response budget. Keep these shorter than the original.
+        if (slice.NextRangeStart is int next)
+            hint = slice.KeywordsTruncated
+                ? $"Next startLine={next}. Limit keywords to 20."
+                : $"Continue with startLine={next}. Keep endLine if set.";
 
         return new
         {

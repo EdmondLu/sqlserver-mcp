@@ -315,6 +315,11 @@ public sealed partial class V4IntegrationTests : IDisposable
                      "includeDetails", "includeDescriptions", "maxTotalTokens", "fields" })
             Assert.Contains(term, modes);
 
+        var module = _tools["get_module_definition"].ProtocolTool.Description!;
+        var navigation = module[..Math.Min(235, module.Length)];
+        foreach (var term in new[] { "exit", "outline=true", "batch_metadata", "selection.endLine" })
+            Assert.Contains(term, navigation);
+
         var batch = _tools["batch_metadata"].ProtocolTool.Description!;
         var preview = batch[..Math.Min(150, batch.Length)];
         Assert.Contains("get_object_overview", preview);
