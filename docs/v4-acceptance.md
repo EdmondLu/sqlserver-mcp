@@ -7,13 +7,15 @@
 | 任务 | 入口和边界 |
 | --- | --- |
 | 配置与策略 | `Configuration/V4Config.cs` 校验输入，`Core/ConfigCompiler.cs` 按连接和物理库编译目标及权限索引。`Configuration/DatabasePolicy.cs` 定义 16 个操作。 |
-| 调用 | `Mcp/ToolCatalog.cs` 注册委托，`Core/ToolPolicy.cs` 定义权限和失效条件。`Infrastructure/McpToolCallFilter.cs` 取得租约后校验参数并授权，最后清理绑定和缓存。 |
+| 调用 | `Mcp/ToolCatalog.cs` 注册委托，`Core/ToolPolicy.cs` 定义权限和失效条件。`Mcp/McpToolCallFilter.cs` 取得租约后校验参数并授权，最后清理绑定和缓存。 |
+| 运行时 | `Runtime/RuntimeCatalog.cs` 按请求保留配置版本。`Runtime/TargetRuntime.cs` 为每个目标持有一个执行器，首次需要时才由 `Runtime/TargetServices.cs` 组装服务。离线调用只使用响应格式和限额。 |
+| 元数据 | `Features/Metadata/` 分开读取对象、列、表结构、模块和依赖。`DataAccess/SqlQueryReader.cs` 负责驱动参数和读取会话。SQL 207、208 的建议仅访问当前目标。 |
 | 诊断与报表 | `Features/Diagnostics/` 处理连接和健康检查。`Extensions/FastReport/` 离线验证、替换和生成脚本，不执行报表或脚本。 |
 | 查询与批处理 | `Features/Queries/`、`Features/QueryStore/` 复用目标执行器。`Features/Batch/MetadataBatchService.cs` 预检全部子项。`Runtime/TargetMetadataCache.cs` 拒绝失效前的刷新结果回填到新状态。 |
 | 比较和验证 | `Features/Validation/` 将候选发现、精确比较、静态验证及发布集核验分开。批量与发布集也要检查文件声明和目标范围。 |
 | 变更与测试 | `Features/Writes/` 编排受控写入与部署，`DataAccess/` 提供命令和快照读取。验证事务身份、提交前数据响应预算、单次执行、提交后核验失败与不确定态处理。 |
 | 低代码 | `Features/LowCode/` 通过 `ILowCodeReader` 读取，`Extensions/LowCode/` 解析页面、菜单和审批事件。关注缺表、同名菜单、部分结果和字面命中误判。 |
-| 本机管理 | `Management/ManagementService.cs`、`ConfigStore.cs` 和 `Credentials/` 不依赖页面。命令行与本地 Web 共用管理接口，MCP 工具不能修改管理配置或提取密码。 |
+| 本机管理 | `Management/ManagementService.cs`、`Configuration/ConfigStore.cs` 和 `Credentials/` 不依赖页面。命令行与本地 Web 共用管理接口，MCP 工具不能修改管理配置或提取密码。 |
 
 路径均相对 `src/SqlServerMcp/`。详细启动方式和预设见[中文说明](../README.zh-CN.md)，安全边界见[安全说明](../SECURITY.md)。
 
@@ -35,6 +37,9 @@ node --test tests/SqlServerMcp.Tests/ManagementWeb.test.mjs
 dotnet list SqlServerMcp.sln package --vulnerable --include-transitive
 ```
 
+- `ArchitectureTests` 用编译器解析类型和调用，禁止跨层反向依赖和旧选库入口，违规集合应为空。该检查不覆盖运行时反射。
+- `ReadonlyGuardCorpusTests`、`DeploymentGuardCorpusTests`、`TsqlAnalyzerCorpusTests` 和 `TableAnalyzerCorpusTests` 固定查询、批次、部署和静态分析样例。核对相同 V4 策略下的判定、位置、顺序和提示。修改期望前先用原版单独重放。
+- `ModuleCompareServiceTests` 要求两侧先完成预检。只有同一目标、解析后架构名和对象名大小写完全一致时才复用一次定义读取。用正文不同的同名大小写变体检查差异输出。
 - `V4ProcessTests` 在真实标准输入输出子进程上执行协议握手、工具发现、只读拒绝、权限热更新和合成报表检查。验证三种响应格式、无目标时不附连接信息、待重启时只报告版本和原因并隐藏旧授权。
 - `StdioChecksEveryPermissionBeforeCredentialsAndHonorsRevocation` 使用无凭据的临时配置。16 项操作分别授权一次，再撤销同一项并重新调用。授权时应在读取凭据处停止，撤销时应在读取前拒绝。此检查只覆盖 MCP 策略，无法证明 SQL Server 角色和实际执行结果。
 - `V4IntegrationTests`、`SqlServerRouterTests` 覆盖同名库、共享凭据、预检、保存冲突、配置版本和跨库目标。检查未授权请求在读取凭据前失败。
@@ -46,6 +51,8 @@ dotnet list SqlServerMcp.sln package --vulnerable --include-transitive
 ## 本机管理页回归
 
 用临时目录、合成配置和专用测试凭据。需要验证加密库读写而不触碰系统凭据时，可在测试宿主中注入内存版 `IVaultKeyStore`。以下步骤不要求连接业务库。
+
+先用实际发布包启动 `manage`。在浏览器检查 `Management/Web/app.js` 先清除 `#token`，再动态加载 `management.mjs`。在隔离副本中延迟入口模块并模拟加载失败，确认等待时地址栏已无片段，失败后显示重新打开提示。正常加载时核对脚本内容类型、会话交换、状态读取和四页切换。白名单中的模块 GET 单独限流，普通请求、会话交换和连接测试沿用各自限额。不要留存一次性链接。
 
 1. 从空配置新增连接、凭据和数据库。检查默认只读、系统库和重复库名拒绝、录入错误后的焦点，以及保存和重新打开后的连接、权限、扩展、工具组、日志、超时和响应格式。
 2. 创建两个连接，引用同一个凭据和自定义模板。补齐缺失的凭据或换密时，应列出已保存的连接并要求核对。草稿中移除连接后，已保存的引用仍能阻止删除凭据。

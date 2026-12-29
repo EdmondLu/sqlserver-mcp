@@ -60,7 +60,10 @@ dotnet test SqlServerMcp.sln --no-build --filter "FullyQualifiedName~StdioContra
 ```
 
 - `StdioContractTests` launches the built executable with an empty or two-connection fixture. The reference in `Contracts/StdioBaseline.cs` comes from the `d3533fb` process with the documented S2 change to the local comparison descriptor. Each digest covers a complete tool descriptor or an invalid-argument response. On a mismatch, inspect the reported JSON against the reference process. Only update a digest after reviewing the intended protocol change.
-- `ArchitectureTests` uses the SDK compiler to inspect source dependencies. Remove a pair from `ArchitectureBaseline.txt` when its last use disappears. Resolve new violations at the module boundary. The detector does not follow runtime reflection.
+- `ArchitectureTests` uses the SDK compiler to inspect source dependencies. The set of forbidden dependencies must be empty. The tests also reject retired entry points and ambient database switches. Resolve violations at the module boundary. The detector does not follow runtime reflection.
+- `Runtime/TargetRuntime.cs` owns one executor for a compiled target. `Runtime/TargetServices.cs` builds its readers and use cases lazily. Pass only the required dependencies into each feature. Keep driver types in `DataAccess/` and SDK types in `Mcp/`.
+- The four `*CorpusTests` suites preserve SQL inputs and expected outcomes. For a guard change, compare both decisions and diagnostics against the reference executable using equivalent V4 profiles. Review any changed expectation independently.
+- The local management page clears the URL fragment in `Management/Web/app.js` before importing the application. Keep imports local. Embed each new module and add its exact path to the asset allowlist. Test a delayed or failed import in addition to normal startup.
 - `CompiledTargetTests`, `CredentialLeaseTests`, `TargetMetadataCacheTests` and `V4IntegrationTests` cover target identity, connection reuse, rotation, in-flight invalidation, response sizing and the connection probe. The probe consumes synthetic rows in the success test. A live database check remains separate.
 - `WriteServiceTests` uses recording database objects to verify call order, rollback and commit outcomes. Keep each operation on a single execution path. Never replay a production write to compare versions.
 

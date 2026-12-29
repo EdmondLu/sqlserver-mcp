@@ -75,7 +75,7 @@ Copy exact names from `list_connections`. Pass targets at the top level, even fo
 | --- | --- |
 | `list_connections` and the four optional FastReport tools | No target. Discovery and report processing work offline. |
 | `reload_connection` | Only `connection`. |
-| `compare_modules` | Supply `connection`, `database`, `name` and `otherConnection`, `otherDatabase`, `otherName`, even on the same target. Both sides require `VIEW DEFINITION`. Reads are sequential. |
+| `compare_modules` | Supply `connection`, `database`, `name` and `otherConnection`, `otherDatabase`, `otherName`, even on the same target. Both sides require `VIEW DEFINITION`. Reads are sequential. The second read is skipped only for the same target and identical resolved schema and object names, including case. |
 | All other database tools | Require `connection` and `database`, including `test_connection`, `health_check`, validation and deployment previews. |
 
 For example, once the target is configured, pass these **arguments** to `run_readonly_query` for a one-row check.

@@ -79,7 +79,7 @@ V4 所有连接共用一套 `limits`。新配置默认每条 SQL 命令等待 60
 | --- | --- |
 | `list_connections` 和四个可选的 FastReport 报表工具 | 不传目标，可离线使用。 |
 | `reload_connection` | 只传 `connection`。 |
-| `compare_modules` | 左侧传 `connection`、`database`、`name`，右侧传 `otherConnection`、`otherDatabase`、`otherName`，同库比较也要写全。两侧都需要 `VIEW DEFINITION`，按顺序读取。 |
+| `compare_modules` | 左侧传 `connection`、`database`、`name`，右侧传 `otherConnection`、`otherDatabase`、`otherName`，同库比较也要写全。两侧都需要 `VIEW DEFINITION`，按顺序读取。只有同一目标上解析后的架构名和对象名都完全相同时才复用读取结果，大小写不同会分别读取。 |
 | 其他数据库工具 | 都传 `connection` 和 `database`，包括 `test_connection`、`health_check`、校验和部署预演。 |
 
 实际目标配置好后，可用以下**参数**调用 `run_readonly_query`，只返回一行常量。
