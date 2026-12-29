@@ -111,6 +111,41 @@ public sealed partial class V4IntegrationTests
     }
 
     [Fact]
+    public async Task DependencyTextReadsUseTheRuntimeCacheAndObserveAliasInvalidation()
+    {
+        var registry = _runtime.Current;
+        var services = registry.Lookup("mirror", "Test").Services;
+        var table = new DbObjectInfo(42, "dbo", "Orders", "U", "USER_TABLE", DateTime.UnixEpoch, DateTime.UnixEpoch, null);
+
+        async Task Warm(string name) => await services.MetadataCache.GetModulesAsync(
+            _ => Task.FromResult<UsageModuleSource[]>(
+                [new("dbo", name, "procedure", "SQL_STORED_PROCEDURE", "SELECT Id FROM dbo.Orders", DateTime.UnixEpoch, 1)]),
+            _ => Task.FromResult(new Dictionary<int, DateTime> { [1] = DateTime.UnixEpoch }), default);
+
+        async Task<object[]> ReadText()
+        {
+            var reads = services.Dependencies.StartDependencyReads(table, "incoming", true, default);
+            // The independent catalog query always stops at the synthetic credential reader.
+            var denial = await Assert.ThrowsAsync<SqlMcpException>(() => reads.Incoming!);
+            Assert.Equal(ErrorCodes.CredentialNotFound, denial.ErrorCode);
+            return await reads.Matches!;
+        }
+
+        await Warm("First");
+        registry.InvalidateMetadata(registry.Lookup("live", "Test"));
+        var first = JsonSerializer.SerializeToElement(Assert.Single(await ReadText()), JsonResponse.Options);
+        Assert.Equal("First", first.GetProperty("name").GetString());
+
+        registry.InvalidateMetadata(registry.Lookup("dev", "Test"));
+        var reload = await Assert.ThrowsAsync<SqlMcpException>(ReadText);
+        Assert.Equal(ErrorCodes.CredentialNotFound, reload.ErrorCode);
+
+        await Warm("Second");
+        var second = JsonSerializer.SerializeToElement(Assert.Single(await ReadText()), JsonResponse.Options);
+        Assert.Equal("Second", second.GetProperty("name").GetString());
+    }
+
+    [Fact]
     public async Task ScopedAndOfflineToolsDoNotConstructMetadataOrReadCredentials()
     {
         var catalog = _runtime.Current;
