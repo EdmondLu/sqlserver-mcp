@@ -19,16 +19,24 @@ internal static class LocalComparisonInput
         {
             var hint = "Use kind=module (default) for procedures, views, functions and triggers. Tables need kind=table and filePath.";
             if (root is not null && filePath is null)
+                hint += Omit("With root", Module.Concat(Table));
+            else if (filePath is not null && root is null)
             {
-                var extra = Module.Concat(Table).Where(supplied.Contains).ToArray();
-                if (extra.Length > 0) hint += $" With root, omit {string.Join(", ", extra)}.";
+                // The caller still has to choose the kind. Do not silently reinterpret it.
+                hint += Omit("With filePath", Discovery) + Omit("For kind=module", Table);
+                if (supplied.Contains("diffMode")) hint += " " + ModuleDiff.DiffModeHint;
+                hint += Omit("For kind=table", Module);
             }
             throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Use kind=module or kind=table with filePath.", hint: hint);
         }
         if ((filePath is null) == (root is null))
             throw V4Config.Invalid("Provide exactly one absolute filePath for comparison or root for module discovery.");
         if (kind == "table" && root is not null)
-            throw V4Config.Invalid("Table comparison requires an absolute filePath. Omit root.");
+        {
+            var hint = Omit("For kind=table", Discovery.Concat(Module));
+            throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Table comparison requires an absolute filePath. Omit root.",
+                hint: hint.Length == 0 ? null : hint.TrimStart());
+        }
         var path = filePath ?? root!;
         if (string.IsNullOrWhiteSpace(path) || path.Contains('\0') || !Path.IsPathFullyQualified(path))
             throw V4Config.Invalid($"Use an absolute {(root is null ? "filePath" : "root")} on the MCP host.");
@@ -47,6 +55,12 @@ internal static class LocalComparisonInput
             throw new SqlMcpException(ErrorCodes.ConfigInvalid, firstError!, hint: hint);
         }
         return path;
+
+        string Omit(string mode, IEnumerable<string> keys)
+        {
+            var extra = keys.Where(supplied.Contains).ToArray();
+            return extra.Length == 0 ? "" : $" {mode}, omit {string.Join(", ", extra)}.";
+        }
 
         void Collect(string[] keys, string required)
         {

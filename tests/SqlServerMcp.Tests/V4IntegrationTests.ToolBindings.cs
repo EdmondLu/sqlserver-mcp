@@ -314,6 +314,37 @@ public sealed partial class V4IntegrationTests
     }
 
     [Fact]
+    public async Task InvalidLocalKindAlsoExplainsTheOptionsForEachPossibleCorrection()
+    {
+        var failure = await Call("compare_local_to_db", new
+        {
+            connection = "dev", database = "Test", name = "Audit",
+            filePath = Path.Combine(_directory.FullName, "missing.sql"), kind = "procedure",
+            patterns = Array.Empty<string>(), includeDetails = true, includeDescriptions = true, diffMode = "unified"
+        }, true);
+        Assert.Equal(ErrorCodes.ConfigInvalid, failure.GetProperty("errorCode").GetString());
+        Assert.Equal("Use kind=module or kind=table with filePath.", failure.GetProperty("message").GetString());
+        var hint = failure.GetProperty("hint").GetString()!;
+        Assert.Contains("With filePath, omit patterns", hint);
+        Assert.Contains("For kind=module, omit includeDetails, includeDescriptions", hint);
+        Assert.Contains("For kind=table, omit diffMode", hint);
+        Assert.Contains("'summary', 'compact', or 'full'", hint);
+        Assert.DoesNotContain("unified", hint);
+
+        var table = await Call("compare_local_to_db", new
+        {
+            connection = "dev", database = "Test", name = "Audit", kind = "table", root = _directory.FullName,
+            excludePatterns = Array.Empty<string>(), diffMode = "compact", includeDetails = false
+        }, true);
+        Assert.Equal(ErrorCodes.ConfigInvalid, table.GetProperty("errorCode").GetString());
+        Assert.StartsWith("Table comparison requires", table.GetProperty("message").GetString());
+        Assert.Contains("omit excludePatterns, diffMode", table.GetProperty("hint").GetString());
+        Assert.DoesNotContain("includeDetails", table.GetProperty("hint").GetString());
+        Assert.False(_runtime.Current.Lookup("dev", "Test").HasServices);
+        Assert.Equal(0, _reader.Count);
+    }
+
+    [Fact]
     public async Task FileComparisonChecksDeclaredTargetBeforeReadingTheDatabase()
     {
         var file = Path.Combine(_directory.FullName, "审核.sql");
