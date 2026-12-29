@@ -292,8 +292,8 @@ public sealed partial class SqlMetadataService
         {
             return null;
         }
-        ValidateMetadataIdentifier(schema, nameof(schema));
-        ValidateMetadataIdentifier(name, nameof(name));
+        Core.MetadataIdentifier.Validate(schema, nameof(schema));
+        Core.MetadataIdentifier.Validate(name, nameof(name));
         return name;
     }
 
@@ -338,14 +338,6 @@ public sealed partial class SqlMetadataService
             throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Query Store timestamps must be ISO 8601 with an explicit Z or UTC offset.");
         }
         return parsed;
-    }
-
-    private static void ValidateMetadataIdentifier(string value, string parameter)
-    {
-        if (string.IsNullOrWhiteSpace(value) || value.Length > 128 || value.Contains('\0'))
-        {
-            throw new SqlMcpException(ErrorCodes.ConfigInvalid, $"{parameter} must be one non-empty SQL identifier of at most 128 characters; supply schema and name separately.");
-        }
     }
 
     private static string TrimIncompleteSurrogate(string text)

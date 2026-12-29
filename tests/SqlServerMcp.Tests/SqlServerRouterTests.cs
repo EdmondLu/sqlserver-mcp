@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Management;
 using SqlServerMcp.Sql;
@@ -82,11 +83,10 @@ public sealed class SqlServerRouterTests
             Args(new { connection = "dev", database = "Test", otherConnection = "live", otherDatabase = "Test" }));
         Assert.NotNull(right);
         var calls = new List<string>();
-        var result = await left.Metadata.CompareModulesCoreAsync("dbo", "p", "dbo", "p", true, null, null, null,
-            default, "Test", "Test", right.Metadata, async (source, schema, name, ct) =>
+        var result = await ModuleCompareService.CompareWithReaderAsync(left, right, "dbo", "p", "dbo", "p",
+            true, null, null, null, default, async (backend, schema, name, ct) =>
             {
                 await Task.Yield();
-                var backend = source == left.Metadata ? left : right;
                 calls.Add(backend.Options.ConnectionName);
                 var value = backend == left ? 1 : 2;
                 return new SqlMetadataService.ModuleDefinitionInfo(schema, name, "procedure", "SQL_STORED_PROCEDURE",

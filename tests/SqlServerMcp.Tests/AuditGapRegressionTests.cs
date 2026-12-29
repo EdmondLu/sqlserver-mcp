@@ -1055,11 +1055,12 @@ public sealed class AuditGapRegressionTests
                 Assert.Contains("modules[0].filePath", missing);
             }
 
-            var replaceHandler = McpToolCallFilter.Apply((ctx, ct) => tools["replace_report_payload_fragment"].InvokeAsync(ctx, ct));
+            var replace = Mcp.DatabaseTools.ReplaceReport.Create([]);
+            var replaceHandler = McpToolCallFilter.Apply((ctx, ct) => replace.InvokeAsync(ctx, ct));
             var nullPatchTargetProp = await replaceHandler(
                 CreateContext(
                     provider,
-                    tools["replace_report_payload_fragment"],
+                    replace,
                     "replace_report_payload_fragment",
                     """{"originalReportStringBase64":"YQ==","originalFragmentBase64":"Yg==","replacementFragmentBase64":"Yw==","patchTarget":{"schema":null,"table":"T","keyColumn":"Id","keyValue":"1","keySqlType":"int","reportColumn":"R","reportColumnSqlType":"nvarchar"}}"""),
                 CancellationToken.None);

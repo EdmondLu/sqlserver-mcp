@@ -3,9 +3,10 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core.Reports;
+using SqlServerMcp.Extensions.FastReport;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
-using SqlServerMcp.Tools;
 
 namespace SqlServerMcp.Tests;
 
@@ -282,16 +283,22 @@ public sealed class ReportPayloadCodecTests
     }
 
     [Fact]
-    public void ReplaceReportPayloadFragment_ReturnsMergeReadyPatchArgumentsWithoutReadingCredentials()
+    public void ReplaceReportPayloadFragment_MeasuresAndReturnsMergeReadyPatchArguments()
     {
         const string originalFragment = "<Header Name=\"PageHeader\"";
         const string replacementFragment = "<Header Name=\"PageHeader\" Sort=\"None\"";
         var options = CreateOfflineOptions(maxResultMb: 5, maxLobMb: 5);
-        var connectionFactory = new SqlConnectionFactory(options, new FailIfCredentialRead());
-        var service = new SqlMetadataService(options, connectionFactory, new ReadonlySqlGuard(options));
+        object? measuredResponse = null;
         var originalValue = CompressToBase64(BuildUtf8XmlBytes(OriginalXml, includeBom: true));
 
-        var result = service.ReplaceReportPayloadFragment(
+        var result = ReportReplacementService.Replace(
+            options.Limits.MaxLobMb,
+            options.Limits.MaxResultMb,
+            response =>
+            {
+                measuredResponse = response;
+                return JsonResponse.GetSuccessPayloadLengthBytes(response, options);
+            },
             originalValue,
             Convert.ToBase64String(Encoding.UTF8.GetBytes(originalFragment)),
             Convert.ToBase64String(Encoding.UTF8.GetBytes(replacementFragment)),
@@ -308,6 +315,7 @@ public sealed class ReportPayloadCodecTests
                 "nvarchar"));
         var json = JsonSerializer.SerializeToElement(result, JsonResponse.Options);
 
+        Assert.Same(measuredResponse, result);
         Assert.True(json.GetProperty("safeForGuardedPatch").GetBoolean());
         Assert.False(json.GetProperty("toolConnectedToDatabase").GetBoolean());
         Assert.Equal("generate_guarded_report_patch", json.GetProperty("nextRequest").GetProperty("toolName").GetString());
@@ -319,11 +327,10 @@ public sealed class ReportPayloadCodecTests
         Assert.Equal(
             json.GetProperty("candidateReportStringBase64").GetString(),
             json.GetProperty("nextRequest").GetProperty("arguments").GetProperty("candidateReportStringBase64").GetString());
-        Assert.Equal(0, connectionFactory.CredentialReadCount);
     }
 
     [Fact]
-    public void ReplaceReportPayloadFragment_EnforcesMaxResultBytesWithoutReadingCredentials()
+    public void ReplaceReportPayloadFragment_EnforcesMeasuredResponseBudget()
     {
         const string originalFragment = "<Header Name=\"PageHeader\"";
         const string replacementFragment = "<Header Name=\"PageHeader\" Sort=\"None\"";
@@ -337,10 +344,12 @@ public sealed class ReportPayloadCodecTests
             $"<Footer>{content}</Footer>",
             StringComparison.Ordinal);
         var options = CreateOfflineOptions(maxResultMb: 1, maxLobMb: 2);
-        var connectionFactory = new SqlConnectionFactory(options, new FailIfCredentialRead());
-        var service = new SqlMetadataService(options, connectionFactory, new ReadonlySqlGuard(options));
+        long measuredBytes = 0;
 
-        var ex = Assert.Throws<SqlMcpException>(() => service.ReplaceReportPayloadFragment(
+        var ex = Assert.Throws<SqlMcpException>(() => ReportReplacementService.Replace(
+            options.Limits.MaxLobMb,
+            options.Limits.MaxResultMb,
+            response => measuredBytes = JsonResponse.GetSuccessPayloadLengthBytes(response, options),
             CompressToBase64(BuildUtf8XmlBytes(xml, includeBom: true)),
             Convert.ToBase64String(Encoding.UTF8.GetBytes(originalFragment)),
             Convert.ToBase64String(Encoding.UTF8.GetBytes(replacementFragment)),
@@ -350,8 +359,36 @@ public sealed class ReportPayloadCodecTests
             patchTarget: null));
 
         Assert.Equal(ErrorCodes.ResultTooLarge, ex.ErrorCode);
-        Assert.Contains("maxResultBytes=1048576", ex.Detail, StringComparison.Ordinal);
-        Assert.Equal(0, connectionFactory.CredentialReadCount);
+        Assert.True(measuredBytes > 1_048_576);
+        Assert.Equal($"responseLengthBytes={measuredBytes}; maxResultBytes=1048576", ex.Detail);
+        var details = JsonSerializer.SerializeToElement(ex.ErrorDetails, JsonResponse.Options);
+        Assert.Equal(measuredBytes, details.GetProperty("responseLengthBytes").GetInt64());
+        Assert.Equal(1_048_576, details.GetProperty("maxResultBytes").GetInt64());
+        Assert.Equal("bytes", details.GetProperty("limitUnit").GetString());
+    }
+
+    [Fact]
+    public void ReplaceReportPayloadFragment_AcceptsExactBudgetAndRejectsOneExtraByte()
+    {
+        var originalValue = CompressToBase64(BuildUtf8XmlBytes(OriginalXml, includeBom: true));
+        object Replace(long measuredBytes) => ReportReplacementService.Replace(
+            maxLobMb: 2,
+            maxResultMb: 1,
+            _ => measuredBytes,
+            originalValue,
+            Convert.ToBase64String(Encoding.UTF8.GetBytes(OriginalHeader)),
+            Convert.ToBase64String(Encoding.UTF8.GetBytes(ReplacementHeader)),
+            "Header", "Name", "PageHeader", patchTarget: null);
+
+        var result = JsonSerializer.SerializeToElement(Replace(1_048_576), JsonResponse.Options);
+        var next = result.GetProperty("nextRequest");
+        Assert.False(next.GetProperty("readyToCall").GetBoolean());
+        Assert.Equal(
+            new[] { "schema", "table", "keyColumn", "keyValue", "keySqlType", "reportColumn", "reportColumnSqlType" },
+            next.GetProperty("requiredTargetArguments").EnumerateArray().Select(item => item.GetString()));
+        var ex = Assert.Throws<SqlMcpException>(() => Replace(1_048_577));
+        Assert.Equal(ErrorCodes.ResultTooLarge, ex.ErrorCode);
+        Assert.Equal("responseLengthBytes=1048577; maxResultBytes=1048576", ex.Detail);
     }
 
     [Fact]
@@ -613,6 +650,7 @@ public sealed class ReportPayloadCodecTests
     {
         return new SqlServerMcpOptions
         {
+            IsOffline = true,
             Server = "offline.invalid,1433",
             Database = "OfflineDb",
             CredentialTarget = "sqlserver-mcp/offline-test-never-read",
@@ -622,14 +660,6 @@ public sealed class ReportPayloadCodecTests
                 MaxLobMb = maxLobMb
             }
         };
-    }
-
-    private sealed class FailIfCredentialRead : IWindowsCredentialReader
-    {
-        public WindowsCredential ReadGenericCredential(string target)
-        {
-            throw new InvalidOperationException($"Credential reader must not be called: {target}");
-        }
     }
 
     private sealed class PatchControlFlowVisitor(string script) : TSqlFragmentVisitor

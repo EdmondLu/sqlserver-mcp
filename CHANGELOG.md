@@ -4,6 +4,9 @@ All notable changes to this project are documented here.
 
 ## 4.0.0 - Unreleased
 
+- Require one explicit absolute path in `compare_local_to_db`. Use `filePath` to compare a module or table. Use `root` for module candidates only, then verify the path and call again. The server no longer searches its working directory, chooses the top-ranked file or advertises a global exclusion list in health diagnostics. Supply project filters per discovery request.
+- Route discovery, credential refresh, connection tests, offline report replacement and both comparison tools through request-scoped bindings. Keep the existing tool names and permissions.
+
 - Use a 60-second SQL command timeout and allow up to 300 seconds per supported read or plan request by default. Expose the active timeout settings in `list_connections.limits`. Explicit limits still apply.
 - Check configuration and vault revisions in local management. Reject stale credential changes and connection tests, preserve draft bindings through failed refreshes and show shared credential references before saving.
 - Show the full procedure and deployment scope when permissions activate a preset. Keep keyboard focus on the selected database and reuse connection checks across its database list.

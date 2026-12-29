@@ -202,7 +202,7 @@ public sealed class ArchitectureTests
         "SqlServerMcp.Configuration.LimitOptions" or "SqlServerMcp.Configuration.ConnectionOptions" or
         "SqlServerMcp.Configuration.LoggingOptions" or "SqlServerMcp.Configuration.ResponseOptions" or
         "SqlServerMcp.Configuration.SecurityOptions" or "SqlServerMcp.Configuration.DeploymentOptions" or
-        "SqlServerMcp.Configuration.RuntimeOptions" or "SqlServerMcp.Configuration.CompareOptions" or
+        "SqlServerMcp.Configuration.RuntimeOptions" or
         "SqlServerMcp.Configuration.TextSearchOptions" or "SqlServerMcp.Configuration.TextSearchTargetOptions";
 
     private static bool IsForbidden(string owner, string target, string assembly)

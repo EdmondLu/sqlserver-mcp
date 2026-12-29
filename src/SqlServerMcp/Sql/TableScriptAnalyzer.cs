@@ -5,7 +5,8 @@ namespace SqlServerMcp.Sql;
 
 internal static class TableScriptAnalyzer
 {
-    public static TableScriptAnalysis Analyze(string script, string schema, string name)
+    public static TableScriptAnalysis Analyze(string script, string schema, string name,
+        Action<SchemaObjectName, string?>? validateScope = null)
     {
         using var reader = new StringReader(script);
         var parser = new TSql160Parser(initialQuotedIdentifiers: true);
@@ -25,6 +26,14 @@ internal static class TableScriptAnalyzer
 
         var collector = new TableStatementCollector();
         fragment.Accept(collector);
+        void CheckScope(SchemaObjectName target)
+        {
+            if (validateScope is null) return;
+            var database = target.DatabaseIdentifier?.Value ??
+                collector.CatalogChanges.FindLast(change => change.StartOffset < target.StartOffset)?.DatabaseName.Value;
+            validateScope(target, database);
+        }
+
         var matchingCreates = collector.CreateTables
             .Where(statement => IsTarget(statement.SchemaObjectName, schema, name))
             .OrderBy(statement => statement.StartOffset)
@@ -52,6 +61,7 @@ internal static class TableScriptAnalyzer
         }
 
         var create = matchingCreates[0];
+        CheckScope(create.SchemaObjectName);
         var builder = new TableSchemaBuilder(schema, name);
         builder.ApplyDefinition(create.Definition, script, diagnostics);
         var laterStatements = collector.Operations
@@ -61,6 +71,7 @@ internal static class TableScriptAnalyzer
             .ToArray();
         foreach (var operation in laterStatements)
         {
+            CheckScope(operation.Target!);
             switch (operation.Fragment)
             {
                 case AlterTableAddTableElementStatement add:
@@ -83,7 +94,7 @@ internal static class TableScriptAnalyzer
 
         foreach (var execute in collector.ExecuteStatements.OrderBy(statement => statement.StartOffset))
         {
-            builder.ApplyDescription(execute, diagnostics);
+            builder.ApplyDescription(execute, diagnostics, CheckScope);
         }
 
         return new TableScriptAnalysis(
@@ -391,6 +402,10 @@ internal static class TableScriptAnalyzer
 
         public List<ExecuteStatement> ExecuteStatements { get; } = [];
 
+        public List<UseStatement> CatalogChanges { get; } = [];
+
+        public override void ExplicitVisit(UseStatement node) => CatalogChanges.Add(node);
+
         public override void ExplicitVisit(CreateTableStatement node)
         {
             CreateTables.Add(node);
@@ -559,7 +574,8 @@ internal static class TableScriptAnalyzer
 
         public void ApplyDescription(
             ExecuteStatement statement,
-            ICollection<TableScriptDiagnostic> diagnostics)
+            ICollection<TableScriptDiagnostic> diagnostics,
+            Action<SchemaObjectName> checkScope)
         {
             if (statement.ExecuteSpecification.ExecutableEntity is not ExecutableProcedureReference executable
                 || executable.ProcedureReference.ProcedureReference?.Name.BaseIdentifier?.Value is not { } procedureName
@@ -598,6 +614,7 @@ internal static class TableScriptAnalyzer
                 return;
             }
 
+            checkScope(executable.ProcedureReference.ProcedureReference.Name);
             if (!TryReadLiteralValue(parameters, "value", out var value))
             {
                 diagnostics.Add(new TableScriptDiagnostic(

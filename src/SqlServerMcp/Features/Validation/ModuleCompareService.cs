@@ -1,72 +1,61 @@
 using Microsoft.SqlServer.TransactSql.ScriptDom;
+using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Sql;
+using ModuleDefinitionInfo = SqlServerMcp.Sql.SqlMetadataService.ModuleDefinitionInfo;
 
-namespace SqlServerMcp.Sql;
+namespace SqlServerMcp.Features.Validation;
 
-public sealed partial class SqlMetadataService
+internal static class ModuleCompareService
 {
-    public Task<object> CompareModulesAsync(string schema, string name, string otherSchema, string otherName,
-        bool ignoreDeclaredName, string? diffMode, int? maxHunks, int? maxDiffLinesPerSide, CancellationToken cancellationToken,
-        string? database = null, string? otherDatabase = null, SqlMetadataService? comparisonSource = null)
-        => CompareModulesCoreAsync(schema, name, otherSchema, otherName, ignoreDeclaredName, diffMode,
-            maxHunks, maxDiffLinesPerSide, cancellationToken, database, otherDatabase, comparisonSource ?? this,
-            static (source, s, n, ct) => source.GetModuleDefinitionCoreAsync(s, n, ct));
+    // Both targets are authorized by the caller under the same request lease.
+    internal static Task<object> CompareAsync(SqlBackend left, SqlBackend right,
+        string schema, string name, string otherSchema, string otherName,
+        bool ignoreDeclaredName, string? diffMode, int? maxHunks, int? maxDiffLinesPerSide,
+        CancellationToken cancellationToken)
+        => CompareWithReaderAsync(left, right, schema, name, otherSchema, otherName, ignoreDeclaredName,
+            diffMode, maxHunks, maxDiffLinesPerSide, cancellationToken,
+            static (target, s, n, ct) => target.Metadata.GetModuleDefinitionCoreAsync(s, n, ct));
 
-    internal async Task<object> CompareModulesCoreAsync(string schema, string name, string otherSchema, string otherName,
-        bool ignoreDeclaredName, string? diffMode, int? maxHunks, int? maxDiffLinesPerSide, CancellationToken cancellationToken,
-        string? database, string? otherDatabase, SqlMetadataService rightSource,
-        Func<SqlMetadataService, string, string, CancellationToken, Task<ModuleDefinitionInfo>> readModule)
+    internal static async Task<object> CompareWithReaderAsync(SqlBackend left, SqlBackend right,
+        string schema, string name, string otherSchema, string otherName,
+        bool ignoreDeclaredName, string? diffMode, int? maxHunks, int? maxDiffLinesPerSide,
+        CancellationToken cancellationToken,
+        Func<SqlBackend, string, string, CancellationToken, Task<ModuleDefinitionInfo>> readModule)
     {
-        var (leftDb, leftSchema, leftName) = _options.ResolveQualifiedObject(
-            database,
-            schema,
-            name,
-            "dbo",
-            _connectionFactory.CurrentDatabase);
-        var (rightDb, rightSchema, rightName) = rightSource._options.ResolveQualifiedObject(
-            otherDatabase,
-            otherSchema,
-            otherName,
-            "dbo",
-            leftDb);
-        ValidateMetadataIdentifier(leftSchema, nameof(schema));
-        ValidateMetadataIdentifier(leftName, nameof(name));
-        ValidateMetadataIdentifier(rightSchema, nameof(otherSchema));
-        ValidateMetadataIdentifier(rightName, nameof(otherName));
-        var diffOptions = BuildDiffOutputOptions(3, diffMode, maxHunks, maxDiffLinesPerSide);
-        ModuleDefinitionInfo left;
-        using (_connectionFactory.UseDatabase(leftDb))
-        {
-            left = await readModule(this, leftSchema, leftName, cancellationToken);
-        }
+        // Qualifiers must agree with each bound catalog. Finish both preflights before the first read.
+        var leftObject = left.Options.ResolveQualifiedObject(left.Options.Database, schema, name);
+        var rightObject = right.Options.ResolveQualifiedObject(right.Options.Database, otherSchema, otherName);
+        MetadataIdentifier.Validate(leftObject.Schema, nameof(schema));
+        MetadataIdentifier.Validate(leftObject.Name, nameof(name));
+        MetadataIdentifier.Validate(rightObject.Schema, nameof(otherSchema));
+        MetadataIdentifier.Validate(rightObject.Name, nameof(otherName));
+        var diffOptions = SqlMetadataService.BuildDiffOutputOptions(3, diffMode, maxHunks, maxDiffLinesPerSide);
 
-        ModuleDefinitionInfo right;
-        if (ReferenceEquals(this, rightSource) && leftDb.Equals(rightDb, StringComparison.OrdinalIgnoreCase)
-            && leftSchema.Equals(rightSchema, StringComparison.OrdinalIgnoreCase)
-            && leftName.Equals(rightName, StringComparison.OrdinalIgnoreCase))
-        {
-            right = left;
-        }
-        else
-        {
-            using (rightSource._connectionFactory.UseDatabase(rightDb))
-            {
-                right = await readModule(rightSource, rightSchema, rightName, cancellationToken);
-            }
-        }
+        var leftModule = await readModule(left, leftObject.Schema, leftObject.Name, cancellationToken);
+        // Preserve compare_modules' case-insensitive reuse, distinct from batch metadata reads.
+        var reuse = ReferenceEquals(left, right)
+            && leftObject.Database.Equals(rightObject.Database, StringComparison.OrdinalIgnoreCase)
+            && leftObject.Schema.Equals(rightObject.Schema, StringComparison.OrdinalIgnoreCase)
+            && leftObject.Name.Equals(rightObject.Name, StringComparison.OrdinalIgnoreCase);
+        var rightModule = reuse
+            ? leftModule
+            : await readModule(right, rightObject.Schema, rightObject.Name, cancellationToken);
 
-        if (left.Definition.Length > MaxCompareFileBytes / 2 || right.Definition.Length > MaxCompareFileBytes / 2)
+        if (leftModule.Definition.Length > SqlMetadataService.MaxCompareFileBytes / 2
+            || rightModule.Definition.Length > SqlMetadataService.MaxCompareFileBytes / 2)
         {
             throw new SqlMcpException(ErrorCodes.ResultTooLarge, "Module definition exceeds the comparison size limit.");
         }
 
-        var match = CompareModuleDefinitionTexts(left.Definition, right.Definition, ignoreDeclaredName);
+        var match = CompareModuleDefinitionTexts(leftModule.Definition, rightModule.Definition, ignoreDeclaredName);
         // Diff the original source so reported line numbers remain valid even for multiline identifiers.
-        var diff = BuildLineDiff(left.Definition, right.Definition, diffOptions);
+        var diff = SqlMetadataService.BuildLineDiff(leftModule.Definition, rightModule.Definition, diffOptions);
         var result = new
         {
-            left = new { connection = _options.ConnectionName, server = _options.Server, database = leftDb, left.Schema, left.Name, left.Type, left.ModifyDate, sha256 = ComputeSha256Hex(left.Definition) },
-            right = new { connection = rightSource._options.ConnectionName, server = rightSource._options.Server, database = rightDb, right.Schema, right.Name, right.Type, right.ModifyDate, sha256 = ComputeSha256Hex(right.Definition) },
+            left = Describe(left.Options, leftObject.Database, leftModule),
+            right = Describe(right.Options, rightObject.Database, rightModule),
             comparison = match,
             diff = new
             {
@@ -91,9 +80,21 @@ public sealed partial class SqlMetadataService
             },
             note = "Source comparison only; no temporary files or target execution. Definitions are read sequentially, not as an atomic snapshot. Token matches do not prove runtime equivalence or deployment history. Diff lines always refer to original definitions, including declared names."
         };
-        EnsureQueryResultBudget(result);
+        left.Metadata.EnsureQueryResultBudget(result);
         return result;
     }
+
+    private static object Describe(SqlServerMcpOptions options, string database, ModuleDefinitionInfo module) => new
+    {
+        connection = options.ConnectionName,
+        server = options.Server,
+        database,
+        module.Schema,
+        module.Name,
+        module.Type,
+        module.ModifyDate,
+        sha256 = SqlMetadataService.ComputeSha256Hex(module.Definition)
+    };
 
     internal static ModuleTextMatch CompareModuleDefinitionTexts(string left, string right, bool ignoreDeclaredName)
     {
@@ -101,8 +102,10 @@ public sealed partial class SqlMetadataService
         var normalizedRight = ignoreDeclaredName ? ReplaceDeclaredModuleName(right) : right;
         return new ModuleTextMatch(
             string.Equals(left, right, StringComparison.Ordinal),
-            string.Equals(NormalizeSqlModuleTextForComparison(normalizedLeft), NormalizeSqlModuleTextForComparison(normalizedRight), StringComparison.Ordinal),
-            string.Equals(NormalizeSqlModuleTokens(normalizedLeft, false), NormalizeSqlModuleTokens(normalizedRight, false), StringComparison.Ordinal),
+            string.Equals(SqlMetadataService.NormalizeSqlModuleTextForComparison(normalizedLeft),
+                SqlMetadataService.NormalizeSqlModuleTextForComparison(normalizedRight), StringComparison.Ordinal),
+            string.Equals(SqlMetadataService.NormalizeSqlModuleTokens(normalizedLeft, false),
+                SqlMetadataService.NormalizeSqlModuleTokens(normalizedRight, false), StringComparison.Ordinal),
             ignoreDeclaredName);
     }
 

@@ -7,7 +7,7 @@ using System.Xml;
 using System.Xml.Linq;
 using SqlServerMcp.Infrastructure;
 
-namespace SqlServerMcp.Sql;
+namespace SqlServerMcp.Core.Reports;
 
 internal static partial class ReportPayloadCodec
 {

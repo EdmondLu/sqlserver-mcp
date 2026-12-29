@@ -1,0 +1,207 @@
+using System.Collections;
+using System.IO.Compression;
+using System.Reflection;
+using System.Text.Json;
+using ModelContextProtocol.Protocol;
+using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
+using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Mcp;
+using SqlServerMcp.Sql;
+
+namespace SqlServerMcp.Tests;
+
+public sealed partial class V4IntegrationTests
+{
+    [Fact]
+    public void EveryToolCarriesOneCanonicalPolicyAndEveryMigratedToolHasOneHandler()
+    {
+        var migrated = new List<string>();
+        Assert.Equal(ToolPolicy.All.Count(), _tools.Count);
+        foreach (var (name, tool) in _tools)
+        {
+            var policy = Assert.Single(tool.Metadata.OfType<ToolPolicy>());
+            Assert.Same(ToolPolicy.For(name), policy);
+            var binding = tool.Metadata.OfType<ToolDefinition>().SingleOrDefault();
+            if (binding is null) continue;
+            Assert.Same(policy, binding.Policy);
+            migrated.Add(name);
+        }
+        Assert.Equal(["compare_local_to_db", "compare_modules", "list_connections", "reload_connection",
+            "replace_report_payload_fragment", "test_connection"], migrated.Order(StringComparer.Ordinal));
+        Assert.Throws<SqlMcpException>(() => ToolPolicy.For("unregistered"));
+    }
+
+    [Theory]
+    [InlineData("execute_procedure", "{}", true)]
+    [InlineData("execute_procedure", """{"rollbackOnly":true}""", true)]
+    [InlineData("deploy_tsql_script", "{}", false)]
+    [InlineData("deploy_tsql_script", """{"dryRun":true}""", false)]
+    [InlineData("deploy_tsql_script", """{"dryRun":false}""", true)]
+    [InlineData("compare_local_to_db", "{}", false)]
+    public void MetadataInvalidationFollowsTheDeclaredOperation(string name, string args, bool invalidates)
+    {
+        var policy = Assert.Single(_tools[name].Metadata.OfType<ToolPolicy>());
+        Assert.Equal(invalidates, policy.Invalidates(JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(args)));
+    }
+
+    [Fact]
+    public async Task FailedAppliedDeploymentInvalidatesBothGenerationsIncludingAliases()
+    {
+        await CheckInvalidationAsync(migrated: false, dryRun: false);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MigratedBindingsUseTheSameCleanupPathOnFailure(bool dryRun)
+    {
+        await CheckInvalidationAsync(migrated: true, dryRun);
+    }
+
+    private async Task CheckInvalidationAsync(bool migrated, bool dryRun)
+    {
+        // Seed only the private cache. The injected terminal never runs a SQL command.
+        static IDictionary Prime(ConnectionRegistry registry, string name)
+        {
+            var source = registry.Lookup(name, "Test").Metadata;
+            var field = typeof(SqlMetadataService).GetField("_moduleCatalogSnapshots",
+                BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var cache = (IDictionary)field.GetValue(source)!;
+            var snapshot = field.FieldType.GetGenericArguments()[1];
+            cache.Add("Test", Activator.CreateInstance(snapshot, DateTimeOffset.UtcNow,
+                Array.Empty<SqlMetadataService.UsageModuleSource>(), new Dictionary<int, DateTime>()));
+            return cache;
+        }
+
+        const string operation = "deploy_tsql_script";
+        if (migrated)
+        {
+            static CallToolResult Stub(bool dryRun) => throw new InvalidOperationException();
+            _tools[operation] = new ToolDefinition(ToolPolicy.For(operation), Stub).Create(_runtime.Current.Names);
+        }
+        var prior = _runtime.Current;
+        var caches = new List<IDictionary> { Prime(prior, "dev"), Prime(prior, "mirror") };
+        var unaffected = Prime(prior, "live");
+        var result = await Invoke(operation, new { connection = "dev", database = "Test", dryRun },
+            terminal: (_, _) =>
+            {
+                var state = _management.GetState();
+                state.Config.Limits.DefaultLimit++;
+                _management.SaveConfig(state.Config, state.Revision);
+                using var next = _runtime.Acquire();
+                caches.Add(Prime(next.Registry, "dev"));
+                caches.Add(Prime(next.Registry, "mirror"));
+                throw new SqlMcpException(ErrorCodes.UnknownError, "Simulated failure after the target was bound.");
+            });
+        Assert.True(result.IsError);
+        Assert.NotSame(prior, _runtime.Current);
+        Assert.Equal(4, caches.Count);
+        Assert.All(caches, cache => Assert.Equal(dryRun ? 1 : 0, cache.Count));
+        Assert.Single(unaffected);
+        Assert.Equal(0, _reader.Count);
+    }
+
+    [Fact]
+    public async Task ScopedAndOfflineToolsDoNotConstructMetadataOrReadCredentials()
+    {
+        var catalog = _runtime.Current;
+        var root = _directory.CreateSubdirectory("source");
+        var path = Path.Combine(root.FullName, "Audit.sql");
+        await File.WriteAllTextAsync(path, "CREATE PROC dbo.Other AS SELECT 1");
+        var result = await Call("compare_local_to_db", new
+        {
+            connection = "dev", database = "Test", name = "[Test].[dbo].[Audit]", root = root.FullName
+        });
+        Assert.Equal("candidates", result.GetProperty("status").GetString());
+        Assert.False(result.GetProperty("compared").GetBoolean());
+        Assert.Equal(path, Assert.Single(result.GetProperty("discovery").GetProperty("candidates")
+            .EnumerateArray()).GetProperty("path").GetString());
+
+        await Call("list_connections", new { });
+        await Call("reload_connection", new { connection = "dev" });
+        using var gzip = new MemoryStream();
+        using (var stream = new GZipStream(gzip, CompressionLevel.SmallestSize, leaveOpen: true))
+            stream.Write("<Report><Text Name=\"Caption\">old</Text></Report>"u8);
+        var report = await Call("replace_report_payload_fragment", new
+        {
+            originalReportStringBase64 = Convert.ToBase64String(gzip.ToArray()),
+            originalFragmentBase64 = Convert.ToBase64String("old"u8),
+            replacementFragmentBase64 = Convert.ToBase64String("new"u8)
+        });
+        Assert.False(report.GetProperty("toolConnectedToDatabase").GetBoolean());
+        Assert.False(report.TryGetProperty("connectionContext", out _));
+        Assert.False(catalog.Offline.HasMetadata);
+        Assert.All(catalog.Backends, backend => Assert.False(backend.HasMetadata));
+        Assert.Equal(0, _reader.Count);
+    }
+
+    [Fact]
+    public async Task LocalModesRejectMixedOrImplicitOptionsBeforeTouchingFilesOrSql()
+    {
+        var missing = Path.Combine(_directory.FullName, "missing.sql");
+        foreach (var invalid in new object[]
+        {
+            new { }, new { filePath = "relative.sql" }, new { root = "." }, new { root = " " },
+            new { filePath = missing, root = missing }, new { kind = "table", root = missing },
+            new { kind = "other", filePath = missing }, new { filePath = missing, patterns = new[] { "*" } },
+            new { filePath = missing, excludePatterns = Array.Empty<string>() }, new { filePath = missing, maxCandidates = 1 },
+            new { root = missing, diffMode = "summary" }, new { root = missing, includeDetails = false },
+            new { filePath = missing, fields = Array.Empty<string>() }, new { filePath = missing, includeDescriptions = false },
+            new { kind = "table", filePath = missing, contextLines = 0 }
+        })
+        {
+            var args = JsonSerializer.SerializeToElement(invalid).EnumerateObject()
+                .ToDictionary(p => p.Name, p => (object)p.Value);
+            args.Add("name", "Audit");
+            args.Add("connection", "dev");
+            args.Add("database", "Test");
+            var failure = await Call("compare_local_to_db", args, true);
+            Assert.Equal(ErrorCodes.ConfigInvalid, failure.GetProperty("errorCode").GetString());
+        }
+        Assert.False(_runtime.Current.Lookup("dev", "Test").HasMetadata);
+        Assert.Equal(0, _reader.Count);
+    }
+
+    [Fact]
+    public async Task FileComparisonChecksDeclaredTargetBeforeReadingTheDatabase()
+    {
+        var file = Path.Combine(_directory.FullName, "审核.sql");
+        var args = new { connection = "dev", database = "Test", name = "Audit", filePath = file };
+        var missing = await Call("compare_local_to_db", args, true);
+        Assert.Equal(ErrorCodes.LocalMissing, missing.GetProperty("errorCode").GetString());
+        await File.WriteAllTextAsync(file, "CREATE PROC other.Audit AS SELECT 1");
+        var conflict = await Call("compare_local_to_db", args, true);
+        Assert.Contains("target_conflict", conflict.GetProperty("message").GetString());
+        Assert.Equal(0, _reader.Count);
+        await File.WriteAllTextAsync(file, "CREATE PROC dbo.Audit AS SELECT 1");
+        var authorized = await Call("compare_local_to_db", args, true);
+        Assert.Equal(ErrorCodes.CredentialNotFound, authorized.GetProperty("errorCode").GetString());
+        Assert.Equal(1, _reader.Count);
+    }
+
+    [Fact]
+    public async Task MissingViewDefinitionDeniesDiscoveryAndEitherSideBeforeAnyRead()
+    {
+        var state = _management.GetState();
+        state.Config.Profiles["limited"] = new PermissionProfile { Permissions = ["SELECT"] };
+        state.Config.Connections["mirror"].Databases["Test"] = new DatabaseBinding { Profile = "limited" };
+        _management.SaveConfig(state.Config, state.Revision);
+        var denied = await Call("compare_local_to_db", new
+        {
+            connection = "mirror", database = "Test", name = "Audit", root = Path.Combine(_directory.FullName, "absent")
+        }, true);
+        Assert.Equal(ErrorCodes.SqlGuardRejected, denied.GetProperty("errorCode").GetString());
+        foreach (var (left, right) in new[] { ("dev", "mirror"), ("mirror", "dev") })
+        {
+            var error = await Call("compare_modules", new
+            {
+                connection = left, database = "Test", name = "Audit",
+                otherConnection = right, otherDatabase = "Test", otherName = "Audit"
+            }, true);
+            Assert.Equal(ErrorCodes.SqlGuardRejected, error.GetProperty("errorCode").GetString());
+        }
+        Assert.All(_runtime.Current.Backends, backend => Assert.False(backend.HasMetadata));
+        Assert.Equal(0, _reader.Count);
+    }
+}

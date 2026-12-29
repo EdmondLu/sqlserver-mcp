@@ -12,22 +12,6 @@ public static class SqlServerMcpTools
     private const string TemplateHelp = "Raw SQL fragments for numeric (0 or {0}) or case-sensitive named keys (include the colon, e.g. :PageIndex). Named keys skip literals, quoted identifiers and comments. Final SQL is guarded. Use parameters for data where supported.";
     private const string SessionHelp = "Set SESSION_CONTEXT for this call only, e.g. { \"curr.company.pt_id\": 1 }. Up to 20 keys (1-128 chars). Values: null, string (up to 4000 chars), number or boolean.";
 
-    [McpServerTool(ReadOnly = true), Description("Compare deployed SQL module definitions across databases or servers using connection/database and otherConnection/otherDatabase, without local files. Returns hashes, token/text matches and bounded original line diffs. Can ignore only the declared module name, preserving every body reference and literal. Does not prove behavioral equivalence or deployment history.")]
-    public static Task<CallToolResult> CompareModules(
-        SqlServerToolService service,
-        [Description("Left module name.")] string name,
-        [Description("Right module name.")] string otherName,
-        [Description("Left schema in the current database.")] string schema = "dbo",
-        [Description("Right schema in the current database.")] string otherSchema = "dbo",
-        [Description("Ignore only the AST declaration name for match flags; original diff lines retain both names.")] bool ignoreDeclaredName = true,
-        [Description("summary, compact (default), or full.")] string? diffMode = null,
-        [Description("Maximum returned diff hunks, up to 50.")] int? maxHunks = null,
-        [Description("Maximum returned diff lines per side, up to 1000.")] int? maxDiffLinesPerSide = null,
-        [Description("Optional target database from allowedDatabases for the left module (or use three-part name).")] string? database = null,
-        [Description("Optional target database from allowedDatabases for the right module; defaults to the left module database.")] string? otherDatabase = null,
-        CancellationToken cancellationToken = default)
-        => service.CompareModulesAsync(schema, name, otherSchema, otherName, ignoreDeclaredName, diffMode, maxHunks, maxDiffLinesPerSide, cancellationToken, database, otherDatabase);
-
     [McpServerTool(ReadOnly = true), Description("Rank Query Store statement/plan groups across a database or for one object. Includes ad-hoc queries by default. Returns execution-weighted metrics by execution type without loading plan XML. No data does not prove no executions.")]
     public static Task<CallToolResult> GetQueryStoreSummary(
         SqlServerToolService service,
@@ -291,87 +275,6 @@ public static class SqlServerMcpTools
             detailLevel,
             diffMode,
             includeDiff,
-            cancellationToken,
-            database);
-    }
-
-    [McpServerTool(ReadOnly = true), Description("Compare a CREATE TABLE deployment script with the target table's effective columns, indexes, key/default/check constraints, and outgoing foreign keys. The script is parsed but never executed.")]
-    public static Task<CallToolResult> CompareTableToFile(
-        SqlServerToolService service,
-        [Description("Target table name (optionally schema-qualified, e.g. dbo.TableName).")] string name,
-        [Description("Absolute local .sql file containing CREATE TABLE and optional subsequent ALTER/CREATE INDEX statements.")] string filePath,
-        [Description("Schema name, defaults to dbo.")] string schema = "dbo",
-        [Description("Include full local/target models, differences, and diagnostics. Defaults to false.")] bool includeDetails = false,
-        [Description("Also compare table and column MS_Description values declared through sp_addextendedproperty/sp_updateextendedproperty. Defaults to false.")] bool includeDescriptions = false,
-        [Description("Approximate total response token budget. Defaults to 4000 and is capped.")] int? maxTotalTokens = null,
-        [Description("Optional detail fields to return; identifiers, states, counts, summaries, and truncation metadata remain available.")] string[]? fields = null,
-        [Description("Optional target database from allowedDatabases.")] string? database = null,
-        CancellationToken cancellationToken = default)
-    {
-        return service.CompareTableToFileAsync(
-            schema,
-            name,
-            filePath,
-            includeDetails,
-            includeDescriptions,
-            maxTotalTokens,
-            fields,
-            cancellationToken,
-            database);
-    }
-
-    [McpServerTool(ReadOnly = true), Description("Compare one SQL Server module definition with a known local .sql file path. Use verify_deployment_set for multiple modules. Reports current definition equivalence and local-vs-target differences; matching text does not prove execution history.")]
-    public static Task<CallToolResult> CompareModuleToFile(
-        SqlServerToolService service,
-        [Description("Module name (optionally schema-qualified, e.g. dbo.ProcName).")] string name,
-        [Description("Absolute local file path to compare with the database module definition.")] string filePath,
-        [Description("Schema name, defaults to dbo.")] string schema = "dbo",
-        [Description("Context lines around the changed block. Defaults to 5 and is capped.")] int? contextLines = null,
-        [Description("Diff output mode: summary, compact, or full. Defaults to compact.")] string? diffMode = null,
-        [Description("Maximum diff hunks to include. Defaults depend on diffMode and are capped.")] int? maxHunks = null,
-        [Description("Maximum returned diff lines per side per hunk. Defaults depend on diffMode and are capped.")] int? maxDiffLinesPerSide = null,
-        [Description("Optional target database from allowedDatabases.")] string? database = null,
-        CancellationToken cancellationToken = default)
-    {
-        return service.CompareModuleToFileAsync(
-            schema,
-            name,
-            filePath,
-            contextLines,
-            diffMode,
-            maxHunks,
-            maxDiffLinesPerSide,
-            cancellationToken,
-            database);
-    }
-
-    [McpServerTool(ReadOnly = true), Description("Auto-discover matching .sql files under a local repository/folder, then compare the best unambiguous candidate with a SQL Server module definition. Use when checking whether a repo SQL script has already been deployed to the target database.")]
-    public static Task<CallToolResult> CompareModuleToRepo(
-        SqlServerToolService service,
-        [Description("Module name (optionally schema-qualified, e.g. dbo.ProcName).")] string name,
-        [Description("Schema name, defaults to dbo.")] string schema = "dbo",
-        [Description("Optional repository/folder root. Defaults to the MCP process current directory.")] string? root = null,
-        [Description("Optional path glob patterns such as **/*.sql, procedures/*.sql, or *proc*.sql. Defaults to **/*.sql.")] string[]? patterns = null,
-        [Description("Optional path glob patterns to exclude from candidate discovery, such as backup/** or domain2/**. Merged with compare.repoExcludePatterns from config.")] string[]? excludePatterns = null,
-        [Description("Maximum ranked candidates to return when discovery is empty or ambiguous. Defaults to 10 and is capped.")] int? maxCandidates = null,
-        [Description("Context lines around the changed block after a file is selected. Defaults to 5 and is capped.")] int? contextLines = null,
-        [Description("Diff output mode: summary, compact, or full. Defaults to compact.")] string? diffMode = null,
-        [Description("Maximum diff hunks to include. Defaults depend on diffMode and are capped.")] int? maxHunks = null,
-        [Description("Maximum returned diff lines per side per hunk. Defaults depend on diffMode and are capped.")] int? maxDiffLinesPerSide = null,
-        [Description("Optional target database from allowedDatabases.")] string? database = null,
-        CancellationToken cancellationToken = default)
-    {
-        return service.CompareModuleToRepoAsync(
-            schema,
-            name,
-            root,
-            patterns,
-            excludePatterns,
-            maxCandidates,
-            contextLines,
-            diffMode,
-            maxHunks,
-            maxDiffLinesPerSide,
             cancellationToken,
             database);
     }
@@ -673,27 +576,6 @@ public static class SqlServerMcpTools
             replacementFragmentBase64);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Build a report candidate entirely offline by replacing one unique Base64-encoded fragment in the original decompressed bytes, then creating a new canonical Base64/GZip value. XML is parsed only for validation and is never reserialized. The tool never connects to SQL Server and does not run FastReport.")]
-    public static Task<CallToolResult> ReplaceReportPayloadFragment(
-        SqlServerToolService service,
-        [Description("Original ReportString text containing Base64 of GZip-compressed UTF-8 XML bytes.")] string originalReportStringBase64,
-        [Description("Base64 of the exact non-empty decompressed byte fragment, which must occur exactly once.")] string originalFragmentBase64,
-        [Description("Base64 of replacement bytes. Empty Base64 is allowed and removes the original fragment.")] string replacementFragmentBase64,
-        [Description("Optional XML element local name that must occur exactly once after replacement.")] string? targetElementName = null,
-        [Description("Optional attribute local name used with targetElementName.")] string? targetAttributeName = null,
-        [Description("Optional exact attribute value used with targetAttributeName.")] string? targetAttributeValue = null,
-        [Description("Optional complete target contract. When supplied, nextRequest.arguments is directly callable as generate_guarded_report_patch; the generator still performs all identifier/type validation offline.")] GuardedReportPatchTarget? patchTarget = null)
-    {
-        return service.ReplaceReportPayloadFragmentAsync(
-            originalReportStringBase64,
-            originalFragmentBase64,
-            replacementFragmentBase64,
-            targetElementName,
-            targetAttributeName,
-            targetAttributeValue,
-            patchTarget);
-    }
-
     [McpServerTool(ReadOnly = true), Description("Generate—but never execute—an auditable SQL patch for one Base64/GZip report column. Requires proof that the candidate is exactly one supplied raw-byte fragment replacement. @Apply=0 performs read-only preflight and returns before write locks or UPDATE; @Apply=1 rechecks under lock before updating. No writable MCP tool is added.")]
     public static Task<CallToolResult> GenerateGuardedReportPatch(
         SqlServerToolService service,
@@ -786,14 +668,6 @@ public static class SqlServerMcpTools
         return service.BatchMetadataAsync(requests, cancellationToken, database);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Clear cached credentials, SQL connection pools and metadata snapshots for the selected server. The next DB request will reload them.")]
-    public static Task<CallToolResult> ReloadConnection(
-        SqlServerToolService service,
-        CancellationToken cancellationToken,
-        [Description("Select the server hosting this database. Defaults to the primary server.")] string? database = null)
-    {
-        return service.ReloadConnectionAsync(cancellationToken, database);
-    }
 }
 
 public sealed record DeploymentModuleInput(
@@ -808,15 +682,6 @@ public sealed record DeploymentTableInput(
     bool IncludeDescriptions = false);
 
 public sealed record DeploymentConfigPatchInput(string FilePath, string? Profile = null);
-
-public sealed record GuardedReportPatchTarget(
-    string Schema,
-    string Table,
-    string KeyColumn,
-    string KeyValue,
-    string KeySqlType,
-    string ReportColumn,
-    string ReportColumnSqlType);
 
 public sealed record MetadataBatchRequest(
     string Operation,

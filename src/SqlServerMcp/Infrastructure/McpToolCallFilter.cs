@@ -40,13 +40,14 @@ public static class McpToolCallFilter
 
             try
             {
-                using var lease = router?.Acquire(discovery: toolName == "list_connections");
+                var policy = tool.Metadata.OfType<ToolPolicy>().SingleOrDefault();
+                using var lease = router?.Acquire(discovery: policy == ToolPolicy.List && toolName == policy.Name);
                 if (lease != null)
                 {
-                    // Invalid arguments cannot give an offline tool a database context.
-                    var hasTarget = tool.ProtocolTool.InputSchema.TryGetProperty("properties", out var fields)
-                        && fields.TryGetProperty("database", out _) && fields.TryGetProperty("connection", out _);
-                    options = lease.Registry.ResponseOptionsFor(hasTarget ? arguments : null);
+                    if (policy is null || policy.Name != toolName || toolName != tool.ProtocolTool.Name ||
+                        !ReferenceEquals(policy, ToolPolicy.For(toolName)))
+                        throw V4Config.Invalid("The selected tool and requested operation differ.");
+                    options = lease.Registry.ResponseOptionsFor(policy.HasDatabase ? arguments : null);
                 }
 
                 var validation = ValidateAndSanitizeArguments(toolName, tool.ProtocolTool.InputSchema, arguments);
@@ -72,47 +73,37 @@ public static class McpToolCallFilter
                     context.Params.Arguments = validation.SanitizedArguments;
                 }
 
-                if (lease is not null)
+                if (lease is null) return await next(context, cancellationToken);
+
+                var snapshot = lease.Registry;
+                var inputs = context.Params?.Arguments;
+                var (target, comparison) = snapshot.Authorize(policy!, inputs);
+                options = target.Options;
+                connectionFactory = target.Connections;
+                var services = context.Services!;
+                var targetLogger = services.GetRequiredService<ILogger>()
+                    .ForContext("connection", options.ConnectionName);
+                var migrated = tool.Metadata.Any(item => item is ToolDefinition);
+                if (migrated)
+                    ToolInvocation.Bind(context, policy!, lease, target, comparison, targetLogger);
+                else
+                    services.GetRequiredService<SqlRequestRoute>().Bind(target, targetLogger);
+
+                // Both paths must finish inside the same lease, including cancellation and post-commit errors.
+                try
                 {
-                    if (toolName != tool.ProtocolTool.Name)
-                        throw V4Config.Invalid("The selected tool and requested operation differ.");
-                    var snapshot = lease.Registry;
-                    var inputs = context.Params?.Arguments;
-                    var (target, comparison) = snapshot.Authorize(toolName, inputs);
-                    options = target.Options;
-                    connectionFactory = target.Connections;
-                    var services = context.Services!;
-                    var targetLogger = services.GetRequiredService<ILogger>()
-                        .ForContext("connection", options.ConnectionName);
-                    if (tool.Metadata.OfType<DatabaseOperation>().SingleOrDefault() is { } operation)
+                    return await next(context, cancellationToken);
+                }
+                finally
+                {
+                    if (migrated) ToolInvocation.Unbind(context);
+                    if (policy!.Invalidates(inputs))
                     {
-                        if (operation.Name != toolName || !target.Options.Policy!.Has(operation.Required))
-                            throw V4Config.Invalid("The database operation does not match the request.");
-                        return await DatabaseTools.RunBoundAsync(context, operation, target, targetLogger, next, cancellationToken);
-                    }
-                    var route = services.GetRequiredService<SqlRequestRoute>();
-                    route.Lease = lease;
-                    route.Bind(target, comparison, targetLogger);
-                    try
-                    {
-                        return await next(context, cancellationToken);
-                    }
-                    finally
-                    {
-                        // A procedure can commit before throwing. A deployment can
-                        // commit before post-deployment verification fails.
-                        if (toolName == "execute_procedure" ||
-                            (toolName == "deploy_tsql_script" && inputs!.TryGetValue("dryRun", out var preview)
-                                && preview.ValueKind == JsonValueKind.False))
-                        {
-                            snapshot.InvalidateMetadata(target);
-                            var current = router!.Current;
-                            if (!ReferenceEquals(current, snapshot)) current.InvalidateMetadata(target);
-                        }
+                        snapshot.InvalidateMetadata(target);
+                        var current = router!.Current;
+                        if (!ReferenceEquals(current, snapshot)) current.InvalidateMetadata(target);
                     }
                 }
-
-                return await next(context, cancellationToken);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {

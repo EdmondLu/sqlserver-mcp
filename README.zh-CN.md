@@ -105,6 +105,22 @@ V4 所有连接共用一套 `limits`。新配置默认每条 SQL 命令等待 60
 
 需要按列顺序返回数组时，用 `rowFormat=compact`，也接受 `array`。需要详细静态校验时，用 `detailLevel=full`，也接受 `detailed`。默认值仍为 `objects` 和 `summary`。
 
+### 比较本地文件或查找候选
+
+`compare_local_to_db` 需要 `connection`、`database`、`name` 和目标库的 `VIEW DEFINITION`（查看定义）权限。路径使用 MCP 运行机器上的绝对路径。已知文件时，直接使用第二个示例。
+
+```json
+{"connection":"lab","database":"SampleDb","name":"SampleView","root":"/work/sql","excludePatterns":["**/archive/**"]}
+```
+
+目录搜索只列出候选并返回 `compared=false`，不读文件正文，不连接数据库。即使只有一个候选，也要核对项目路径和来源后再比较。看到 `search_incomplete` 表示达到上限或跳过了无法访问的路径或链接。`maxCandidates` 只控制展示条数，扫描上限按过滤前的 20,000 个 SQL 文件计算。
+
+```json
+{"connection":"lab","database":"SampleDb","name":"SampleView","filePath":"/work/sql/views/SampleView.sql"}
+```
+
+比较表结构时传 `kind="table"` 和精确文件路径。能确定文件声明与目标冲突时，在读库前返回带 `target_conflict` 的 `CONFIG_INVALID`。仅在传 `root` 时使用 `patterns`、`excludePatterns` 和 `maxCandidates`，各项目自行提供排除规则。两种路径都不传或同时传入都会报错。
+
 ### 一次核对多个对象
 
 同一连接、同一库的独立查询可放进 `batch_metadata`。批量概览和依赖查询只查系统目录，支持双向 `both` 或向外 `outgoing` 的直接依赖。需要查找文本引用时单独调用 `get_dependencies`，传入 `direction="both"` 和 `includeTextMatches=true`。追踪调用点或多层依赖图也用单独调用。

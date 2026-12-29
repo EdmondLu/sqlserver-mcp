@@ -1,3 +1,4 @@
+using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 
@@ -12,11 +13,11 @@ public sealed class ModuleComparisonTests
     [InlineData("CREATE TRIGGER dbo.A ON dbo.Items AFTER INSERT AS SELECT 1;", "CREATE TRIGGER dbo.B ON dbo.Items AFTER INSERT AS SELECT 1;")]
     public void Comparison_IgnoresOnlyDeclaredName(string left, string right)
     {
-        var match = SqlMetadataService.CompareModuleDefinitionTexts(left, right, true);
+        var match = ModuleCompareService.CompareModuleDefinitionTexts(left, right, true);
         Assert.True(match.TokenMatch);
         Assert.True(match.DeclaredNameIgnored);
         Assert.False(match.ExactMatch);
-        Assert.False(SqlMetadataService.CompareModuleDefinitionTexts(left, right, false).TokenMatch);
+        Assert.False(ModuleCompareService.CompareModuleDefinitionTexts(left, right, false).TokenMatch);
     }
 
     [Theory]
@@ -26,15 +27,16 @@ public sealed class ModuleComparisonTests
     [InlineData("SELECT N'UPPER';", "SELECT N'upper';")]
     public void Comparison_DoesNotHideBodyReferencesOrLiteralChanges(string leftBody, string rightBody)
     {
-        Assert.False(SqlMetadataService.CompareModuleDefinitionTexts(
+        Assert.False(ModuleCompareService.CompareModuleDefinitionTexts(
             "CREATE PROC dbo.A AS " + leftBody, "CREATE PROC dbo.B AS " + rightBody, true).TokenMatch);
     }
 
     [Fact]
     public void Comparison_RejectsAmbiguousDeclarationInsteadOfClaimingMatch()
     {
-        Assert.Throws<SqlMcpException>(() => SqlMetadataService.CompareModuleDefinitionTexts("SELECT 1", "SELECT 1", true));
-        Assert.True(SqlMetadataService.CompareModuleDefinitionTexts("SELECT 1", "SELECT 1", false).ExactMatch);
+        var error = Assert.Throws<SqlMcpException>(() => ModuleCompareService.CompareModuleDefinitionTexts("SELECT 1", "SELECT 1", true));
+        Assert.Equal(ErrorCodes.SqlParseFailed, error.ErrorCode);
+        Assert.True(ModuleCompareService.CompareModuleDefinitionTexts("SELECT 1", "SELECT 1", false).ExactMatch);
     }
 
     [Fact]

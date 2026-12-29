@@ -1,6 +1,6 @@
 namespace SqlServerMcp.Tests;
 
-// Captured through stdio from d3533fb, never derived from the server under test.
+// Captured through stdio from d3533fb except for the approved S2 descriptor change below.
 // SHA-256 (Base64) of compact UTF-8 JSON with ordinally sorted object keys, preserving arrays.
 // Empty and Pair cover the entire tool descriptor. Invalid covers the decoded error body
 // for tools/call with {"extra":true}, all groups enabled and both connections configured.
@@ -10,8 +10,9 @@ internal static class StdioBaseline
     [
         ("core", "batch_metadata",
             "Eam098LVvPOuQADyDmTDZuo/v+kM78ssqTWaSo6vLZ8=", "ORX6n4OqTfy4+BMWaSuMT1pv73Vxqusz5ZlXy2gUOQ8=", "dSFBJtYLs02trcvX2MHmx8J7Cw2G4F/Wceat2s/Rh8s="),
+        // S2 documents mutually exclusive filePath/root modes and kind values. Same 18 keys and invalid-input response.
         ("core", "compare_local_to_db",
-            "lgsHjq72y6Lznzxm09GeoefvKWYPUUl2XR+5qvmErbM=", "fBsbjiPG6noIUt9DVAGqlzcZekLlDX4SxhP/YMkjcYk=", "hn2TCYem+5uAnf6Er5NwosYLmAJjwXzgMqXXx9J2x0E="),
+            "yfinhoes0UXnePQGv8dlRnjGnQ9GUxHp7zKaMBwZSSk=", "99F5oAsUgkkvFmDD68LYNHgCTW4Hc/91Sed9TwWONCo=", "hn2TCYem+5uAnf6Er5NwosYLmAJjwXzgMqXXx9J2x0E="),
         ("core", "compare_modules",
             "WxI0ljSQzBXczS1dw9Uipv7m8E8KyjOxfFmRN5f00bA=", "+gTwoKW/rRknqn7wOPYLCwXd7MCnXeZVwxUAtK37gE4=", "UeAUgoInotHES3fcr1As1X0LgwFTGPEogWY2vtMZ4Ec="),
         ("core", "deploy_tsql_script",

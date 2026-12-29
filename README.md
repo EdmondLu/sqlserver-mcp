@@ -105,6 +105,22 @@ To compare a synthetic module on two connections, pass the following to `compare
 
 Use `rowFormat=compact` for arrays of values in column order (`array` is also accepted). For detailed static SQL checks use `detailLevel=full` (`detailed` is also accepted). Defaults remain `objects` and `summary`.
 
+### Compare a local file or find candidates
+
+`compare_local_to_db` requires `connection`, `database`, `name` and `VIEW DEFINITION` on that target. Paths must be absolute on the machine running the MCP server. If you know the file, use just the second call.
+
+```json
+{"connection":"lab","database":"SampleDb","name":"SampleView","root":"/work/sql","excludePatterns":["**/archive/**"]}
+```
+
+Discovery returns `compared=false` and ranked candidate paths without reading file contents or opening SQL. Check the project and the source before choosing a file. Even a unique match requires a separate comparison. `search_incomplete` means the search hit a limit or skipped inaccessible paths or links. `maxCandidates` limits the displayed list. The scan counts up to 20,000 SQL files before filtering.
+
+```json
+{"connection":"lab","database":"SampleDb","name":"SampleView","filePath":"/work/sql/views/SampleView.sql"}
+```
+
+Use `kind="table"` with an exact file for table definitions. A conflicting declaration returns `CONFIG_INVALID` with `target_conflict` before querying the target. Use `patterns`, `excludePatterns` and `maxCandidates` only with `root`. Keep exclusions per project. Calls without a path or with both paths are rejected.
+
 ### Inspect related objects in one call
 
 Use `batch_metadata` for independent lookups on one target. Both `get_object_overview` and `get_dependencies` use direct catalog dependencies in a batch. For text matches, call `get_dependencies` separately with `direction="both"` and `includeTextMatches=true`. Use the standalone tool for a graph or call sites.

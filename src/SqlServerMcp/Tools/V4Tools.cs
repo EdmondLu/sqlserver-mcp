@@ -1,11 +1,11 @@
 using System.ComponentModel;
 using System.Reflection;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
 using SqlServerMcp.Sql;
@@ -17,18 +17,14 @@ internal static class V4Tools
 {
     private static readonly string[] Existing =
     [
-        "HealthCheck", "CompareModules", "GetQueryStoreSummary", "GetQueryStorePlan",
+        "HealthCheck", "GetQueryStoreSummary", "GetQueryStorePlan",
         "DescribeTable", "GetObjectOverview", "ProfileColumn", "SearchSqlModules", "FindUsage",
         "VerifyDeploymentSet", "RunReadonlyQuery", "RunReadonlyBatch", "ReadLob",
         "DescribeQueryResult", "BatchMetadata"
     ];
     private static readonly string[] Reports =
-        ["InspectReportPayload", "CompareReportPayloads", "ReplaceReportPayloadFragment", "GenerateGuardedReportPatch"];
+        ["InspectReportPayload", "CompareReportPayloads", "GenerateGuardedReportPatch"];
     private static readonly string[] LowCode = ["SearchConfigText", "VerifyConfigPatchFile"];
-    internal static bool IsReport(string tool) => tool is "inspect_report_payload" or "compare_report_payloads"
-        or "replace_report_payload_fragment" or "generate_guarded_report_patch";
-    internal static bool IsLowCode(string tool) => tool is "search_config_text" or "verify_config_patch_file"
-        or "inspect_lowcode_page" or "trace_lowcode_references";
 
     internal static string Instructions(ConnectionRegistry registry)
     {
@@ -47,54 +43,43 @@ internal static class V4Tools
     {
         var groups = registry.Config.ToolGroups;
         var names = registry.Names;
-        builder.Services.AddSingleton<McpServerTool>(DatabaseTools.TestConnection.Create(names));
-        var methods = Existing.Concat(groups.Contains("lowcode") ? LowCode : [])
-            .Concat(groups.Contains("fastreport") ? Reports : [])
+        var registered = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var definition in DatabaseTools.Definitions)
+        {
+            if (!groups.Contains(definition.Policy.Group)) continue;
+            Claim(definition.Policy.Name);
+            builder.Services.AddSingleton<McpServerTool>(definition.Create(names));
+        }
+
+        // Transitional bindings for the remaining operations share the exact same policy table.
+        var methods = Existing.Concat(LowCode).Concat(Reports)
             .Select(name => typeof(SqlServerMcpTools).GetMethod(name)!)
             .Concat(typeof(V4Tools).GetMethods(BindingFlags.Public | BindingFlags.Static)
-                .Where(m => m.IsDefined(typeof(McpServerToolAttribute)))
-                .Where(m => groups.Contains("lowcode") || m.Name is not ("InspectLowcodePage" or "TraceLowcodeReferences")))
+                .Where(m => m.IsDefined(typeof(McpServerToolAttribute))))
             .Append(typeof(SqlServerDeploymentTools).GetMethod("DeployTsqlScript")!);
         foreach (var method in methods.OrderBy(m => m.Name, StringComparer.Ordinal))
-            builder.Services.AddSingleton<McpServerTool>(sp => Create(method, names, sp));
-    }
-
-    private static McpServerTool Create(MethodInfo method, string[] names, IServiceProvider services)
-    {
-        var name = JsonNamingPolicy.SnakeCaseLower.ConvertName(method.Name);
-        var tool = McpServerTool.Create(method, (object?)null, new McpServerToolCreateOptions
         {
-            Services = services,
-            Name = name
-        });
-        var descriptor = tool.ProtocolTool;
-        if (IsReport(name) || name == "list_connections") return tool;
-        var root = JsonNode.Parse(descriptor.InputSchema.GetRawText())!.AsObject();
-        var properties = root["properties"]!.AsObject();
-        DatabaseTools.AddTargetParameters(root, names, connectionOnly: name == "reload_connection",
-            comparison: name == "compare_modules");
-        if (name is "run_readonly_query" or "run_readonly_batch")
-            properties["rowFormat"]!["enum"] = new JsonArray("objects", "compact", "array", null);
-        if (name == "inspect_lowcode_page")
-        {
-            properties["detailLevel"]!["enum"] = new JsonArray("auto", "focused", "full", null);
-            var fields = properties["fields"]!.AsObject();
-            fields["minItems"] = 1;
-            fields["maxItems"] = 32;
-            fields["items"] = new JsonObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = 256 };
+            var policy = ToolPolicy.For(JsonNamingPolicy.SnakeCaseLower.ConvertName(method.Name));
+            if (!groups.Contains(policy.Group)) continue;
+            Claim(policy.Name);
+            builder.Services.AddSingleton<McpServerTool>(sp =>
+            {
+                var tool = McpServerTool.Create(method, (object?)null, new McpServerToolCreateOptions
+                {
+                    Services = sp, Name = policy.Name, Metadata = [policy]
+                });
+                ToolSchema.Apply(tool, policy, names);
+                return tool;
+            });
         }
-        descriptor.InputSchema = JsonSerializer.SerializeToElement(root);
-        if (name == "deploy_tsql_script")
-            descriptor.Description = "Deploy a single-database module or controlled schema script. Requires explicit target and per-operation permissions, also for preview. Defaults to dryRun=true. Set false explicitly to apply changes.";
-        return tool;
+        if (!registered.SetEquals(ToolPolicy.All.Where(p => groups.Contains(p.Group)).Select(p => p.Name)))
+            throw new InvalidOperationException("Tool bindings and active policies differ.");
+
+        void Claim(string name)
+        {
+            if (!registered.Add(name)) throw new InvalidOperationException($"Duplicate tool binding: {name}");
+        }
     }
-
-    [McpServerTool(ReadOnly = true), Description("List active connections, database profiles, operations, timeouts and extensions without opening a database. If restartRequired is true, check restartReasons and restart MCP before using other tools.")]
-    public static CallToolResult ListConnections(SqlRequestRoute route) => route.Registry!.OfflineResult(route.Lease!.Summary());
-
-    [McpServerTool(ReadOnly = false, Destructive = false), Description("Invalidate cached credentials, connection pools and metadata. Also refreshes connections sharing credentials.")]
-    public static CallToolResult ReloadConnection(SqlRequestRoute route, string connection) =>
-        route.Registry!.OfflineResult(new { reloaded = true, connection, refreshedConnections = route.Registry.RefreshCredential(connection) });
 
     [McpServerTool(ReadOnly = true), Description("Locate SQL objects. Choose keyword/modifiedSince, column to find tables with that field, or resolve for one name and alternatives.")]
     public static Task<CallToolResult> FindObjects(SqlServerToolService service,
@@ -163,23 +148,6 @@ internal static class V4Tools
         if (!string.IsNullOrWhiteSpace(filePath)) return SqlServerMcpTools.ValidateTsqlFile(service, filePath, detailLevel, database, cancellationToken);
         return SqlServerMcpTools.ValidateTsqlScript(service, script!, sourceName, detailLevel, database, cancellationToken);
     }
-
-    [McpServerTool(ReadOnly = true), Description("Compare one table/module to a local file or discover a module under root. For a deployment set use verify_deployment_set.")]
-    public static Task<CallToolResult> CompareLocalToDb(SqlServerToolService service, string name, string? filePath = null,
-        string kind = "module", string schema = "dbo", string? root = null, string[]? patterns = null,
-        string[]? excludePatterns = null, int? maxCandidates = null, int? contextLines = null, string? diffMode = null,
-        int? maxHunks = null, int? maxDiffLinesPerSide = null, bool includeDetails = false, bool includeDescriptions = false, int? maxTotalTokens = null,
-        string[]? fields = null, string? database = null, CancellationToken cancellationToken = default)
-        => kind switch
-        {
-            "table" when filePath != null => SqlServerMcpTools.CompareTableToFile(service, name, filePath,
-                schema, includeDetails, includeDescriptions, maxTotalTokens, fields, database, cancellationToken),
-            "module" when filePath != null => SqlServerMcpTools.CompareModuleToFile(service, name, filePath,
-                schema, contextLines, diffMode, maxHunks, maxDiffLinesPerSide, database, cancellationToken),
-            "module" => SqlServerMcpTools.CompareModuleToRepo(service, name, schema, root, patterns, excludePatterns,
-                maxCandidates, contextLines, diffMode, maxHunks, maxDiffLinesPerSide, database, cancellationToken),
-            _ => throw V4Config.Invalid("Use kind=module or kind=table with filePath.")
-        };
 
     [McpServerTool(ReadOnly = true), Description("Estimate a guarded read-only SELECT without running it. Returns a compact summary unless includeXml is requested.")]
     public static Task<CallToolResult> ExplainQueryPlan(SqlServerToolService service, string? sql = null, bool includeXml = false,

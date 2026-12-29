@@ -24,10 +24,10 @@ public sealed class ToolRegistrationTests
             .Where(item => item.Attribute is not null)
             .ToArray();
 
-        // test_connection now has a single owner in the V4 catalog.
-        Assert.DoesNotContain(toolMethods, t => t.Method.Name == "TestConnection");
-        Assert.Equal(46, toolMethods.Length);
-        Assert.Contains(toolMethods, tool => tool.Method.Name == nameof(SqlServerMcpTools.ReplaceReportPayloadFragment));
+        Assert.DoesNotContain(toolMethods, t => t.Method.Name is "TestConnection" or "CompareModules"
+            or "CompareModuleToFile" or "CompareTableToFile" or "CompareModuleToRepo"
+            or "ReloadConnection" or "ReplaceReportPayloadFragment");
+        Assert.Equal(40, toolMethods.Length);
         foreach (var tool in toolMethods)
         {
             var readOnlyProperty = tool.Attribute!.GetType().GetProperty("ReadOnly");
@@ -50,7 +50,7 @@ public sealed class ToolRegistrationTests
         using var provider = BuildProvider(prodOptions);
         var tools = provider.GetServices<McpServerTool>().ToArray();
 
-        Assert.Equal(46, tools.Length);
+        Assert.Equal(40, tools.Length);
         Assert.DoesNotContain(tools, t => t.ProtocolTool.Name == "deploy_tsql_script");
         Assert.All(tools, t => Assert.Equal(true, t.ProtocolTool.Annotations?.ReadOnlyHint));
     }
@@ -75,7 +75,7 @@ public sealed class ToolRegistrationTests
         using var provider = BuildProvider(testOptions);
         var tools = provider.GetServices<McpServerTool>().ToArray();
 
-        Assert.Equal(47, tools.Length);
+        Assert.Equal(41, tools.Length);
         var deployTool = Assert.Single(tools, t => t.ProtocolTool.Name == "deploy_tsql_script");
         Assert.Equal(false, deployTool.ProtocolTool.Annotations?.ReadOnlyHint);
     }
@@ -102,9 +102,6 @@ public sealed class ToolRegistrationTests
             "get_constraints",
             "get_foreign_keys",
             "profile_column",
-            "compare_module_to_file",
-            "compare_module_to_repo",
-            "compare_table_to_file",
             "analyze_module_temp_tables",
             "get_dependencies",
             "get_callers",

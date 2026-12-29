@@ -15,7 +15,6 @@ public sealed class SqlServerToolService
     private readonly SqlConnectionFactory _connectionFactory;
     private readonly SqlMetadataService _metadataService;
     private readonly ILogger _logger;
-    internal SqlMetadataService? ComparisonSource { get; init; }
 
     public SqlServerToolService(
         SqlServerMcpOptions options,
@@ -38,17 +37,6 @@ public sealed class SqlServerToolService
     {
         return ExecuteAsync("health_check", () => _metadataService.HealthCheckAsync(cancellationToken), database: database);
     }
-
-    public Task<CallToolResult> CompareModulesAsync(string schema, string name, string otherSchema, string otherName,
-        bool ignoreDeclaredName, string? diffMode, int? maxHunks, int? maxDiffLinesPerSide, CancellationToken cancellationToken,
-        string? database = null, string? otherDatabase = null)
-        => ExecuteAsync("compare_modules", () =>
-        {
-            var (leftDb, _, _) = _options.ResolveQualifiedObject(database, schema, name, "dbo", _connectionFactory.CurrentDatabase);
-            using var _ = _connectionFactory.UseDatabase(leftDb);
-            return _metadataService.CompareModulesAsync(schema, name, otherSchema, otherName,
-                ignoreDeclaredName, diffMode, maxHunks, maxDiffLinesPerSide, cancellationToken, leftDb, otherDatabase, ComparisonSource);
-        }, schema, name, database: TryResolveObjectDatabase(database, schema, name));
 
     public Task<CallToolResult> GetQueryStoreSummaryAsync(string schema, string? name, string? since, string? until,
         int? limit, string? sortBy, CancellationToken cancellationToken, string? database = null,
@@ -297,93 +285,6 @@ public sealed class SqlServerToolService
                 includeDiff,
                 cancellationToken),
             database: database);
-    }
-
-    public Task<CallToolResult> CompareTableToFileAsync(
-        string schema,
-        string name,
-        string filePath,
-        bool includeDetails,
-        bool includeDescriptions,
-        int? maxTotalTokens,
-        string[]? fields,
-        CancellationToken cancellationToken,
-        string? database = null)
-    {
-        return ExecuteObjectAsync(
-            "compare_table_to_file",
-            database,
-            schema,
-            name,
-            (s, n) => _metadataService.CompareTableToFileAsync(
-                s,
-                n,
-                filePath,
-                includeDetails,
-                includeDescriptions,
-                maxTotalTokens,
-                fields,
-                cancellationToken));
-    }
-
-    public Task<CallToolResult> CompareModuleToFileAsync(
-        string schema,
-        string name,
-        string filePath,
-        int? contextLines,
-        string? diffMode,
-        int? maxHunks,
-        int? maxDiffLinesPerSide,
-        CancellationToken cancellationToken,
-        string? database = null)
-    {
-        return ExecuteObjectAsync(
-            "compare_module_to_file",
-            database,
-            schema,
-            name,
-            (s, n) => _metadataService.CompareModuleToFileAsync(
-                s,
-                n,
-                filePath,
-                contextLines,
-                diffMode,
-                maxHunks,
-                maxDiffLinesPerSide,
-                cancellationToken));
-    }
-
-    public Task<CallToolResult> CompareModuleToRepoAsync(
-        string schema,
-        string name,
-        string? root,
-        string[]? patterns,
-        string[]? excludePatterns,
-        int? maxCandidates,
-        int? contextLines,
-        string? diffMode,
-        int? maxHunks,
-        int? maxDiffLinesPerSide,
-        CancellationToken cancellationToken,
-        string? database = null)
-    {
-        return ExecuteObjectAsync(
-            "compare_module_to_repo",
-            database,
-            schema,
-            name,
-            (s, n) => _metadataService.CompareModuleToRepoAsync(
-                s,
-                n,
-                root,
-                patterns,
-                excludePatterns,
-                maxCandidates,
-                contextLines,
-                diffMode,
-                maxHunks,
-                maxDiffLinesPerSide,
-                cancellationToken));
     }
 
     public Task<CallToolResult> CompareModulesToFilesAsync(
@@ -763,28 +664,6 @@ public sealed class SqlServerToolService
                 replacementFragmentBase64)));
     }
 
-    public Task<CallToolResult> ReplaceReportPayloadFragmentAsync(
-        string originalReportStringBase64,
-        string originalFragmentBase64,
-        string replacementFragmentBase64,
-        string? targetElementName,
-        string? targetAttributeName,
-        string? targetAttributeValue,
-        GuardedReportPatchTarget? patchTarget)
-    {
-        return ExecuteAsync(
-            "replace_report_payload_fragment",
-            () => Task.FromResult(
-                _metadataService.ReplaceReportPayloadFragment(
-                    originalReportStringBase64,
-                    originalFragmentBase64,
-                    replacementFragmentBase64,
-                    targetElementName,
-                    targetAttributeName,
-                    targetAttributeValue,
-                    patchTarget)));
-    }
-
     public Task<CallToolResult> GenerateGuardedReportPatchAsync(
         string schema,
         string table,
@@ -885,24 +764,6 @@ public sealed class SqlServerToolService
             "batch_metadata",
             () => _metadataService.BatchMetadataAsync(requests, cancellationToken),
             database: database);
-    }
-
-    public Task<CallToolResult> ReloadConnectionAsync(CancellationToken cancellationToken, string? database = null)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        var selected = _options.ResolveAllowedDatabase(database);
-        _connectionFactory.Reload();
-        _metadataService.ClearMetadataCaches();
-        return Task.FromResult(JsonResponse.SuccessResult(
-            "reload_connection",
-            new
-            {
-                reloaded = true,
-                message = "Credential cache, SQL connection pools, and metadata caches were cleared."
-            },
-            _options,
-            _connectionFactory.CachedUserName,
-            0, selected));
     }
 
     public Task<CallToolResult> DeployTsqlScriptAsync(

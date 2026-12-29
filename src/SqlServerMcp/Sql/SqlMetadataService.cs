@@ -13,6 +13,7 @@ using System.Xml.Linq;
 using Microsoft.Data.SqlClient;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core.Reports;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Tools;
 
@@ -22,10 +23,7 @@ public sealed partial class SqlMetadataService
 {
     private const int DefaultModuleContextLines = 3;
     private const int MaxModuleContextLines = 50;
-    private const long MaxCompareFileBytes = 10 * 1024 * 1024;
-    private const int DefaultRepoCompareCandidateLimit = 10;
-    private const int MaxRepoCompareCandidateLimit = 50;
-    private const int MaxRepoCompareFilesScanned = 20_000;
+    internal const long MaxCompareFileBytes = 10 * 1024 * 1024;
     private const int MaxDiffSyncLookahead = 200;
     private const int DefaultCompactDiffHunks = 8;
     private const int DefaultCompactDiffLinesPerSide = 120;
@@ -68,33 +66,21 @@ public sealed partial class SqlMetadataService
         "SELECT", "SET", "TABLE", "THEN", "THROW", "TOP", "TRAN", "TRANSACTION", "TRIGGER", "TRUNCATE", "TRY",
         "UNION", "UPDATE", "VALUES", "VIEW", "WHEN", "WHERE", "WITH"
     };
-    private static readonly string[] DefaultRepoComparePatterns = ["**/*.sql"];
     private static readonly string[] ModuleSearchNextActions =
     [
         "Use get_module_definition with keywords or startLine/endLine and includeLineNumbers=true.",
-        "Use compare_local_to_db with filePath to compare a known local SQL file.",
-        "Use compare_local_to_db to auto-discover a matching repository .sql file and compare it with the database module."
+        "Compare an exact local SQL file with compare_local_to_db and an absolute filePath.",
+        "To find candidates, supply an absolute root and project-specific excludePatterns. Check the paths before comparing."
     ];
     private static readonly string[] ModuleDefinitionNextActions =
     [
-        "compare_local_to_db checks equivalence, not deployment history. Supply filePath or let it find the repository file."
+        "Use compare_local_to_db with an absolute filePath to compare definitions. Use root separately to list module candidates."
     ];
     private static readonly string[] ModuleCompareNextActions =
     [
         "If the result differs, deploy the local SQL file to the target database or inspect the diff before changing the database.",
-        "If the file path was guessed, use compare_local_to_db with a narrower root or patterns to confirm the intended source file."
+        "To confirm the intended source, list candidates using compare_local_to_db with an absolute root and project filters."
     ];
-    private static readonly HashSet<string> RepoCompareSkippedDirectoryNames = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".git",
-        ".svn",
-        ".hg",
-        ".vs",
-        "bin",
-        "obj",
-        "node_modules",
-        "packages"
-    };
     private static readonly string[] UsableColumnCandidates =
     [
         "usable",
@@ -328,10 +314,6 @@ public sealed partial class SqlMetadataService
                     && _options.Deployment.WritableDatabases.Any(
                         db => db.Equals(_connectionFactory.CurrentDatabase, StringComparison.OrdinalIgnoreCase)),
                 backupDirectory = _options.Deployment.IsEnabled ? _options.Deployment.ResolvedBackupDirectory : null
-            },
-            compare = new
-            {
-                repoExcludePatterns = _options.Compare.RepoExcludePatterns
             },
             textSearch = new
             {
@@ -3642,9 +3624,27 @@ public sealed partial class SqlMetadataService
         string[]? fields,
         CancellationToken cancellationToken)
     {
-        var file = GetReadableCompareFile(filePath);
-        var script = (await SqlFileTextDecoder.ReadSqlFileAsync(file.FullName, cancellationToken, MaxCompareFileBytes)).Text;
+        var (file, script) = await ReadCompareFileAsync(filePath, cancellationToken);
         var analysis = TableScriptAnalyzer.Analyze(script, schema, name);
+        return await CompareTableScriptAsync(schema, name, file, analysis, includeDetails, includeDescriptions,
+            maxTotalTokens, fields, cancellationToken);
+    }
+
+    internal string ComparisonDatabase => _connectionFactory.CurrentDatabase;
+
+    internal static async Task<(FileInfo File, string Text)> ReadCompareFileAsync(
+        string filePath, CancellationToken cancellationToken)
+    {
+        var file = GetReadableCompareFile(filePath);
+        var decoded = await SqlFileTextDecoder.ReadSqlFileAsync(file.FullName, cancellationToken, MaxCompareFileBytes);
+        return (file, decoded.Text);
+    }
+
+    internal async Task<object> CompareTableScriptAsync(
+        string schema, string name, FileInfo file, TableScriptAnalysis analysis,
+        bool includeDetails, bool includeDescriptions, int? maxTotalTokens, string[]? fields,
+        CancellationToken cancellationToken)
+    {
         var staticValidationState = analysis.Diagnostics.Any(diagnostic => diagnostic.Severity == "error")
             ? "error"
             : analysis.Diagnostics.Any(diagnostic => diagnostic.Severity == "warning") ? "warning" : "valid";
@@ -3752,73 +3752,6 @@ public sealed partial class SqlMetadataService
         var file = GetReadableCompareFile(filePath);
         var diffOptions = BuildDiffOutputOptions(contextLines, diffMode, maxHunks, maxDiffLinesPerSide);
         return await BuildModuleFileComparisonAsync(module, file, diffOptions, cancellationToken);
-    }
-
-    public async Task<object> CompareModuleToRepoAsync(
-        string schema,
-        string name,
-        string? root,
-        string[]? patterns,
-        string[]? excludePatterns,
-        int? maxCandidates,
-        int? contextLines,
-        string? diffMode,
-        int? maxHunks,
-        int? maxDiffLinesPerSide,
-        CancellationToken cancellationToken)
-    {
-        var module = await GetModuleDefinitionCoreAsync(schema, name, cancellationToken);
-        var effectiveExcludePatterns = MergeRepoCompareExcludePatterns(_options.Compare.RepoExcludePatterns, excludePatterns);
-        var discovery = FindModuleSqlFileDiscovery(root, module.Schema, module.Name, patterns, effectiveExcludePatterns, maxCandidates);
-        if (discovery.SelectedCandidate is null)
-        {
-            return new
-            {
-                schema = module.Schema,
-                name = module.Name,
-                type = module.Type,
-                typeDesc = module.TypeDesc,
-                status = discovery.Ambiguous ? "ambiguous" : "no_candidate",
-                compared = false,
-                candidateCount = discovery.CandidateCount,
-                discovery,
-                nextActions = new[]
-                {
-                    "Pass filePath to compare_local_to_db when you know the exact SQL file.",
-                    "Pass root or patterns to compare_local_to_db to narrow repository file discovery."
-                }
-            };
-        }
-
-        var selectedFile = GetReadableCompareFile(discovery.SelectedCandidate.Path);
-        var diffOptions = BuildDiffOutputOptions(contextLines, diffMode, maxHunks, maxDiffLinesPerSide);
-        var comparison = await BuildModuleFileComparisonAsync(module, selectedFile, diffOptions, cancellationToken);
-
-        return new
-        {
-            schema = module.Schema,
-            name = module.Name,
-            type = module.Type,
-            typeDesc = module.TypeDesc,
-            status = "compared",
-            compared = true,
-            candidateCount = discovery.CandidateCount,
-            discovery,
-            selectedFile = discovery.SelectedCandidate,
-            comparison.Summary,
-            comparison,
-            exactMatch = comparison.ExactMatch,
-            normalizedMatch = comparison.NormalizedMatch,
-            sqlNormalizedMatch = comparison.SqlNormalizedMatch,
-            bodyMatch = comparison.BodyMatch,
-            semanticMatch = comparison.SemanticMatch,
-            differenceKind = comparison.DifferenceKind,
-            targetDriftDetected = comparison.DifferenceKind == "body_changed",
-            deploymentRisk = comparison.DeploymentRisk,
-            firstBodyDifference = comparison.FirstBodyDifference,
-            changedLineSummary = comparison.ChangedLineSummary,
-            nextActions = comparison.NextActions
-        };
     }
 
     public async Task<object> CompareModulesToFilesAsync(
@@ -6356,98 +6289,6 @@ public sealed partial class SqlMetadataService
         };
     }
 
-    public object ReplaceReportPayloadFragment(
-        string originalReportStringBase64,
-        string originalFragmentBase64,
-        string replacementFragmentBase64,
-        string? targetElementName,
-        string? targetAttributeName,
-        string? targetAttributeValue,
-        GuardedReportPatchTarget? patchTarget)
-    {
-        var build = ReportPayloadCodec.BuildReplacementCandidate(
-            originalReportStringBase64,
-            originalFragmentBase64,
-            replacementFragmentBase64,
-            _options.Limits.MaxLobMb,
-            targetElementName,
-            targetAttributeName,
-            targetAttributeValue);
-        var patchTargetComplete = patchTarget is not null
-                                  && !string.IsNullOrWhiteSpace(patchTarget.Schema)
-                                  && !string.IsNullOrWhiteSpace(patchTarget.Table)
-                                  && !string.IsNullOrWhiteSpace(patchTarget.KeyColumn)
-                                  && !string.IsNullOrWhiteSpace(patchTarget.KeyValue)
-                                  && !string.IsNullOrWhiteSpace(patchTarget.KeySqlType)
-                                  && !string.IsNullOrWhiteSpace(patchTarget.ReportColumn)
-                                  && !string.IsNullOrWhiteSpace(patchTarget.ReportColumnSqlType);
-        var response = new
-        {
-            build.CandidateReportStringBase64,
-            original = build.Original,
-            candidate = build.Candidate,
-            comparison = build.Comparison,
-            exactReplacementProof = build.ExactReplacementProof,
-            build.SafeForGuardedPatch,
-            outputPolicy = build.OutputPolicy,
-            build.FastReportRenderingValidated,
-            build.ValidationBoundary,
-            nextRequest = new
-            {
-                toolName = "generate_guarded_report_patch",
-                readyToCall = patchTargetComplete,
-                requiredTargetArguments = patchTargetComplete
-                    ? []
-                    : new[]
-                    {
-                        "schema",
-                        "table",
-                        "keyColumn",
-                        "keyValue",
-                        "keySqlType",
-                        "reportColumn",
-                        "reportColumnSqlType"
-                    },
-                arguments = new
-                {
-                    schema = patchTarget?.Schema,
-                    table = patchTarget?.Table,
-                    keyColumn = patchTarget?.KeyColumn,
-                    keyValue = patchTarget?.KeyValue,
-                    keySqlType = patchTarget?.KeySqlType,
-                    reportColumn = patchTarget?.ReportColumn,
-                    reportColumnSqlType = patchTarget?.ReportColumnSqlType,
-                    originalReportStringBase64,
-                    candidateReportStringBase64 = build.CandidateReportStringBase64,
-                    originalFragmentBase64,
-                    replacementFragmentBase64,
-                    targetElementName,
-                    targetAttributeName,
-                    targetAttributeValue
-                }
-            },
-            toolConnectedToDatabase = false,
-            summary = build.SafeForGuardedPatch
-                ? patchTargetComplete
-                    ? "Built a canonical Base64/GZip candidate by one exact decompressed-byte replacement without XML reserialization. nextRequest is ready for the offline generate_guarded_report_patch call."
-                    : "Built a canonical Base64/GZip candidate by one exact decompressed-byte replacement without XML reserialization. Add the listed target arguments before calling generate_guarded_report_patch."
-                : "Built an exact decompressed-byte replacement candidate, but one or more patch invariants are not preserved; review comparison and outputPolicy before proceeding."
-        };
-        var responseLengthBytes = JsonResponse.GetSuccessPayloadLengthBytes(response, _options);
-        var maxResultBytes = _options.Limits.MaxResultMb * 1024L * 1024L;
-        if (responseLengthBytes > maxResultBytes)
-        {
-            throw new SqlMcpException(
-                ErrorCodes.ResultTooLarge,
-                "Offline report replacement result exceeded the configured response limit.",
-                $"responseLengthBytes={responseLengthBytes}; maxResultBytes={maxResultBytes}",
-                "Use a smaller payload or raise limits.maxResultMb only after reviewing response-size impact.",
-                errorDetails: new { responseLengthBytes, maxResultBytes, limitUnit = "bytes" });
-        }
-
-        return response;
-    }
-
     public object GenerateGuardedReportPatch(
         string schema,
         string table,
@@ -8908,7 +8749,7 @@ public sealed partial class SqlMetadataService
         return parameter;
     }
 
-    private async Task<ModuleDefinitionInfo> GetModuleDefinitionCoreAsync(
+    internal async Task<ModuleDefinitionInfo> GetModuleDefinitionCoreAsync(
         string schema,
         string name,
         CancellationToken cancellationToken)
@@ -9043,25 +8884,6 @@ public sealed partial class SqlMetadataService
         return file;
     }
 
-    private static DirectoryInfo GetReadableCompareRoot(string? root)
-    {
-        var effectiveRoot = string.IsNullOrWhiteSpace(root)
-            ? Directory.GetCurrentDirectory()
-            : root.Trim();
-        var fullPath = Path.GetFullPath(effectiveRoot);
-        var directory = new DirectoryInfo(fullPath);
-        if (!directory.Exists)
-        {
-            throw new SqlMcpException(
-                ErrorCodes.ConfigInvalid,
-                "Repository root was not found.",
-                fullPath,
-                "Pass an existing local repository or folder path in root.");
-        }
-
-        return directory;
-    }
-
     private async Task<ModuleFileComparisonResult> BuildModuleFileComparisonAsync(
         ModuleDefinitionInfo module,
         FileInfo file,
@@ -9069,6 +8891,12 @@ public sealed partial class SqlMetadataService
         CancellationToken cancellationToken)
     {
         var fileText = (await SqlFileTextDecoder.ReadSqlFileAsync(file.FullName, cancellationToken, MaxCompareFileBytes)).Text;
+        return BuildModuleFileComparison(module, file, fileText, diffOptions);
+    }
+
+    internal static ModuleFileComparisonResult BuildModuleFileComparison(
+        ModuleDefinitionInfo module, FileInfo file, string fileText, DiffOutputOptions diffOptions)
+    {
         var dbNormalized = NormalizeTextForComparison(module.Definition);
         var fileNormalized = NormalizeTextForComparison(fileText);
         var dbSqlNormalized = NormalizeSqlModuleTextForComparison(module.Definition);
@@ -9152,108 +8980,7 @@ public sealed partial class SqlMetadataService
             nextActions);
     }
 
-    internal static ModuleSqlFileDiscovery FindModuleSqlFileDiscovery(
-        string? root,
-        string schema,
-        string name,
-        string[]? patterns,
-        string[]? excludePatterns,
-        int? maxCandidates)
-    {
-        var directory = GetReadableCompareRoot(root);
-        var effectivePatterns = NormalizeRepoComparePatterns(patterns);
-        var effectiveExcludePatterns = NormalizeRepoComparePatterns(excludePatterns, []);
-        var effectiveMaxCandidates = Math.Clamp(maxCandidates ?? DefaultRepoCompareCandidateLimit, 1, MaxRepoCompareCandidateLimit);
-        var candidates = new List<ModuleSqlFileCandidate>();
-        var scannedFileCount = 0;
-        var searchTruncated = false;
-
-        foreach (var file in EnumerateSqlFiles(directory))
-        {
-            if (scannedFileCount >= MaxRepoCompareFilesScanned)
-            {
-                searchTruncated = true;
-                break;
-            }
-
-            scannedFileCount++;
-            var relativePath = Path.GetRelativePath(directory.FullName, file.FullName).Replace('\\', '/');
-            if (!MatchesRepoComparePatterns(relativePath, file.Name, effectivePatterns))
-            {
-                continue;
-            }
-
-            if (effectiveExcludePatterns.Length > 0
-                && MatchesRepoComparePatterns(relativePath, file.Name, effectiveExcludePatterns))
-            {
-                continue;
-            }
-
-            var candidate = BuildModuleSqlFileCandidate(directory, file, relativePath, schema, name);
-            if (candidate.Score > 0)
-            {
-                candidates.Add(candidate);
-            }
-        }
-
-        var orderedCandidates = candidates
-            .OrderByDescending(candidate => candidate.Score)
-            .ThenBy(candidate => candidate.RelativePath.Length)
-            .ThenBy(candidate => candidate.RelativePath, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-        var visibleCandidates = orderedCandidates.Take(effectiveMaxCandidates).ToArray();
-        var topScore = orderedCandidates.FirstOrDefault()?.Score;
-        var topScoreCount = topScore is null
-            ? 0
-            : orderedCandidates.Count(candidate => candidate.Score == topScore.Value);
-        var selectedCandidate = topScoreCount == 1
-            ? orderedCandidates[0]
-            : null;
-        var ambiguous = orderedCandidates.Length > 0 && selectedCandidate is null;
-        var hint = BuildRepoCompareDiscoveryHint(orderedCandidates.Length, ambiguous, searchTruncated);
-
-        return new ModuleSqlFileDiscovery(
-            directory.FullName,
-            effectivePatterns,
-            effectiveExcludePatterns,
-            scannedFileCount,
-            searchTruncated,
-            orderedCandidates.Length,
-            orderedCandidates.Length > effectiveMaxCandidates,
-            visibleCandidates,
-            selectedCandidate,
-            ambiguous,
-            BuildRepoCompareSuggestedPatterns(visibleCandidates),
-            hint);
-    }
-
-    internal static string[] MergeRepoCompareExcludePatterns(string[] configuredPatterns, string[]? requestedPatterns)
-    {
-        return NormalizeRepoComparePatterns(
-            configuredPatterns.Concat(requestedPatterns ?? []).ToArray(),
-            []);
-    }
-
-    private static string[] NormalizeRepoComparePatterns(string[]? patterns)
-    {
-        return NormalizeRepoComparePatterns(patterns, DefaultRepoComparePatterns);
-    }
-
-    private static string[] NormalizeRepoComparePatterns(string[]? patterns, string[] fallback)
-    {
-        var normalized = patterns?
-            .Select(pattern => pattern?.Trim().Replace('\\', '/'))
-            .Where(pattern => !string.IsNullOrWhiteSpace(pattern))
-            .Select(pattern => pattern!)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-
-        return normalized is { Length: > 0 }
-            ? normalized
-            : fallback;
-    }
-
-    private static DiffOutputOptions BuildDiffOutputOptions(
+    internal static DiffOutputOptions BuildDiffOutputOptions(
         int? contextLines,
         string? diffMode,
         int? maxHunks,
@@ -9283,17 +9010,6 @@ public sealed partial class SqlMetadataService
             effectiveMaxHunks,
             effectiveMaxLines,
             includeLines);
-    }
-
-    private static string[] BuildRepoCompareSuggestedPatterns(ModuleSqlFileCandidate[] candidates)
-    {
-        return candidates
-            .Select(candidate => Path.GetDirectoryName(candidate.RelativePath)?.Replace('\\', '/'))
-            .Where(directory => !string.IsNullOrWhiteSpace(directory))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .Take(5)
-            .Select(directory => $"{directory}/**/*.sql")
-            .ToArray();
     }
 
     internal static ModuleChangedLineSummary BuildChangedLineSummary(ModuleFileDiff diff)
@@ -9518,191 +9234,6 @@ public sealed partial class SqlMetadataService
     private static string FormatNullableInt(int? value)
     {
         return value?.ToString(CultureInfo.InvariantCulture) ?? "none";
-    }
-
-    private static IEnumerable<FileInfo> EnumerateSqlFiles(DirectoryInfo root)
-    {
-        var pending = new Stack<DirectoryInfo>();
-        pending.Push(root);
-        while (pending.Count > 0)
-        {
-            var directory = pending.Pop();
-            foreach (var child in SafeEnumerateDirectories(directory))
-            {
-                if (!RepoCompareSkippedDirectoryNames.Contains(child.Name))
-                {
-                    pending.Push(child);
-                }
-            }
-
-            foreach (var file in SafeEnumerateFiles(directory))
-            {
-                yield return file;
-            }
-        }
-    }
-
-    private static DirectoryInfo[] SafeEnumerateDirectories(DirectoryInfo directory)
-    {
-        try
-        {
-            return directory.EnumerateDirectories().ToArray();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return [];
-        }
-    }
-
-    private static FileInfo[] SafeEnumerateFiles(DirectoryInfo directory)
-    {
-        try
-        {
-            return directory.EnumerateFiles("*.sql").ToArray();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return [];
-        }
-    }
-
-    private static bool MatchesRepoComparePatterns(string relativePath, string fileName, string[] patterns)
-    {
-        return patterns.Any(pattern =>
-            GlobMatches(relativePath, pattern)
-            || (!pattern.Contains('/', StringComparison.Ordinal) && GlobMatches(fileName, pattern)));
-    }
-
-    private static bool GlobMatches(string value, string pattern)
-    {
-        var normalizedPattern = pattern.Replace('\\', '/');
-        return Regex.IsMatch(value, GlobToRegex(normalizedPattern), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)
-               || (normalizedPattern.StartsWith("**/", StringComparison.Ordinal)
-                   && Regex.IsMatch(value, GlobToRegex(normalizedPattern[3..]), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant));
-    }
-
-    private static string GlobToRegex(string pattern)
-    {
-        var builder = new StringBuilder("^");
-        for (var i = 0; i < pattern.Length; i++)
-        {
-            var current = pattern[i];
-            if (current == '*')
-            {
-                if (i + 1 < pattern.Length && pattern[i + 1] == '*')
-                {
-                    builder.Append(".*");
-                    i++;
-                }
-                else
-                {
-                    builder.Append("[^/]*");
-                }
-            }
-            else if (current == '?')
-            {
-                builder.Append("[^/]");
-            }
-            else
-            {
-                builder.Append(Regex.Escape(current.ToString()));
-            }
-        }
-
-        builder.Append('$');
-        return builder.ToString();
-    }
-
-    private static ModuleSqlFileCandidate BuildModuleSqlFileCandidate(
-        DirectoryInfo root,
-        FileInfo file,
-        string relativePath,
-        string schema,
-        string name)
-    {
-        var fileNameWithoutExtension = Path.GetFileNameWithoutExtension(file.Name);
-        var schemaDotName = $"{schema}.{name}";
-        var schemaUnderscoreName = $"{schema}_{name}";
-        var reasons = new List<string>();
-        var score = 0;
-
-        if (fileNameWithoutExtension.Equals(schemaDotName, StringComparison.OrdinalIgnoreCase))
-        {
-            score += 160;
-            reasons.Add("schema-qualified file name");
-        }
-
-        if (fileNameWithoutExtension.Equals(schemaUnderscoreName, StringComparison.OrdinalIgnoreCase))
-        {
-            score += 150;
-            reasons.Add("schema-qualified underscore file name");
-        }
-
-        if (fileNameWithoutExtension.Equals(name, StringComparison.OrdinalIgnoreCase))
-        {
-            score += 140;
-            reasons.Add("exact object file name");
-        }
-
-        if (fileNameWithoutExtension.EndsWith($".{name}", StringComparison.OrdinalIgnoreCase)
-            || fileNameWithoutExtension.EndsWith($"_{name}", StringComparison.OrdinalIgnoreCase))
-        {
-            score += 90;
-            reasons.Add("file name suffix matches object name");
-        }
-
-        if (fileNameWithoutExtension.Contains(name, StringComparison.OrdinalIgnoreCase))
-        {
-            score += 60;
-            reasons.Add("file name contains object name");
-        }
-
-        if (relativePath.Contains(schemaDotName, StringComparison.OrdinalIgnoreCase))
-        {
-            score += 40;
-            reasons.Add("relative path contains schema.object");
-        }
-
-        var pathParts = relativePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (pathParts.Any(part => part.Equals(schema, StringComparison.OrdinalIgnoreCase)))
-        {
-            score += 20;
-            reasons.Add("path contains schema folder");
-        }
-
-        if (pathParts.Any(part => part.Equals(name, StringComparison.OrdinalIgnoreCase)))
-        {
-            score += 20;
-            reasons.Add("path contains object folder");
-        }
-
-        return new ModuleSqlFileCandidate(
-            file.FullName,
-            relativePath,
-            file.Name,
-            file.Length,
-            file.LastWriteTime,
-            score,
-            reasons.ToArray());
-    }
-
-    private static string? BuildRepoCompareDiscoveryHint(int candidateCount, bool ambiguous, bool searchTruncated)
-    {
-        if (candidateCount == 0)
-        {
-            return searchTruncated
-                ? "No matching .sql file was found before the scan cap. Pass a narrower root or patterns."
-                : "No matching .sql file was found. Pass filePath to compare_local_to_db, or pass root/patterns to narrow repository discovery.";
-        }
-
-        if (ambiguous)
-        {
-            return "Multiple top-ranked .sql candidates were found. Pass filePath to compare_local_to_db, or narrow root/patterns.";
-        }
-
-        return searchTruncated
-            ? "A matching file was selected before the scan cap. Narrow root/patterns if this repository is very large."
-            : null;
     }
 
     private object? ReadValue(DbDataReader reader, int ordinal, QueryValueTruncationInfo truncation)
@@ -10089,7 +9620,7 @@ public sealed partial class SqlMetadataService
                 true));
     }
 
-    private static ModuleFileDiff BuildLineDiff(string databaseDefinition, string fileText, DiffOutputOptions options)
+    internal static ModuleFileDiff BuildLineDiff(string databaseDefinition, string fileText, DiffOutputOptions options)
     {
         var databaseLines = SplitDefinitionLines(databaseDefinition);
         var fileLines = SplitDefinitionLines(fileText);
@@ -12085,7 +11616,7 @@ public sealed partial class SqlMetadataService
         return string.Join(" ", text.Split(['\r', '\n', '\t'], StringSplitOptions.RemoveEmptyEntries));
     }
 
-    private static string ComputeSha256Hex(string text)
+    internal static string ComputeSha256Hex(string text)
     {
         var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(text));
         return Convert.ToHexString(bytes).ToLowerInvariant();
@@ -12907,7 +12438,7 @@ public sealed partial class SqlMetadataService
         string Hint,
         string? RequiredPermission);
 
-    private sealed record ModuleCompareDatabaseInfo(
+    internal sealed record ModuleCompareDatabaseInfo(
         DateTime CreateDate,
         DateTime ModifyDate,
         int DefinitionLength,
@@ -12916,7 +12447,7 @@ public sealed partial class SqlMetadataService
         string NormalizedSha256,
         string SqlNormalizedSha256);
 
-    private sealed record ModuleCompareFileInfo(
+    internal sealed record ModuleCompareFileInfo(
         string Path,
         long LengthBytes,
         DateTime LastWriteTime,
@@ -12926,7 +12457,7 @@ public sealed partial class SqlMetadataService
         string NormalizedSha256,
         string SqlNormalizedSha256);
 
-    private sealed record ModuleFileComparisonResult(
+    internal sealed record ModuleFileComparisonResult(
         string Schema,
         string Name,
         string Type,
@@ -12956,29 +12487,6 @@ public sealed partial class SqlMetadataService
         int BodyLine,
         int? DatabaseLine,
         int? FileLine);
-
-    internal sealed record ModuleSqlFileDiscovery(
-        string Root,
-        string[] Patterns,
-        string[] ExcludePatterns,
-        int ScannedFileCount,
-        bool SearchTruncated,
-        int CandidateCount,
-        bool CandidateListTruncated,
-        ModuleSqlFileCandidate[] Candidates,
-        ModuleSqlFileCandidate? SelectedCandidate,
-        bool Ambiguous,
-        string[] SuggestedPatterns,
-        string? Hint);
-
-    internal sealed record ModuleSqlFileCandidate(
-        string Path,
-        string RelativePath,
-        string FileName,
-        long LengthBytes,
-        DateTime LastWriteTime,
-        int Score,
-        string[] Reasons);
 
     internal sealed record ModuleFileDiff(
         bool Equal,
@@ -13010,7 +12518,7 @@ public sealed partial class SqlMetadataService
         int OmittedCount,
         string[] Identifiers);
 
-    private sealed record DiffOutputOptions(
+    internal sealed record DiffOutputOptions(
         string Mode,
         int ContextLines,
         int MaxHunks,

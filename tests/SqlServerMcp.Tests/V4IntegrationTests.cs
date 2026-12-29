@@ -4,6 +4,7 @@ using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 using Serilog;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Credentials;
 using SqlServerMcp.Features.Diagnostics;
 using SqlServerMcp.Infrastructure;
@@ -13,7 +14,7 @@ using SqlServerMcp.Tools;
 
 namespace SqlServerMcp.Tests;
 
-public sealed class V4IntegrationTests : IDisposable
+public sealed partial class V4IntegrationTests : IDisposable
 {
     private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("sql-mcp-tests-");
     private readonly ConfigStore _store;
@@ -71,7 +72,8 @@ public sealed class V4IntegrationTests : IDisposable
     }
 
     private async Task<CallToolResult> Invoke(string name, object arguments,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        McpRequestHandler<CallToolRequestParams, CallToolResult>? terminal = null)
     {
         await using var scope = _provider.CreateAsyncScope();
         var tool = _tools[name];
@@ -82,7 +84,8 @@ public sealed class V4IntegrationTests : IDisposable
         var context = new RequestContext<CallToolRequestParams>(server,
             new JsonRpcRequest { Method = RequestMethods.ToolsCall }, new CallToolRequestParams { Name = name, Arguments = args })
         { Services = services, MatchedPrimitive = tool };
-        var result = await McpToolCallFilter.Apply((req, ct) => tool.InvokeAsync(req, ct))(context, cancellationToken);
+        terminal ??= (req, ct) => tool.InvokeAsync(req, ct);
+        var result = await McpToolCallFilter.Apply(terminal)(context, cancellationToken);
         Assert.DoesNotContain("SqlServerMcp.AuthorizedDatabase", context.Items.Keys);
         return result;
     }
@@ -106,7 +109,8 @@ public sealed class V4IntegrationTests : IDisposable
                 ? keys.EnumerateArray().Select(x => x.GetString()).ToArray() : [];
             Assert.False(properties.TryGetProperty("service", out _));
             Assert.False(properties.TryGetProperty("route", out _));
-            if (name == "list_connections" || V4Tools.IsReport(name))
+            if (name is "list_connections" or "inspect_report_payload" or "compare_report_payloads"
+                or "replace_report_payload_fragment" or "generate_guarded_report_patch")
             {
                 Assert.False(properties.TryGetProperty("database", out _));
                 Assert.False(properties.TryGetProperty("connection", out _));
@@ -119,8 +123,8 @@ public sealed class V4IntegrationTests : IDisposable
             Assert.Equal(name == "compare_modules", required.Contains("otherConnection"));
             Assert.Equal(name == "compare_modules", required.Contains("otherDatabase"));
         }
-        Assert.Equal(4, _tools.Keys.Count(V4Tools.IsReport));
-        Assert.Equal(4, _tools.Keys.Count(V4Tools.IsLowCode));
+        Assert.Equal(4, _tools.Keys.Count(name => ToolPolicy.For(name).Group == "fastreport"));
+        Assert.Equal(4, _tools.Keys.Count(name => ToolPolicy.For(name).Group == "lowcode"));
         Assert.Contains("get_object_overview", _tools.Keys);
     }
 
@@ -145,16 +149,13 @@ public sealed class V4IntegrationTests : IDisposable
         var first = _runtime.Current.Lookup("dev", "Test");
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var definition = DatabaseTools.TestConnection with
+        var definition = DatabaseTools.Probe(async (executor, ct) =>
         {
-            Handler = async (executor, ct) =>
-            {
-                Assert.Same(first.Connections.Executor, executor);
-                entered.TrySetResult();
-                await resume.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
-                return await ConnectionProbeService.ProbeAsync(new CompiledTargetTests.ProbeRows(), ct);
-            }
-        };
+            Assert.Same(first.Connections.Executor, executor);
+            entered.TrySetResult();
+            await resume.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            return await ConnectionProbeService.ProbeAsync(new CompiledTargetTests.ProbeRows(), ct);
+        });
         _tools["test_connection"] = definition.Create(_runtime.Current.Names);
         var pending = Call("test_connection", new { connection = "dev", database = "Test" });
         try
@@ -184,14 +185,11 @@ public sealed class V4IntegrationTests : IDisposable
     public async Task CancelledProbeReturnsTheExistingTimeoutContractAndReleasesTheBinding()
     {
         using var stop = new CancellationTokenSource();
-        var definition = DatabaseTools.TestConnection with
+        var definition = DatabaseTools.Probe((executor, ct) =>
         {
-            Handler = (executor, ct) =>
-            {
-                stop.Cancel();
-                return ConnectionProbeService.ProbeAsync(executor, ct);
-            }
-        };
+            stop.Cancel();
+            return ConnectionProbeService.ProbeAsync(executor, ct);
+        });
         _tools["test_connection"] = definition.Create(_runtime.Current.Names);
         var result = await Invoke("test_connection", new { connection = "dev", database = "Test" }, stop.Token);
         Assert.True(result.IsError);

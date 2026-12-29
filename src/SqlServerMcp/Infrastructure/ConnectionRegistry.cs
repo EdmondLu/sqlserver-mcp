@@ -1,11 +1,9 @@
 using System.Text.Json;
-using ModelContextProtocol.Protocol;
 using Serilog;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Credentials;
 using SqlServerMcp.Management;
-using SqlServerMcp.Tools;
 
 namespace SqlServerMcp.Infrastructure;
 
@@ -48,9 +46,6 @@ internal sealed class ConnectionRegistry
     public SqlBackend Lookup(string name, string database) =>
         _targets.TryGetValue(new TargetId(name, database), out var result)
             ? result : throw V4Config.Invalid("Unknown connection or database. Use list_connections for exact target names.");
-
-    public CallToolResult OfflineResult(object result) =>
-        JsonResponse.SuccessResult("catalog", result, Offline.Options, null, 0);
 
     internal SqlServerMcpOptions ResponseOptionsFor(IDictionary<string, JsonElement>? arguments)
     {
@@ -143,59 +138,46 @@ internal sealed class ConnectionRegistry
         finally { _sharedReader.Clear(); }
     }
 
-    public (SqlBackend Target, SqlBackend? Other) Authorize(string tool, IDictionary<string, JsonElement>? args)
+    public (SqlBackend Target, SqlBackend? Other) Authorize(string tool, IDictionary<string, JsonElement>? args) =>
+        Authorize(ToolPolicy.For(tool), args);
+
+    internal (SqlBackend Target, SqlBackend? Other) Authorize(ToolPolicy operation, IDictionary<string, JsonElement>? args)
     {
         string Required(string field) => args != null && args.TryGetValue(field, out var value) &&
             value.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(value.GetString())
             ? value.GetString()! : throw V4Config.Invalid($"Explicit '{field}' is required.");
-        if (tool == "list_connections") return (Offline, null);
-        if (V4Tools.IsReport(tool))
-        {
-            if (!Config.ToolGroups.Contains("fastreport")) throw Denied("FastReport is disabled.");
-            return (Offline, null);
-        }
+
+        if (!Config.ToolGroups.Contains(operation.Group))
+            throw Denied(operation.Group == "fastreport" ? "FastReport is disabled." : "The tool group is disabled.");
+        if (operation.Target == TargetKind.Offline) return (Offline, null);
         var connection = Required("connection");
         if (!Config.Connections.ContainsKey(connection)) throw V4Config.Invalid("Unknown connection.");
-        if (tool == "reload_connection") return (Offline, null);
+        if (operation.Target == TargetKind.Connection) return (Offline, null);
+
         var selected = Lookup(connection, Required("database"));
         var policy = selected.Options.Policy!;
-        var required = tool switch
+        if (!policy.Has(operation.Required)) throw Denied($"Tool '{operation.Name}' requires {operation.Required}.");
+        switch (operation.Check)
         {
-            var name when name == DatabaseOperation.TestConnection.Name => DatabaseOperation.TestConnection.Required,
-            "health_check" => SqlPermission.None,
-            "run_readonly_query" or "run_readonly_batch" or "read_lob" or "profile_column" or
-                "describe_query_result" => SqlPermission.Select,
-            "get_query_store_plan" or "get_query_store_summary" or "explain_query_plan" =>
-                SqlPermission.Showplan | SqlPermission.Select,
-            "inspect_lowcode_page" or "trace_lowcode_references" or "search_config_text" or
-                "verify_config_patch_file" => SqlPermission.Select | SqlPermission.ViewDefinition,
-            "deploy_tsql_script" when !policy.HasAnyDeployment => throw new SqlMcpException(
-                ErrorCodes.DeploymentNotAllowed, "This database does not permit deployment or deployment previews."),
-            "deploy_tsql_script" => SqlPermission.None, // each statement is checked by the deployment guard
-            "execute_dml" when (policy.Permissions & (SqlPermission.Insert | SqlPermission.Update | SqlPermission.Delete)) == 0
-                => throw Denied("This database does not permit data changes."),
-            "execute_dml" => SqlPermission.None, // GuardedDataSql checks each statement
-            "execute_procedure" => SqlPermission.Execute,
-            "find_objects" or "describe_table" or "get_object_overview" or "search_sql_modules" or
-                "get_module_definition" or "compare_modules" or "get_dependencies" or "find_usage" or
-                "validate_tsql" or "compare_local_to_db" or "verify_deployment_set" or "batch_metadata"
-                => SqlPermission.ViewDefinition,
-            _ => throw Denied("Unregistered operation.")
-        };
-        if (!policy.Has(required)) throw Denied($"Tool '{tool}' requires {required}.");
-        if (tool == "run_readonly_batch" && !policy.AllowTempBatch) throw Denied("Diagnostic batches are disabled.");
-        if (V4Tools.IsLowCode(tool) ||
-            (tool == "verify_deployment_set" && args!.TryGetValue("configPatches", out var patches)
-                && (patches.ValueKind != JsonValueKind.Array || patches.GetArrayLength() != 0)))
-            RequireLowCode(policy);
-        if (tool == "compare_modules")
-        {
-            var other = Lookup(Required("otherConnection"), Required("otherDatabase"));
-            if (!other.Options.Policy!.Has(SqlPermission.ViewDefinition))
-                throw Denied("VIEW DEFINITION is required on both targets.");
-            return (selected, other);
+            case Preflight.Deployment when !policy.HasAnyDeployment:
+                throw new SqlMcpException(ErrorCodes.DeploymentNotAllowed,
+                    "This database does not permit deployment or deployment previews.");
+            case Preflight.DataChange when (policy.Permissions &
+                (SqlPermission.Insert | SqlPermission.Update | SqlPermission.Delete)) == 0:
+                throw Denied("This database does not permit data changes.");
+            case Preflight.Batch when !policy.AllowTempBatch:
+                throw Denied("Diagnostic batches are disabled.");
+            case Preflight.DeploymentSet when args != null && args.TryGetValue("configPatches", out var patches)
+                && (patches.ValueKind != JsonValueKind.Array || patches.GetArrayLength() != 0):
+                RequireLowCode(policy);
+                break;
         }
-        return (selected, null);
+        if (operation.Group == "lowcode") RequireLowCode(policy);
+        if (operation.Target != TargetKind.Pair) return (selected, null);
+        var other = Lookup(Required("otherConnection"), Required("otherDatabase"));
+        if (!other.Options.Policy!.Has(operation.Required))
+            throw Denied("VIEW DEFINITION is required on both targets.");
+        return (selected, other);
     }
 
     internal static void RequireLowCode(DatabasePolicy policy)

@@ -33,16 +33,11 @@ public sealed class OptionsDefaultsTests
     }
 
     [Fact]
-    public void CompareOptions_NormalizeRepoExcludePatterns()
+    public void ComparisonFiltersBelongToTheRequestOnly()
     {
-        var options = new CompareOptions
-        {
-            RepoExcludePatterns = [" backup\\** ", "backup/**", "", "domain2/**"]
-        };
-
-        options.Normalize();
-
-        Assert.Equal(["backup/**", "domain2/**"], options.RepoExcludePatterns);
+        var error = Assert.Throws<SqlMcpException>(() => V4Config.Parse(
+            """{"configVersion":1,"connections":{},"compare":{"repoExcludePatterns":["archive/**"]}}"""u8));
+        Assert.Equal(ErrorCodes.ConfigInvalid, error.ErrorCode);
     }
 
     [Fact]

@@ -10,8 +10,6 @@ SqlServerMcp.Configuration.LowCodeCatalog -> SqlServerMcp.Extensions.LowCode.Sou
 SqlServerMcp.Extensions.LowCode.LowCodeCommand -> Microsoft.Data.SqlClient.SqlParameter
 SqlServerMcp.Extensions.LowCode.LowCodeMenus -> Microsoft.Data.SqlClient.SqlParameter
 SqlServerMcp.Extensions.LowCode.LowCodeSql -> Microsoft.Data.SqlClient.SqlParameter
-SqlServerMcp.Infrastructure.ConnectionRegistry -> ModelContextProtocol.Protocol.CallToolResult
-SqlServerMcp.Infrastructure.ConnectionRegistry -> SqlServerMcp.Tools.V4Tools
 SqlServerMcp.Infrastructure.JsonResponse -> ModelContextProtocol.McpJsonUtilities
 SqlServerMcp.Infrastructure.JsonResponse -> ModelContextProtocol.Protocol.CallToolResult
 SqlServerMcp.Infrastructure.JsonResponse -> ModelContextProtocol.Protocol.ContentBlock
@@ -60,7 +58,6 @@ SqlServerMcp.Sql.SqlMetadataService -> SqlServerMcp.Infrastructure.SqlConnection
 SqlServerMcp.Sql.SqlMetadataService -> SqlServerMcp.Tools.DeploymentConfigPatchInput
 SqlServerMcp.Sql.SqlMetadataService -> SqlServerMcp.Tools.DeploymentModuleInput
 SqlServerMcp.Sql.SqlMetadataService -> SqlServerMcp.Tools.DeploymentTableInput
-SqlServerMcp.Sql.SqlMetadataService -> SqlServerMcp.Tools.GuardedReportPatchTarget
 SqlServerMcp.Sql.SqlMetadataService -> SqlServerMcp.Tools.MetadataBatchRequest
 SqlServerMcp.Sql.SqlMetadataService.FindObjectsQuery -> Microsoft.Data.SqlClient.SqlParameter
 SqlServerMcp.Sql.SqlMetadataService.ReadonlySession -> Microsoft.Data.SqlClient.SqlCommand
@@ -80,7 +77,6 @@ SqlServerMcp.Tools.SqlServerToolService -> Microsoft.Data.SqlClient.SqlException
 SqlServerMcp.Tools.SqlServerToolService -> ModelContextProtocol.Protocol.CallToolResult
 SqlServerMcp.Tools.V4Tools -> Microsoft.Extensions.DependencyInjection.IMcpServerBuilder
 SqlServerMcp.Tools.V4Tools -> ModelContextProtocol.Protocol.CallToolResult
-SqlServerMcp.Tools.V4Tools -> ModelContextProtocol.Protocol.Tool
 SqlServerMcp.Tools.V4Tools -> ModelContextProtocol.Server.McpServerTool
 SqlServerMcp.Tools.V4Tools -> ModelContextProtocol.Server.McpServerToolAttribute
 SqlServerMcp.Tools.V4Tools -> ModelContextProtocol.Server.McpServerToolCreateOptions
