@@ -119,6 +119,30 @@ public sealed class GuardedDataExecutionTests
     }
 
     [Fact]
+    public async Task EscapedDualResponseOverBudgetRollsBackBeforeCommit()
+    {
+        var options = new SqlServerMcpOptions
+        {
+            Server = "offline.invalid", Database = "Sample", ConnectionName = "sample",
+            CredentialTarget = "unused", Policy = Policy, Limits = new LimitOptions { MaxResultMb = 1 },
+            Response = new ResponseOptions { Format = "dual" }
+        };
+        var service = new SqlMetadataService(options, new SqlConnectionFactory(options, new OfflineReader()),
+            new ReadonlySqlGuard(options));
+        var result = new { value = new string('"', 240_000) };
+        Assert.True(JsonSerializer.SerializeToUtf8Bytes(result, JsonResponse.Options).Length < 1024 * 1024);
+        var transaction = new RecordingTransaction();
+        var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
+            GuardedDataTransaction.RunAsync(transaction, false, () =>
+            {
+                service.EnsureQueryResultBudget(result);
+                return Task.FromResult<object>(result);
+            }, default));
+        Assert.Equal(ErrorCodes.ResultTooLarge, error.ErrorCode);
+        Assert.Equal(["rollback"], transaction.Events);
+    }
+
+    [Fact]
     public async Task CancellationBeforeCommitRollsBackWithAnUncancelledToken()
     {
         using var source = new CancellationTokenSource();
