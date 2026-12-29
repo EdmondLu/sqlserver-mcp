@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
@@ -247,24 +248,35 @@ internal sealed class LocalWebApi(LocalManagementActions service, LocalSession s
         return value ?? throw new JsonException();
     }
 
+    // Only these exact, same-origin paths are served. Derive both names from the
+    // same flat filename, never from a request or a scan of the assembly.
+    internal static readonly FrozenDictionary<string, (string Resource, string MediaType)> Assets =
+        new[]
+        {
+            "index.html", "styles.css", "app.js",
+            "management.mjs", "settings.mjs", "model.mjs", "session.mjs", "forms.mjs",
+            "entries.mjs", "review.mjs", "connections.mjs", "profiles.mjs", "credentials.mjs", "preferences.mjs"
+        }.ToFrozenDictionary(
+            file => "/" + file,
+            file => ("Web." + file, file switch
+            {
+                "index.html" => "text/html",
+                "styles.css" => "text/css",
+                _ => "text/javascript"
+            }), StringComparer.Ordinal);
+
     private static async Task ServeAssetAsync(HttpContext context, string path)
     {
-        var (name, type) = path switch
-        {
-            "/" or "/index.html" => ("Web.index.html", "text/html"),
-            "/app.js" => ("Web.app.js", "text/javascript"),
-            "/styles.css" => ("Web.styles.css", "text/css"),
-            _ => (null, null)
-        };
-        if (context.Request.Method != HttpMethods.Get || name is null)
+        if (context.Request.Method != HttpMethods.Get ||
+            !Assets.TryGetValue(path == "/" ? "/index.html" : path, out var asset))
         {
             await ErrorAsync(context, 404, "资源不存在。");
             return;
         }
 
-        await using var stream = typeof(LocalWebApi).Assembly.GetManifestResourceStream(name)
+        await using var stream = typeof(LocalWebApi).Assembly.GetManifestResourceStream(asset.Resource)
             ?? throw new InvalidOperationException();
-        context.Response.ContentType = $"{type}; charset=utf-8";
+        context.Response.ContentType = $"{asset.MediaType}; charset=utf-8";
         context.Response.ContentLength = stream.Length;
         await stream.CopyToAsync(context.Response.Body, context.RequestAborted);
     }

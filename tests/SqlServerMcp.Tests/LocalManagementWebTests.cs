@@ -548,24 +548,79 @@ public sealed class LocalManagementWebTests
         Assert.Equal(200, (await SendAsync("/api/state")).StatusCode);
     }
 
-    [Theory]
-    [InlineData("/", "text/html")]
-    [InlineData("/app.js", "text/javascript")]
-    [InlineData("/styles.css", "text/css")]
-    public async Task EmbeddedAssetsHaveStrictHeadersAndNoSecrets(string path, string mediaType)
+    [Fact]
+    public void WebResourcesAndExactAssetAllowlistMatchInBothDirections()
     {
+        var resources = typeof(LocalWebApi).Assembly.GetManifestResourceNames()
+            .Where(name => name.StartsWith("Web.", StringComparison.Ordinal));
+        var expected = LocalWebApi.Assets.Keys.Select(path => "Web." + path[1..]);
+        Assert.Equal(expected.Order(StringComparer.Ordinal), resources.Order(StringComparer.Ordinal));
+        Assert.Contains("/app.js", LocalWebApi.Assets.Keys);
+        Assert.Contains("/management.mjs", LocalWebApi.Assets.Keys);
+    }
+
+    public static IEnumerable<object[]> AssetPaths =>
+        LocalWebApi.Assets.Keys.Append("/").Select(path => new object[] { path });
+
+    [Theory]
+    [MemberData(nameof(AssetPaths))]
+    public async Task EmbeddedAssetsHaveStrictHeadersAndNoSecrets(string path)
+    {
+        var file = path == "/" ? "index.html" : path[1..];
+        var mediaType = Path.GetExtension(file) switch
+        {
+            ".html" => "text/html",
+            ".css" => "text/css",
+            ".js" or ".mjs" => "text/javascript",
+            _ => throw new InvalidOperationException("Unexpected web asset type.")
+        };
         var response = await SendAsync(path);
         Assert.Equal(200, response.StatusCode);
-        Assert.StartsWith(mediaType, response.ContentType);
+        Assert.Equal($"{mediaType}; charset=utf-8", response.ContentType);
         Assert.Equal("no-store", response.Headers.CacheControl);
         Assert.Equal("no-referrer", response.Headers["Referrer-Policy"]);
         Assert.Equal("nosniff", response.Headers.XContentTypeOptions);
         Assert.Equal("DENY", response.Headers.XFrameOptions);
-        Assert.Contains("frame-ancestors 'none'", response.Headers.ContentSecurityPolicy.ToString());
-        Assert.DoesNotContain("unsafe-inline", response.Headers.ContentSecurityPolicy.ToString());
+        Assert.Equal("same-origin", response.Headers["Cross-Origin-Opener-Policy"]);
+        Assert.Equal("same-origin", response.Headers["Cross-Origin-Resource-Policy"]);
+        Assert.Equal("camera=(), microphone=(), geolocation=()", response.Headers["Permissions-Policy"]);
+        Assert.Equal("default-src 'none'; script-src 'self'; style-src 'self'; " +
+            "connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            response.Headers.ContentSecurityPolicy.ToString());
         Assert.False(response.Headers.ContainsKey("Access-Control-Allow-Origin"));
+        await using var resource = typeof(LocalWebApi).Assembly.GetManifestResourceStream("Web." + file);
+        Assert.NotNull(resource);
+        Assert.Equal(resource.Length, response.ContentLength);
+        using var expected = new MemoryStream();
+        await resource.CopyToAsync(expected);
+        Assert.Equal(expected.ToArray(), ((MemoryStream)response.Body).ToArray());
         Assert.NotEmpty(Body(response));
         Assert.DoesNotContain(_session.EntryToken!, Body(response));
+        Assert.Equal(0, _stub.Reads);
+    }
+
+    [Theory]
+    [MemberData(nameof(AssetPaths))]
+    public async Task AssetsOnlyAcceptLocalGetWithoutQuery(string path)
+    {
+        CheckError(404, await SendAsync(path, "{}"));
+        CheckError(404, await SendAsync(path, change: c => c.Request.Method = "HEAD"));
+        CheckError(400, await SendAsync(path, change: c => c.Request.QueryString = new("?v=1")));
+        CheckError(403, await SendAsync(path, change: c => c.Request.Headers.Origin = "null"));
+        Assert.Equal(0, _stub.Reads);
+    }
+
+    [Theory]
+    [InlineData("/unknown.mjs")]
+    [InlineData("/MODEL.mjs")]
+    [InlineData("/Web.model.mjs")]
+    [InlineData("/nested/model.mjs")]
+    [InlineData("//model.mjs")]
+    [InlineData("/model.mjs/")]
+    [InlineData("/model.mjs.map")]
+    public async Task UnlistedAssetNamesAndAliasesReturnNotFound(string path)
+    {
+        CheckError(404, await SendAsync(path));
         Assert.Equal(0, _stub.Reads);
     }
 }

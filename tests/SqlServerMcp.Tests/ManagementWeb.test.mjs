@@ -1,10 +1,15 @@
 // Run with node --test tests/SqlServerMcp.Tests/ManagementWeb.test.mjs (Node 22.7+).
 import assert from "node:assert/strict";
+import { copyFile, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
+import { createSession, errorText } from "../../src/SqlServerMcp/Management/Web/session.mjs";
 import {
   canTest, connectionTestEligibility, credentialReferences, impacts, keyError, reconcile, renameProfile,
   requiresRestart, validate
-} from "../../src/SqlServerMcp/Management/Web/app.js";
+} from "../../src/SqlServerMcp/Management/Web/model.mjs";
 
 function sample() {
   const readonly = {
@@ -325,4 +330,199 @@ test("logging alone requires restart even with no database diff, target edits do
   config.connections.one.server = "other.invalid";
   config.connections.one.databases.Extra = { profile: "readonly", extensions: [] };
   assert.equal(requiresRestart(original, config), false);
+});
+
+const web = new URL("../../src/SqlServerMcp/Management/Web/", import.meta.url);
+
+test("one same-origin entry reaches every module through an acyclic, flat import graph", async () => {
+  const html = await readFile(new URL("index.html", web), "utf8");
+  assert.deepEqual(html.match(/<script\b[^>]*>.*?<\/script>/gs), ['<script type="module" src="/app.js"></script>']);
+  // The static page must still offer recovery if even the bootstrap cannot be served.
+  assert.match(html, /id="startup" role="status">.*重新运行 manage.*链接/);
+  const seen = new Set();
+  async function visit(file, chain = []) {
+    assert.ok(!chain.includes(file), [...chain, file].join(" -> "));
+    if (seen.has(file)) return;
+    seen.add(file);
+    const source = await readFile(new URL(file, web), "utf8");
+    // All imports here are literal relative specifiers. Also cover re-exports and side-effect imports.
+    const imports = [...source.matchAll(/\b(?:from\s+|import\s*(?:\(\s*)?)["']([^"']+)["']/g)];
+    if (file === "app.js") {
+      assert.doesNotMatch(source, /^\s*(?:import|export)\s+/m);
+      assert.deepEqual(imports.map(m => m[1]), ["./management.mjs"]);
+    }
+    for (const [, specifier] of imports) {
+      assert.match(specifier, /^\.\/[\w-]+\.mjs$/);
+      await visit(specifier.slice(2), [...chain, file]);
+    }
+  }
+  await visit("app.js");
+  assert.deepEqual([...seen].sort(), (await readdir(web)).filter(file => /\.m?js$/.test(file)).sort());
+  // Let the actual ES module loader check named exports and import the UI without a DOM.
+  assert.equal(typeof (await import(new URL("management.mjs", web))).start, "function");
+});
+
+// Run the unmodified entry against a tiny dependency, without a browser or a network listener.
+async function bootFixture(t, dependency) {
+  const dir = await mkdtemp(join(tmpdir(), "management-entry-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const entry = join(dir, "app.mjs");
+  await copyFile(new URL("app.js", web), entry);
+  await writeFile(join(dir, "management.mjs"), dependency);
+  const startup = { textContent: "读取中", hidden: false };
+  const app = { hidden: true };
+  const events = [];
+  const location = { hash: "#token=synthetic%2Bentry", pathname: "/index.html" };
+  const history = {
+    replaceState(...args) {
+      events.push(args);
+      location.hash = "";
+    }
+  };
+  const document = { events, querySelector: selector => ({ "#startup": startup, "#app": app })[selector] };
+  for (const [key, value] of Object.entries({ location, history, document })) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { value, configurable: true });
+    t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : delete globalThis[key]);
+  }
+  const fetch = t.mock.method(globalThis, "fetch", () => assert.fail("unexpected request during import"));
+  await import(pathToFileURL(entry));
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(location.hash, "");
+  return { startup, app, events };
+}
+
+test("the one-time fragment is gone before the first module evaluates", async t => {
+  const { events } = await bootFixture(t, `
+    document.events.push(["evaluate", location.hash]);
+    export function start(token) { document.events.push(["start", token]); }
+  `);
+  assert.deepEqual(events, [[null, "", "/index.html"], ["evaluate", ""], ["start", "synthetic+entry"]]);
+});
+
+for (const [reason, source] of [
+  ["missing transitive dependency", 'import "./missing.mjs";'],
+  ["startup exception", `export async function start(token) {
+    document.querySelector("#app").hidden = false;
+    document.querySelector("#startup").hidden = true;
+    throw new Error("http://example.invalid/#token=" + token);
+  }`]
+]) {
+  test(`a ${reason} leaves visible recovery instructions without the link`, async t => {
+    const { events, app, startup } = await bootFixture(t, source);
+    assert.deepEqual(events, [[null, "", "/index.html"]]);
+    assert.equal(app.hidden, true);
+    assert.equal(startup.hidden, false);
+    assert.match(startup.textContent, /重新运行 manage.*链接/);
+    assert.doesNotMatch(startup.textContent, /synthetic|token|http:|missing\.mjs/);
+  });
+}
+
+function snapshot(overrides = {}) {
+  const { config, builtins, credentials } = sample();
+  return { config, builtins, credentials, csrf: "csrf-1", revision: "r1", vaultRevision: "v1", ...overrides };
+}
+
+function mockApi(t, ...replies) {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    calls.push({ url, ...options });
+    const reply = replies.shift();
+    if (reply instanceof Error) throw reply;
+    return reply instanceof Response ? reply : Response.json(reply);
+  });
+  return calls;
+}
+
+test("session exchange precedes reads and writes use the latest CSRF without putting it into the draft", async t => {
+  const next = snapshot({ revision: "r2", csrf: "csrf-2" });
+  next.config.connections.one.description = "saved";
+  const calls = mockApi(t, { csrf: "exchange" }, snapshot(), { message: "ok" }, next, { message: "ok" }, next);
+  const session = createSession();
+  await session.open("synthetic-entry");
+  assert.equal(session.saved.csrf, undefined);
+  session.draft.connections.one.description = "saved";
+  const write = session.write("config", { config: session.draft, revision: session.saved.revision });
+  assert.equal(session.busy, true);
+  await session.write("config", {});
+  await session.refresh();
+  await write;
+  assert.equal(session.busy, false);
+  assert.equal(session.dirty(), false);
+  assert.equal(session.saved.revision, "r2");
+  await session.write("test", { connection: "one", database: "Sample", revision: session.saved.revision });
+  assert.deepEqual(calls.map(c => [c.method, c.url]), [
+    ["POST", "/api/session"], ["GET", "/api/state"], ["POST", "/api/config"],
+    ["GET", "/api/state"], ["POST", "/api/test"], ["GET", "/api/state"]
+  ]);
+  assert.deepEqual(JSON.parse(calls[0].body), { token: "synthetic-entry" });
+  assert.deepEqual(JSON.parse(calls[2].body), { config: next.config, revision: "r1" });
+  assert.deepEqual(calls.map(c => c.headers["X-CSRF-Token"]), [undefined, undefined, "csrf-1", undefined, "csrf-2", undefined]);
+  for (const call of calls) {
+    assert.equal(call.mode, "same-origin");
+    assert.equal(call.credentials, "same-origin");
+    assert.equal(call.redirect, "error");
+    assert.equal(call.cache, "no-store");
+  }
+});
+
+test("a confirmed credential binding survives a failed read and cannot be submitted twice", async t => {
+  const next = snapshot({ credentials: ["example", "fresh"], vaultRevision: "v2" });
+  const calls = mockApi(t, snapshot(), { message: "synthetic-private" }, new Error("synthetic-private"), next);
+  const session = createSession();
+  await session.open();
+  const result = await session.write("credentials", { id: "fresh" }, "已保存", () => {
+    session.draft.connections.one.credentialId = "fresh";
+  });
+  assert.equal(result.kind, "warn");
+  assert.match(result.message, /已保存.*刷新失败/);
+  assert.doesNotMatch(result.message, /synthetic-private/);
+  assert.equal(session.refreshPending, true);
+  assert.equal(session.busy, false);
+  await session.write("credentials", {});
+  await session.refresh();
+  assert.equal(session.blocked, false);
+  assert.equal(session.saved.vaultRevision, "v2");
+  assert.equal(session.saved.config.connections.one.credentialId, "example");
+  assert.equal(session.draft.connections.one.credentialId, "fresh");
+  assert.deepEqual(calls.map(c => c.url), ["/api/state", "/api/credentials", "/api/state", "/api/state"]);
+});
+
+for (const readFails of [false, true]) {
+  test(`409 preserves the original revision and draft without retry when rereading ${readFails ? "fails" : "succeeds"}`, async t => {
+    const next = snapshot({ revision: "r2", vaultRevision: "v2" });
+    next.config.connections.one.server = "changed.invalid";
+    const stale = Response.json({ error: "synthetic-private" }, { status: 409 });
+    const calls = mockApi(t, snapshot(), stale, readFails ? new Error("synthetic-private") : next, next);
+    const session = createSession();
+    await session.open();
+    session.draft.connections.one.description = "draft";
+    const result = await session.write("config", { config: session.draft, revision: "r1" });
+    assert.equal(result.kind, readFails ? "error" : "warn");
+    assert.doesNotMatch(result.message, /synthetic-private/);
+    assert.equal(session.busy, false);
+    assert.equal(session.conflict, true);
+    assert.equal(session.saved.revision, "r1");
+    assert.equal(session.saved.vaultRevision, readFails ? "v1" : "v2");
+    assert.equal(session.draft.connections.one.description, "draft");
+    assert.equal(session.draft.connections.one.server, "sample.invalid");
+    await session.write("config", {});
+    await session.refresh(true);
+    assert.equal(session.blocked, false);
+    assert.equal(session.saved.revision, "r2");
+    assert.deepEqual(session.draft, next.config);
+    assert.deepEqual(calls.map(c => c.url), ["/api/state", "/api/config", "/api/state", "/api/state"]);
+  });
+}
+
+test("failed logins and credential posts never relay the submitted value", async t => {
+  const failed = () => Response.json({ error: "synthetic-private" }, { status: 400 });
+  const calls = mockApi(t, failed(), snapshot(), failed());
+  const session = createSession();
+  const safe = error => !errorText(error).includes("synthetic-private");
+  await assert.rejects(session.open("synthetic-private"), safe);
+  await session.open();
+  await assert.rejects(session.write("credentials", { password: "synthetic-private" }), safe);
+  assert.equal(session.busy, false);
+  assert.deepEqual(calls.map(c => c.url), ["/api/session", "/api/state", "/api/credentials"]);
 });
