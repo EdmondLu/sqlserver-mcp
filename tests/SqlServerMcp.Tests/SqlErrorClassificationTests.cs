@@ -7,6 +7,20 @@ namespace SqlServerMcp.Tests;
 public sealed class SqlErrorClassificationTests
 {
     [Theory]
+    [InlineData(207, "Invalid column name 'SHOWPLAN'.", ErrorCodes.SqlInvalidColumn)]
+    [InlineData(208, "Invalid object name 'dbo.SHOWPLAN'.", ErrorCodes.SqlInvalidObject)]
+    [InlineData(262, "SHOWPLAN permission denied.", ErrorCodes.ShowplanPermissionRequired)]
+    [InlineData(-2, "SHOWPLAN timeout.", ErrorCodes.SqlTimeout)]
+    [InlineData(1222, "SHOWPLAN lock timeout.", ErrorCodes.SqlLockTimeout)]
+    public void ShowplanTextCannotOverrideAnUnrelatedSqlError(int number, string message, string expected)
+    {
+        var failure = DataAccess.SqlCommandFailure.FromCommand(number, 7, new Exception(message));
+        Assert.Equal(expected, failure.ErrorCode);
+        Assert.Equal(number, failure.SqlErrorNumber);
+        Assert.Equal(7, failure.LineNumber);
+    }
+
+    [Theory]
     [InlineData(4060, "database_unavailable", "数据库")]
     [InlineData(4064, "database_unavailable", "默认库")]
     [InlineData(916, "database_unavailable", "访问权限")]
