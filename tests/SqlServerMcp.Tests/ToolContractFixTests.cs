@@ -95,6 +95,25 @@ public sealed class ToolContractFixTests : IDisposable
     }
 
     [Fact]
+    public async Task ResolveRejectsASiblingBeforeReadingCredentialsAndReportsTheBoundDatabase()
+    {
+        var config = SqlServerRouterTests.Parse(SqlServerRouterTests.Fixture);
+        var registry = new ConnectionRegistry(config, "test.json", _reader, ToolResponse.GetSuccessPayloadLengthBytes);
+        var service = new BoundTool(registry.Lookup("dev", "Main"), _logger, registry);
+
+        var result = await service.InvokeAsync("find_objects", context =>
+            CatalogTools.FindObjects(context, resolve: "Test.dbo.Items"));
+
+        Assert.True(result.IsError);
+        var error = JsonElement.Parse(Assert.IsType<TextContentBlock>(Assert.Single(result.Content)).Text!);
+        Assert.Equal(ErrorCodes.ConfigInvalid, error.GetProperty("errorCode").GetString());
+        Assert.Equal("database=Main", error.GetProperty("detail").GetString());
+        Assert.Equal("Main", error.GetProperty("connectionContext").GetProperty("database").GetString());
+        Assert.False(registry.Lookup("dev", "Test").HasServices);
+        Assert.Equal(0, _reader.Reads);
+    }
+
+    [Fact]
     public async Task ErrorSuggestionsNeverFollowCrossDatabaseSelectPermissions()
     {
         var config = SqlServerRouterTests.Parse(SqlServerRouterTests.Fixture);

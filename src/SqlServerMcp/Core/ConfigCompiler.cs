@@ -60,6 +60,7 @@ internal sealed class CompiledTarget(
 
         throw new SqlMcpException(ErrorCodes.ConfigInvalid,
             $"Database '{candidate}' does not match the bound target '{Database}'.",
+            detail: $"database={Database}",
             hint: "Pass a matching database qualifier or select the intended target explicitly.");
     }
 

@@ -71,7 +71,7 @@ public static class McpToolCallFilter
                 executor = target?.Executor;
                 var services = context.Services!;
                 var targetLogger = services.GetRequiredService<ILogger>()
-                    .ForContext("connection", target?.Options.ConnectionName);
+                    .ForContext("connection", target?.Options.ConnectionName ?? string.Empty);
                 ToolInvocation.Bind(context, policy!, lease, target, comparison, targetLogger);
                 try
                 {
