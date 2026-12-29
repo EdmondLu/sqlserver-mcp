@@ -1,4 +1,4 @@
-using SqlServerMcp.Sql;
+using SqlServerMcp.Features.Diagnostics;
 
 namespace SqlServerMcp.Tests;
 
@@ -7,7 +7,7 @@ public sealed class HealthPermissionTests
     [Fact]
     public void BuildServerLevelDmvAccess_BlocksOnSqlPermissionWhenPolicyAllows()
     {
-        var access = SqlMetadataService.BuildServerLevelDmvAccess(
+        var access = HealthCheckService.BuildServerLevelDmvAccess(
             "16.0.1000.6",
             hasViewServerPerformanceState: false,
             hasViewServerState: false,
@@ -25,7 +25,7 @@ public sealed class HealthPermissionTests
     [Fact]
     public void BuildServerLevelDmvAccess_BlocksOnMcpPolicyWhenSqlPermissionExists()
     {
-        var access = SqlMetadataService.BuildServerLevelDmvAccess(
+        var access = HealthCheckService.BuildServerLevelDmvAccess(
             "16.0.1000.6",
             hasViewServerPerformanceState: true,
             hasViewServerState: false,
@@ -41,7 +41,7 @@ public sealed class HealthPermissionTests
     [Fact]
     public void BuildServerLevelDmvAccess_AllowsOnlyWhenSqlPermissionAndPolicyAllow()
     {
-        var access = SqlMetadataService.BuildServerLevelDmvAccess(
+        var access = HealthCheckService.BuildServerLevelDmvAccess(
             "16.0.1000.6",
             hasViewServerPerformanceState: true,
             hasViewServerState: false,
@@ -58,7 +58,7 @@ public sealed class HealthPermissionTests
     [Fact]
     public void BuildServerLevelDmvAccess_ReportsBothIndependentBlockers()
     {
-        var access = SqlMetadataService.BuildServerLevelDmvAccess(
+        var access = HealthCheckService.BuildServerLevelDmvAccess(
             "16.0.1000.6",
             hasViewServerPerformanceState: false,
             hasViewServerState: false,
@@ -72,7 +72,7 @@ public sealed class HealthPermissionTests
     [Fact]
     public void QuoteSqlIdentifier_EscapesDomainHyphenAndClosingBracket()
     {
-        var quoted = SqlMetadataService.QuoteSqlIdentifier("DOMAIN\\ops-user]qa");
+        var quoted = HealthCheckService.QuoteSqlIdentifier("DOMAIN\\ops-user]qa");
 
         Assert.Equal("[DOMAIN\\ops-user]]qa]", quoted);
     }
@@ -80,14 +80,14 @@ public sealed class HealthPermissionTests
     [Fact]
     public void BuildHealthPermissionGuidance_UsesDatabaseUserAndServerLoginSafely()
     {
-        var serverAccess = SqlMetadataService.BuildServerLevelDmvAccess(
+        var serverAccess = HealthCheckService.BuildServerLevelDmvAccess(
             "16.0.1000.6",
             hasViewServerPerformanceState: false,
             hasViewServerState: false,
             allowDmvQueries: true,
             allowServerLevelDmv: true);
 
-        var guidance = SqlMetadataService.BuildHealthPermissionGuidance(
+        var guidance = HealthCheckService.BuildHealthPermissionGuidance(
             "TDSCM-]QA",
             "DOMAIN\\login-user]prod",
             "DOMAIN\\db-user]qa",

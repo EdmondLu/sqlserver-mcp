@@ -1,3 +1,4 @@
+using SqlServerMcp.Features.Diagnostics;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using ModelContextProtocol.Protocol;
@@ -477,11 +478,11 @@ public sealed class AuditGapRegressionTests
         Assert.Equal(5000, SqlMetadataService.GetModuleDefinitionEffectiveLimit("keywords", 9000));
 
         // 2. health_check build identification exposes startup assembly SHA-256 and informational version.
-        var sha256 = SqlMetadataService.GetLoadedAssemblySha256();
+        var sha256 = HealthCheckService.GetLoadedAssemblySha256();
         Assert.NotNull(sha256);
         Assert.Equal(64, sha256!.Length);
         Assert.Equal(sha256.ToLowerInvariant(), sha256);
-        Assert.False(string.IsNullOrWhiteSpace(SqlMetadataService.GetInformationalVersion()));
+        Assert.False(string.IsNullOrWhiteSpace(HealthCheckService.GetInformationalVersion()));
 
         // 3. read_lob supports random-access offset and validates negative / cursor+offset conflicts.
         using (var reader = new StringReader("0123456789ABCDEFGHIJ"))

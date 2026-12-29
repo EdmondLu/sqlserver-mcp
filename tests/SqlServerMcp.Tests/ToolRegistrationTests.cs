@@ -27,7 +27,7 @@ public sealed class ToolRegistrationTests
         Assert.DoesNotContain(toolMethods, t => t.Method.Name is "TestConnection" or "CompareModules"
             or "CompareModuleToFile" or "CompareTableToFile" or "CompareModuleToRepo"
             or "ReloadConnection" or "ReplaceReportPayloadFragment");
-        Assert.Equal(40, toolMethods.Length);
+        Assert.Equal(36, toolMethods.Length);
         foreach (var tool in toolMethods)
         {
             var readOnlyProperty = tool.Attribute!.GetType().GetProperty("ReadOnly");
@@ -50,7 +50,7 @@ public sealed class ToolRegistrationTests
         using var provider = BuildProvider(prodOptions);
         var tools = provider.GetServices<McpServerTool>().ToArray();
 
-        Assert.Equal(40, tools.Length);
+        Assert.Equal(36, tools.Length);
         Assert.DoesNotContain(tools, t => t.ProtocolTool.Name == "deploy_tsql_script");
         Assert.All(tools, t => Assert.Equal(true, t.ProtocolTool.Annotations?.ReadOnlyHint));
     }
@@ -75,7 +75,7 @@ public sealed class ToolRegistrationTests
         using var provider = BuildProvider(testOptions);
         var tools = provider.GetServices<McpServerTool>().ToArray();
 
-        Assert.Equal(41, tools.Length);
+        Assert.Equal(37, tools.Length);
         var deployTool = Assert.Single(tools, t => t.ProtocolTool.Name == "deploy_tsql_script");
         Assert.Equal(false, deployTool.ProtocolTool.Annotations?.ReadOnlyHint);
     }

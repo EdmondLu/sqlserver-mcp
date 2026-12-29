@@ -17,13 +17,11 @@ internal static class V4Tools
 {
     private static readonly string[] Existing =
     [
-        "HealthCheck", "GetQueryStoreSummary", "GetQueryStorePlan",
+        "GetQueryStoreSummary", "GetQueryStorePlan",
         "DescribeTable", "GetObjectOverview", "ProfileColumn", "SearchSqlModules", "FindUsage",
         "VerifyDeploymentSet", "RunReadonlyQuery", "RunReadonlyBatch", "ReadLob",
         "DescribeQueryResult", "BatchMetadata"
     ];
-    private static readonly string[] Reports =
-        ["InspectReportPayload", "CompareReportPayloads", "GenerateGuardedReportPatch"];
     private static readonly string[] LowCode = ["SearchConfigText", "VerifyConfigPatchFile"];
 
     internal static string Instructions(ConnectionRegistry registry)
@@ -44,7 +42,7 @@ internal static class V4Tools
         var groups = registry.Config.ToolGroups;
         var names = registry.Names;
         var registered = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var definition in DatabaseTools.Definitions)
+        foreach (var definition in DatabaseTools.Definitions.Concat(DiagnosticTools.Definitions))
         {
             if (!groups.Contains(definition.Policy.Group)) continue;
             Claim(definition.Policy.Name);
@@ -52,7 +50,7 @@ internal static class V4Tools
         }
 
         // Transitional bindings for the remaining operations share the exact same policy table.
-        var methods = Existing.Concat(LowCode).Concat(Reports)
+        var methods = Existing.Concat(LowCode)
             .Select(name => typeof(SqlServerMcpTools).GetMethod(name)!)
             .Concat(typeof(V4Tools).GetMethods(BindingFlags.Public | BindingFlags.Static)
                 .Where(m => m.IsDefined(typeof(McpServerToolAttribute))))

@@ -1,4 +1,4 @@
-using SqlServerMcp.Sql;
+using SqlServerMcp.Features.Diagnostics;
 
 namespace SqlServerMcp.Tests;
 
@@ -7,11 +7,11 @@ public sealed class VersionInfoTests
     [Fact]
     public void GetServerVersion_ReturnsAssemblyVersion()
     {
-        var expected = typeof(SqlMetadataService).Assembly.GetName().Version?.ToString();
+        var expected = typeof(HealthCheckService).Assembly.GetName().Version?.ToString();
 
         Assert.NotNull(expected);
-        Assert.Equal(expected, SqlMetadataService.GetServerVersion());
+        Assert.Equal(expected, HealthCheckService.GetServerVersion());
         Assert.Equal("4.0.0.0", expected);
-        Assert.Matches(@"^\d+\.\d+\.\d+\.\d+$", SqlMetadataService.GetServerVersion());
+        Assert.Matches(@"^\d+\.\d+\.\d+\.\d+$", HealthCheckService.GetServerVersion());
     }
 }

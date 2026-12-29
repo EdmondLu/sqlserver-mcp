@@ -606,7 +606,7 @@ internal static partial class ReportPayloadCodec
         return offsets.ToArray();
     }
 
-    private static string ComputeSha256Hex(ReadOnlySpan<byte> value)
+    internal static string ComputeSha256Hex(ReadOnlySpan<byte> value)
     {
         return Convert.ToHexString(SHA256.HashData(value)).ToLowerInvariant();
     }

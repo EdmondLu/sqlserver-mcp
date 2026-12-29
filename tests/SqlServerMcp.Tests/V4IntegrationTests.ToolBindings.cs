@@ -27,8 +27,13 @@ public sealed partial class V4IntegrationTests
             Assert.Same(policy, binding.Policy);
             migrated.Add(name);
         }
-        Assert.Equal(["compare_local_to_db", "compare_modules", "list_connections", "reload_connection",
-            "replace_report_payload_fragment", "test_connection"], migrated.Order(StringComparer.Ordinal));
+        string[] expected =
+        [
+            "compare_local_to_db", "compare_modules", "list_connections", "reload_connection",
+            "replace_report_payload_fragment", "test_connection",
+            "health_check", "inspect_report_payload", "compare_report_payloads", "generate_guarded_report_patch"
+        ];
+        Assert.Equal(expected.Order(StringComparer.Ordinal), migrated.Order(StringComparer.Ordinal));
         Assert.Throws<SqlMcpException>(() => ToolPolicy.For("unregistered"));
     }
 
@@ -131,9 +136,42 @@ public sealed partial class V4IntegrationTests
         });
         Assert.False(report.GetProperty("toolConnectedToDatabase").GetBoolean());
         Assert.False(report.TryGetProperty("connectionContext", out _));
+        var original = Convert.ToBase64String(gzip.ToArray());
+        var candidate = report.GetProperty("nextRequest").GetProperty("arguments")
+            .GetProperty("candidateReportStringBase64").GetString();
+        var inspection = await Call("inspect_report_payload", new { reportStringBase64 = original });
+        Assert.True(inspection.GetProperty("safeForBytePreservingStorage").GetBoolean());
+        var proof = await Call("compare_report_payloads", new
+        {
+            originalReportStringBase64 = original, candidateReportStringBase64 = candidate,
+            originalFragmentBase64 = Convert.ToBase64String("old"u8),
+            replacementFragmentBase64 = Convert.ToBase64String("new"u8)
+        });
+        Assert.True(proof.GetProperty("safeForGuardedPatch").GetBoolean());
+        var patch = await Call("generate_guarded_report_patch", new
+        {
+            schema = "dbo", table = "ReportSample", keyColumn = "Id", keyValue = "1", keySqlType = "int",
+            reportColumn = "ReportData", reportColumnSqlType = "nvarchar",
+            originalReportStringBase64 = original, candidateReportStringBase64 = candidate,
+            originalFragmentBase64 = Convert.ToBase64String("old"u8),
+            replacementFragmentBase64 = Convert.ToBase64String("new"u8)
+        });
+        Assert.False(patch.GetProperty("toolExecutedDatabaseWrite").GetBoolean());
+        Assert.Equal("read_only_preflight", patch.GetProperty("defaultExecutionMode").GetString());
         Assert.False(catalog.Offline.HasMetadata);
         Assert.All(catalog.Backends, backend => Assert.False(backend.HasMetadata));
         Assert.Equal(0, _reader.Count);
+    }
+
+    [Fact]
+    public async Task HealthCheckKeepsFailureInTheDiagnosticBody()
+    {
+        var result = await Call("health_check", new { connection = "dev", database = "Test" });
+        Assert.False(result.GetProperty("ok").GetBoolean());
+        Assert.Equal(ErrorCodes.CredentialNotFound, result.GetProperty("error").GetProperty("errorCode").GetString());
+        Assert.Equal("dev", result.GetProperty("config").GetProperty("connection").GetString());
+        Assert.Equal(1, _reader.Count);
+        Assert.False(_runtime.Current.Lookup("dev", "Test").HasMetadata);
     }
 
     [Fact]

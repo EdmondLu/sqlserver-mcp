@@ -4,7 +4,7 @@ using System.Text.RegularExpressions;
 using SqlServerMcp.Core.Reports;
 using SqlServerMcp.Infrastructure;
 
-namespace SqlServerMcp.Sql;
+namespace SqlServerMcp.Extensions.FastReport;
 
 internal static partial class GuardedReportPatchGenerator
 {
@@ -346,7 +346,7 @@ internal static partial class GuardedReportPatchGenerator
         var bytes = reportColumnSqlType == "nvarchar"
             ? Encoding.Unicode.GetBytes(value)
             : Encoding.ASCII.GetBytes(value);
-        return LobValueCodec.ComputeSha256Hex(bytes);
+        return ReportPayloadCodec.ComputeSha256Hex(bytes);
     }
 
     private static void ValidateIdentifier(string value, string parameterName)

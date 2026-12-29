@@ -33,11 +33,6 @@ public sealed class SqlServerToolService
         => ExecuteAsync(tool, () => action(_metadataService), database: _options.Database,
             readOnlyOverride: !write, procedure: procedure);
 
-    public Task<CallToolResult> HealthCheckAsync(CancellationToken cancellationToken, string? database = null)
-    {
-        return ExecuteAsync("health_check", () => _metadataService.HealthCheckAsync(cancellationToken), database: database);
-    }
-
     public Task<CallToolResult> GetQueryStoreSummaryAsync(string schema, string? name, string? since, string? until,
         int? limit, string? sortBy, CancellationToken cancellationToken, string? database = null,
         bool includeAdhoc = true, string? executionType = null, int? snippetLength = null, bool includeWaitStats = false)
@@ -624,80 +619,6 @@ public sealed class SqlServerToolService
                 offset),
             sql: sql,
             database: database);
-    }
-
-    public Task<CallToolResult> InspectReportPayloadAsync(
-        string reportStringBase64,
-        string? targetElementName,
-        string? targetAttributeName,
-        string? targetAttributeValue)
-    {
-        return ExecuteAsync(
-            "inspect_report_payload",
-            () => Task.FromResult(
-                _metadataService.InspectReportPayload(
-                    reportStringBase64,
-                    targetElementName,
-                    targetAttributeName,
-                    targetAttributeValue)));
-    }
-
-    public Task<CallToolResult> CompareReportPayloadsAsync(
-        string originalReportStringBase64,
-        string candidateReportStringBase64,
-        string? targetElementName,
-        string? targetAttributeName,
-        string? targetAttributeValue,
-        string? originalFragmentBase64,
-        string? replacementFragmentBase64)
-    {
-        return ExecuteAsync(
-            "compare_report_payloads",
-            () => Task.FromResult(
-                _metadataService.CompareReportPayloads(
-                    originalReportStringBase64,
-                    candidateReportStringBase64,
-                    targetElementName,
-                    targetAttributeName,
-                    targetAttributeValue,
-                    originalFragmentBase64,
-                replacementFragmentBase64)));
-    }
-
-    public Task<CallToolResult> GenerateGuardedReportPatchAsync(
-        string schema,
-        string table,
-        string keyColumn,
-        string keyValue,
-        string keySqlType,
-        string reportColumn,
-        string reportColumnSqlType,
-        string originalReportStringBase64,
-        string candidateReportStringBase64,
-        string originalFragmentBase64,
-        string replacementFragmentBase64,
-        string? targetElementName,
-        string? targetAttributeName,
-        string? targetAttributeValue)
-    {
-        return ExecuteAsync(
-            "generate_guarded_report_patch",
-            () => Task.FromResult(
-                _metadataService.GenerateGuardedReportPatch(
-                    schema,
-                    table,
-                    keyColumn,
-                    keyValue,
-                    keySqlType,
-                    reportColumn,
-                    reportColumnSqlType,
-                    originalReportStringBase64,
-                    candidateReportStringBase64,
-                    originalFragmentBase64,
-                    replacementFragmentBase64,
-                    targetElementName,
-                    targetAttributeName,
-                    targetAttributeValue)));
     }
 
     public Task<CallToolResult> DescribeQueryResultAsync(
