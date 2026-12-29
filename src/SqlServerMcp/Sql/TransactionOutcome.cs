@@ -1,5 +1,5 @@
 using System.Data.Common;
-using Microsoft.Data.SqlClient;
+using SqlServerMcp.DataAccess;
 using SqlServerMcp.Infrastructure;
 
 namespace SqlServerMcp.Sql;
@@ -57,24 +57,35 @@ internal static class TransactionOutcome
         }
     }
 
-    internal static string Classify(Exception error) => error switch
+    internal static string Classify(Exception error) => Describe(error).Code;
+
+    private static (string Code, int? Number, int? Line) Describe(Exception error)
     {
-        SqlMcpException mcp => mcp.ErrorCode,
-        SqlException { Number: -2 } or OperationCanceledException => ErrorCodes.SqlTimeout,
-        SqlException { Number: 1222 } => ErrorCodes.SqlLockTimeout,
-        SqlException sql => Core.SqlErrorCatalog.ClassifySqlError(sql.Number),
-        _ => ErrorCodes.UnknownError
-    };
+        if (error is SqlMcpException mcp)
+            return (mcp.ErrorCode, mcp.SqlErrorNumber, mcp.LineNumber);
+        if (error is OperationCanceledException)
+            return (ErrorCodes.SqlTimeout, null, null);
+        if (!WriteCommands.TryGetSqlError(error, out var number, out var line))
+            return (ErrorCodes.UnknownError, null, null);
+
+        var code = number switch
+        {
+            -2 => ErrorCodes.SqlTimeout,
+            1222 => ErrorCodes.SqlLockTimeout,
+            _ => Core.SqlErrorCatalog.ClassifySqlError(number)
+        };
+        return (code, number, line);
+    }
 
     internal static SqlMcpException Unknown(string stage, Exception original, Exception? rollbackFailure = null)
     {
         const string hint = "Do not retry automatically. Verify the actual database state and any external effects first.";
         var mcp = original as SqlMcpException;
-        var sql = original as SqlException;
+        var (code, number, line) = Describe(original);
         return new SqlMcpException(
             ErrorCodes.TransactionOutcomeUnknown,
             $"Transaction outcome is unknown. {original.Message}",
-            mcp?.Detail, hint, original, mcp?.SqlErrorNumber ?? sql?.Number, mcp?.LineNumber ?? sql?.LineNumber,
+            mcp?.Detail, hint, original, number, line,
             suggestions: [hint],
             errorDetails: new
             {
@@ -82,7 +93,7 @@ internal static class TransactionOutcome
                 transactionOutcome = "unknown",
                 rollbackConfirmed = false,
                 retryable = false,
-                originalErrorCode = Classify(original),
+                originalErrorCode = code,
                 originalErrorDetails = mcp?.ErrorDetails,
                 rollbackError = rollbackFailure?.Message
             });

@@ -28,9 +28,6 @@ SqlServerMcp.Infrastructure.RuntimeCatalog -> SqlServerMcp.Management.ConfigStor
 SqlServerMcp.Infrastructure.SqlBackend -> SqlServerMcp.Sql.ReadonlySqlGuard
 SqlServerMcp.Infrastructure.SqlBackend -> SqlServerMcp.Sql.SqlMetadataService
 SqlServerMcp.Infrastructure.SqlConnectionFactory -> Microsoft.Data.SqlClient.SqlConnection
-SqlServerMcp.Sql.GuardedDataProcedure -> Microsoft.Data.SqlClient.SqlCommand
-SqlServerMcp.Sql.GuardedDataProcedure -> Microsoft.Data.SqlClient.SqlParameter
-SqlServerMcp.Sql.GuardedDataProcedure -> Microsoft.Data.SqlClient.SqlParameterCollection
 SqlServerMcp.Sql.LobValueCodec -> SqlServerMcp.Infrastructure.JsonResponse
 SqlServerMcp.Sql.LobValueCodec.StreamingTextSearch -> SqlServerMcp.Infrastructure.JsonResponse
 SqlServerMcp.Sql.SqlDataReaderExtensions -> Microsoft.Data.SqlClient.SqlDataReader
@@ -49,4 +46,3 @@ SqlServerMcp.Sql.SqlMetadataService.ReadonlySession -> Microsoft.Data.SqlClient.
 SqlServerMcp.Sql.SqlMetadataService.ReadonlySession -> Microsoft.Data.SqlClient.SqlParameterCollection
 SqlServerMcp.Sql.SqlMetadataService.ReadonlySession -> Microsoft.Data.SqlClient.SqlTransaction
 SqlServerMcp.Sql.SqlMetadataService.SqlInput -> SqlServerMcp.Infrastructure.JsonResponse
-SqlServerMcp.Sql.TransactionOutcome -> Microsoft.Data.SqlClient.SqlException

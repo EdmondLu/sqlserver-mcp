@@ -2,6 +2,7 @@ using System.Data;
 using System.Data.Common;
 using Microsoft.Data.SqlClient;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 
 namespace SqlServerMcp.DataAccess;
 
@@ -29,9 +30,6 @@ internal static class WriteCommands
     internal static DbCommand CreateDeployment(
         DbConnection connection, DbTransaction? transaction, string sql, int timeout) =>
         Create(connection, transaction, sql, Math.Max(timeout, 30));
-
-    internal static SqlCommand CreateRpc(DbConnection connection, DbTransaction transaction, int timeout) =>
-        new(string.Empty, (SqlConnection)connection, (SqlTransaction)transaction) { CommandTimeout = timeout };
 
     internal static void ClearPool(DbConnection connection) => SqlConnection.ClearPool((SqlConnection)connection);
 
@@ -90,5 +88,27 @@ internal static class WriteCommands
             """;
         command.Parameters.Add(new SqlParameter("@schema", SqlDbType.NVarChar, 128) { Value = schema });
         command.Parameters.Add(new SqlParameter("@name", SqlDbType.NVarChar, 128) { Value = name });
+    }
+
+    internal static DbParameter ConfigureRpc(
+        DbCommand command, string schema, string name, IReadOnlyList<ProcedureInput> inputs)
+    {
+        command.CommandType = CommandType.StoredProcedure;
+        command.CommandText = $"[{schema}].[{name}]";
+        var status = new SqlParameter(ProcedureInput.ReturnCodeName, SqlDbType.Int)
+        {
+            Direction = ParameterDirection.ReturnValue
+        };
+        command.Parameters.Add(status);
+        foreach (var input in inputs)
+        {
+            var parameter = new SqlParameter(input.Name, input.Type);
+            if (input.Size is int size) parameter.Size = size;
+            if (input.Precision is byte precision) parameter.Precision = precision;
+            if (input.Scale is byte scale) parameter.Scale = scale;
+            parameter.Value = input.Value ?? DBNull.Value;
+            command.Parameters.Add(parameter);
+        }
+        return status;
     }
 }

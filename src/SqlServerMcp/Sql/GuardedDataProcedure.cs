@@ -2,14 +2,14 @@ using System.Data;
 using System.Data.SqlTypes;
 using System.Globalization;
 using System.Text.Json;
-using Microsoft.Data.SqlClient;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Infrastructure;
 
 namespace SqlServerMcp.Sql;
 
-internal sealed record GuardedDataProcedure(string Schema, string Name, SqlParameter[] Parameters)
+internal sealed record GuardedDataProcedure(string Schema, string Name, ProcedureInput[] Parameters)
 {
     internal static GuardedDataProcedure Authorize(string procedure, JsonElement? parameters, DatabasePolicy? policy)
     {
@@ -42,24 +42,14 @@ internal sealed record GuardedDataProcedure(string Schema, string Name, SqlParam
             throw new SqlMcpException(ErrorCodes.SqlGuardRejected, "This procedure is outside the permitted business procedures.");
         }
 
-        return new GuardedDataProcedure(schema, name, Bind(parameters));
+        return new GuardedDataProcedure(schema, name, ParseInputs(parameters));
 
         static string Spelling(Identifier part) => part.QuoteType == QuoteType.SquareBracket ? $"[{part.Value}]" : part.Value;
         static SqlMcpException InvalidName() => new(ErrorCodes.SqlGuardRejected,
             "Use exactly schema.procedure with simple identifiers, optionally enclosed in square brackets.");
     }
 
-    internal SqlParameter ConfigureCommand(SqlCommand command)
-    {
-        command.CommandType = CommandType.StoredProcedure;
-        command.CommandText = $"[{Schema}].[{Name}]";
-        var status = command.Parameters.Add("@__returnCode", SqlDbType.Int);
-        status.Direction = ParameterDirection.ReturnValue;
-        command.Parameters.AddRange(Parameters);
-        return status;
-    }
-
-    private static SqlParameter[] Bind(JsonElement? parameters)
+    private static ProcedureInput[] ParseInputs(JsonElement? parameters)
     {
         if (parameters is null or { ValueKind: JsonValueKind.Null })
         {
@@ -71,24 +61,24 @@ internal sealed record GuardedDataProcedure(string Schema, string Name, SqlParam
             throw InvalidParameter("Pass parameters as a JSON object with up to 2100 named inputs.");
         }
 
-        var result = new List<SqlParameter>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "@__returnCode" };
+        var result = new List<ProcedureInput>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ProcedureInput.ReturnCodeName };
         foreach (var entry in parameters.Value.EnumerateObject())
         {
             var name = entry.Name.StartsWith('@') ? entry.Name : $"@{entry.Name}";
             if (name.Length > 128 || !V4Config.SimpleIdentifier(name[1..]) || !seen.Add(name))
             {
-                throw InvalidParameter("Use distinct simple parameter names with an optional @ prefix. @__returnCode is reserved.");
+                throw InvalidParameter($"Use distinct simple parameter names with an optional @ prefix. {ProcedureInput.ReturnCodeName} is reserved.");
             }
 
-            result.Add(BindInput(name, entry.Value));
+            result.Add(ParseInput(name, entry.Value));
         }
 
         return result.ToArray();
     }
 
     // A scalar is shorthand for an inferred input. Typed inputs also support SQL NULL.
-    private static SqlParameter BindInput(string name, JsonElement input)
+    private static ProcedureInput ParseInput(string name, JsonElement input)
     {
         var value = input;
         string? type = null;
@@ -128,29 +118,26 @@ internal sealed record GuardedDataProcedure(string Schema, string Name, SqlParam
             _ => throw InvalidParameter("Unsupported procedure parameter type.")
         };
 
-        var parameter = new SqlParameter(name, dbType);
-        if (dbType is SqlDbType.NVarChar or SqlDbType.VarBinary)
-        {
-            parameter.Size = -1;
-        }
+        int? size = dbType is SqlDbType.NVarChar or SqlDbType.VarBinary ? -1 : null;
+        byte? scale = null;
         if (dbType is SqlDbType.DateTime2 or SqlDbType.DateTimeOffset)
         {
-            parameter.Scale = 7;
+            scale = 7;
             // System.Text.Json otherwise drops fractional digits beyond SQL's scale.
-            if (kind == JsonValueKind.String && FractionDigits(value.GetString()!) > parameter.Scale)
+            if (kind == JsonValueKind.String && FractionDigits(value.GetString()!) > scale)
             {
                 throw InvalidParameter($"Value for {name} exceeds the SQL time precision of 7 fractional digits.");
             }
         }
 
-        parameter.Value = (dbType, kind) switch
+        object? converted = (dbType, kind) switch
         {
-            (_, JsonValueKind.Null) => DBNull.Value,
+            (_, JsonValueKind.Null) => null,
             (SqlDbType.NVarChar, JsonValueKind.String) => value.GetString(),
             (SqlDbType.Bit, JsonValueKind.True or JsonValueKind.False) => value.GetBoolean(),
             (SqlDbType.Int, JsonValueKind.Number) when value.TryGetInt32(out var i) => i,
             (SqlDbType.BigInt, JsonValueKind.Number) when value.TryGetInt64(out var l) => l,
-            (SqlDbType.Decimal, JsonValueKind.Number) => ExactDecimal(value, parameter),
+            (SqlDbType.Decimal, JsonValueKind.Number) => ExactDecimal(value),
             (SqlDbType.Float, JsonValueKind.Number) when value.TryGetDouble(out var d) && double.IsFinite(d) => d,
             (SqlDbType.Date, JsonValueKind.String) when DateOnly.TryParseExact(value.GetString(), "yyyy-MM-dd",
                 CultureInfo.InvariantCulture, DateTimeStyles.None, out var date) => date.ToDateTime(TimeOnly.MinValue),
@@ -163,7 +150,9 @@ internal sealed record GuardedDataProcedure(string Schema, string Name, SqlParam
             (SqlDbType.VarBinary, JsonValueKind.String) when value.TryGetBytesFromBase64(out var bytes) => bytes,
             _ => throw InvalidParameter($"Value for {name} is incompatible with {dbType}.")
         };
-        return parameter;
+        return converted is SqlDecimal number
+            ? new ProcedureInput(name, dbType, converted, Precision: number.Precision, Scale: number.Scale)
+            : new ProcedureInput(name, dbType, converted, size, Scale: scale);
     }
 
     private static int FractionDigits(string timestamp)
@@ -178,17 +167,14 @@ internal sealed record GuardedDataProcedure(string Schema, string Name, SqlParam
         return zone < 0 ? fraction.Length : zone;
     }
 
-    private static SqlDecimal ExactDecimal(JsonElement value, SqlParameter parameter)
+    private static SqlDecimal ExactDecimal(JsonElement value)
     {
         var text = value.GetRawText();
         if (text.Length <= 41 && !text.AsSpan().ContainsAny('e', 'E'))
         {
             try
             {
-                var number = SqlDecimal.Parse(text);
-                parameter.Precision = number.Precision;
-                parameter.Scale = number.Scale;
-                return number;
+                return SqlDecimal.Parse(text);
             }
             catch (Exception ex) when (ex is FormatException or OverflowException or SqlTypeException)
             {

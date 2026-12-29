@@ -20,15 +20,15 @@ public sealed partial class SqlMetadataService : IWriteConnections
     internal async Task<(object? ReturnCode, object[] ResultSets)> ExecuteProcedureRpcAsync(
         DbConnection connection, DbTransaction transaction, GuardedDataProcedure call, CancellationToken token)
     {
-        // The existing binder owns the SqlClient parameters. The return value is available only once the reader closes.
-        await using var command = WriteCommands.CreateRpc(connection, transaction, _options.Limits.CommandTimeoutSeconds);
-        var status = call.ConfigureCommand(command);
+        await using var command = WriteCommands.Create(connection, transaction, string.Empty, _options.Limits.CommandTimeoutSeconds);
+        var status = WriteCommands.ConfigureRpc(command, call.Schema, call.Name, call.Parameters);
         object[] sets;
         await using (var reader = await command.ExecuteReaderAsync(token))
         {
             sets = await ReadProcedureResultsAsync(reader, token);
         }
 
+        // The return value is available only once the reader closes.
         return (status.Value, sets);
     }
 
