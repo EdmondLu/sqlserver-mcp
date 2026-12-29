@@ -324,6 +324,10 @@ public sealed partial class V4IntegrationTests : IDisposable
         var description = inspect.Description!;
         Assert.Contains("dep:form:", description[..Math.Min(description.Length, 155)]);
         Assert.Contains("fields", description[..Math.Min(description.Length, 155)]);
+        var levels = description[..Math.Min(description.Length, 235)];
+        foreach (var term in new[] { "omit fields and detailLevel", "auto (default)", "full",
+                     "focused", "DyncUI", "approval.mappings" })
+            Assert.Contains(term, levels);
         var props = inspect.InputSchema.GetProperty("properties");
         Assert.Equal(new string?[] { "auto", "focused", "full", null },
             props.GetProperty("detailLevel").GetProperty("enum").EnumerateArray().Select(e => e.GetString()));

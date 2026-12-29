@@ -65,7 +65,7 @@ internal static class StdioBaseline
         ("core", "verify_deployment_set",
             "JPU3ptCSlU4T/pCDRXZKW8P89TF0BAosDPHl1PC6Pao=", "4HU0VDecs5fYA9jHzMKTmkUHxSZf/mA1ALeHyJClAuU=", "0iktGzCd8V9h3paEhw6Cug6Qhb9BGYt4udhsvljsKH0="),
         ("lowcode", "inspect_lowcode_page",
-            "BkEaZ42hfacG1vDcHWawGhFXFf/pW2cW3bq3l2rpn7w=", "GS/5dJj/4usVklVKEHD/vUN4l3yH2gb9BhctomesLHA=", "iNIxRooLRHNklMhPnRvBDBVH1gPj9h1kY8HQ2m1J96Y="),
+            "AX/vIrG1Q9JY4Y2XoxaIYQgQh9fPXa4eS+YyGbEeaRQ=", "2hkEe6diUL/boUNMrJLLbM6fulV1vOyMWgqRXZ/cc28=", "iNIxRooLRHNklMhPnRvBDBVH1gPj9h1kY8HQ2m1J96Y="),
         ("lowcode", "search_config_text",
             "wA0LQApf11V0uh1ULRXqSxmGhEwjslF/TU0KofIn4Qw=", "znQgJH9itFqOa7Cql7Bu6ugG5wvPEmNeBgYxpKYOhNA=", "8zEUQMS8zRekzbMZLBGYg+XylTC0/dRHI5vw6IBcMt4="),
         ("lowcode", "trace_lowcode_references",

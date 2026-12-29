@@ -13,6 +13,27 @@ public sealed class LowCodeAnalysisTests
     private static readonly string[] Both = ["dep", "dyncui"];
 
     [Fact]
+    public async Task MenuResolvingToDepExplainsHowToRetryWithoutFocus()
+    {
+        var analysis = new LowCodeAnalysis(new ExecutionLimits(new LimitOptions()), true, (command, _) =>
+        {
+            if (command.Sql.Contains("sys.tables"))
+                return Task.FromResult(Schema(("sm_menu", "menu_name menu_param"), ("pb_web_query", "id query_no")));
+            if (command.Sql.Contains("@menu"))
+                return Task.FromResult<List<LowCodeRow>>([new() { ["menu_name"] = "Sample", ["menu_param"] = "queryNo=17" }]);
+            Assert.Contains("dbo.[pb_web_query]", command.Sql);
+            return Task.FromResult<List<LowCodeRow>>([new() { ["pageId"] = "F", ["p_query_no"] = "17" }]);
+        });
+        var selection = PageSelection.Resolve(Both, null, "menu:Sample");
+        var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
+            analysis.RunAsync(selection, null, 1, default, ["amount"], "focused"));
+        Assert.Equal(ErrorCodes.ConfigInvalid, error.ErrorCode);
+        Assert.Contains("resolved page", error.Message);
+        Assert.Contains("omit fields and detailLevel", error.Hint);
+        Assert.Contains("full", error.Hint);
+    }
+
+    [Fact]
     public void OptionalEvidenceOmitsOnlyNullsAndKeepsZeroFalseAndEmptyValues()
     {
         var evidence = new LowCodeEvidence("Config", "body", "id", "7", new() { ["usable"] = "0" },

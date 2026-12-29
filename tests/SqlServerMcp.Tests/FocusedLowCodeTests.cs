@@ -137,6 +137,32 @@ public sealed class FocusedLowCodeTests(ITestOutputHelper output)
     {
         var error = await Assert.ThrowsAsync<SqlMcpException>(() => Inspect(null, "focused"));
         Assert.Equal(ErrorCodes.ConfigInvalid, error.ErrorCode);
+        Assert.Contains("exact", error.Hint);
+        Assert.Contains("fields", error.Hint);
+        Assert.Contains("omit", error.Hint, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("dyncui:Sample", "overview", false, "auto")]
+    [InlineData("dep:form:123", "summary", false, "auto")]
+    [InlineData("dyncui:Sample", "standard", true, "auto")]
+    [InlineData("dyncui:Sample", "detailed", true, "auto")]
+    [InlineData("dyncui:Sample", "focused", false, "exact")]
+    [InlineData("dep:form:123", "focused", false, "DEP")]
+    [InlineData("dep:form:123", " FOCUSED ", true, "DEP")]
+    public async Task InvalidPageModeGivesAnActionBeforeMetadataReads(
+        string pageRef, string detail, bool withFields, string action)
+    {
+        var selection = PageSelection.Resolve(["dep", "dyncui"], null, pageRef);
+        var analysis = new LowCodeAnalysis(new ExecutionLimits(new LimitOptions()), true,
+            (_, _) => throw new InvalidOperationException("No SQL lookup expected."));
+        var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
+            analysis.RunAsync(selection, null, 1, default, withFields ? ["internalField"] : null, detail));
+        Assert.Equal(ErrorCodes.ConfigInvalid, error.ErrorCode);
+        Assert.Contains(action, error.Hint);
+        Assert.Contains("detailLevel", error.Hint);
+        Assert.DoesNotContain("internalField", error.Hint);
+        Assert.DoesNotContain(pageRef, error.Hint);
     }
 
     [Fact]

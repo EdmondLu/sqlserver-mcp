@@ -77,6 +77,10 @@ internal sealed record LowCodeResult(string Status, string? PageRef, string? Key
 internal sealed class LowCodeAnalysis(ExecutionLimits limits, bool canReadDependencies,
     Func<LowCodeCommand, CancellationToken, Task<List<LowCodeRow>>> read)
 {
+    private const string OverviewHint = "For an overview, omit fields and detailLevel.";
+    private const string UnsupportedFocusHint =
+        "Only DyncUI pages support focused inspection. For DEP, omit fields and detailLevel or use detailLevel='full'.";
+
     private readonly List<SourceCoverage> _coverage = [];
     private readonly Dictionary<string, LowCodePage> _pages = new(StringComparer.Ordinal);
     private MenuCandidate[]? _menuCandidates;
@@ -89,9 +93,17 @@ internal sealed class LowCodeAnalysis(ExecutionLimits limits, bool canReadDepend
         var types = selection.Types;
         var detail = detailLevel?.Trim().ToLowerInvariant() ?? "auto";
         if (detail is not ("auto" or "full" or "focused"))
-            throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Use detailLevel 'auto', 'full' or 'focused'.");
-        if (detail == "focused" && (bindingFields == null || keyword != null || !types.Any(t => t.Framework == "dyncui")))
-            throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Focused inspection requires fields and a DyncUI page.");
+            throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Use detailLevel 'auto', 'full' or 'focused'.",
+                hint: OverviewHint + " The default 'auto' focuses on supplied DyncUI fields.");
+        if (detail == "focused")
+        {
+            var canFocus = keyword == null && types.Any(t => t.Framework == "dyncui");
+            if (!canFocus || bindingFields == null)
+                throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Focused inspection requires fields and a DyncUI page.",
+                    hint: canFocus
+                        ? "Supply exact, case-sensitive DyncUI field names in fields. " + OverviewHint
+                        : UnsupportedFocusHint);
+        }
 
         var metadata = await read(LowCodeSql.Metadata(types), token);
         var layout = new Layout(metadata.GroupBy(row => row["tableName"]!, StringComparer.OrdinalIgnoreCase)
@@ -111,7 +123,8 @@ internal sealed class LowCodeAnalysis(ExecutionLimits limits, bool canReadDepend
             }
             selected = _pages.Values.Single();
             if (detail == "focused" && selected.Framework != "dyncui")
-                throw new SqlMcpException(ErrorCodes.ConfigInvalid, "The resolved page is not a DyncUI page. Use detailLevel 'full'.");
+                throw new SqlMcpException(ErrorCodes.ConfigInvalid, "The resolved page is not a DyncUI page. Use detailLevel 'full'.",
+                    hint: UnsupportedFocusHint);
             types = types.Where(t => t.Framework == selected.Framework && t.Kind == selected.Kind).ToArray();
         }
 

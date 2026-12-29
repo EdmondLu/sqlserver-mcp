@@ -44,9 +44,10 @@ internal static class LowCodeTools
             filePath, profile, includeValues, cancellationToken));
     }
 
-    [McpServerTool(ReadOnly = true), Description("Inspect pageRef: dep:form:123 (表单), dep:query:456, menu:CODE or dyncui:Page. Use fields for specific DyncUI columns and linked scripts. " +
-        "Omit fields for a page overview. For DEP approval, inspect approval.mappings for source fields, column and argument positions. " +
-        "Check coverage. Static links do not prove execution.")]
+    [McpServerTool(ReadOnly = true), Description("Inspect pageRef (dep:form:123, dyncui:Page). For an overview omit fields and detailLevel. " +
+        "Use auto (default), full or focused (DyncUI + fields only). Check approval.mappings for DEP approval. " +
+        "Also accepts dep:query:456, menu:CODE or a returned pageRef. With auto, DyncUI fields select columns and linked scripts. " +
+        "Verify source fields, column and argument positions. Check coverage. Static links do not prove execution.")]
     internal static Task<CallToolResult> InspectLowcodePage(RequestContext<CallToolRequestParams> context,
         [Description("dep:form:<number>, dep:query:<number>, menu:<code/route/name>, dyncui:<pageName> or a returned pageRef.")] string pageRef,
         [Description("Optional dep or dyncui. Omit when pageRef specifies the framework.")] string? framework = null,
