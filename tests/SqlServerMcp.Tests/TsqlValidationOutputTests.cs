@@ -1,5 +1,6 @@
 using System.Text.Json;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 
@@ -15,16 +16,15 @@ public sealed class TsqlValidationOutputTests
         var script = string.Join("\nGO\n", Enumerable.Range(1, count).Select(i =>
             $"CREATE OR ALTER PROCEDURE dbo.P{i} @iCompanyId int, @iBillId bigint, @local{i} int AS SELECT @iBillId;"));
         var calls = new List<string>();
-        var service = CreateService();
-        var result = await service.ValidateTsqlScriptCoreAsync(script, null, null, detail, CancellationToken.None,
-            (module, _) =>
-            {
-                calls.Add(module.Name);
-                var i = calls.Count;
-                return Task.FromResult(new SqlMetadataService.ValidationTarget(
-                    module.Schema, module.Name, module.Type, true,
-                    [new("@iCompanyId", "int"), new("@iBillId", "bigint"), new($"@local{i}", i == count ? "smallint" : "int")]));
-            });
+        var service = CreateService((module, _) =>
+        {
+            calls.Add(module.Name);
+            var i = calls.Count;
+            return Task.FromResult(new SqlMetadataService.ValidationTarget(
+                module.Schema, module.Name, module.Type, true,
+                [new("@iCompanyId", "int"), new("@iBillId", "bigint"), new($"@local{i}", i == count ? "smallint" : "int")]));
+        });
+        var result = await service.ValidateTsqlScriptAsync(script, null, detail, CancellationToken.None);
 
         var json = JsonSerializer.SerializeToElement(result, JsonResponse.Options);
         Assert.Equal(Enumerable.Range(1, count).Select(i => $"P{i}"), calls);
@@ -45,10 +45,10 @@ public sealed class TsqlValidationOutputTests
     [Fact]
     public async Task ValidateTsql_DuplicateParametersFailWithoutThrowingAndKeepSingleModuleOutput()
     {
-        var result = await CreateService().ValidateTsqlScriptCoreAsync(
-            "CREATE OR ALTER PROCEDURE dbo.Test @p int, @P int AS SELECT @p;", null, null, "full", CancellationToken.None,
-            (module, _) => Task.FromResult(new SqlMetadataService.ValidationTarget(
-                module.Schema, module.Name, module.Type, true, [new("@p", "int"), new("@P", "int")])));
+        var service = CreateService((module, _) => Task.FromResult(new SqlMetadataService.ValidationTarget(
+            module.Schema, module.Name, module.Type, true, [new("@p", "int"), new("@P", "int")])));
+        var result = await service.ValidateTsqlScriptAsync(
+            "CREATE OR ALTER PROCEDURE dbo.Test @p int, @P int AS SELECT @p;", null, "full", CancellationToken.None);
 
         var json = JsonSerializer.SerializeToElement(result, JsonResponse.Options);
         Assert.False(json.TryGetProperty("modules", out _));
@@ -68,9 +68,9 @@ public sealed class TsqlValidationOutputTests
             GO
             CREATE {(idempotent ? "OR ALTER " : "")}PROCEDURE dbo.SecondProc AS SELECT 1;
             """;
-        var result = await CreateService().ValidateTsqlScriptCoreAsync(script, null, null, "summary", CancellationToken.None,
-            (module, _) => Task.FromResult(new SqlMetadataService.ValidationTarget(
-                module.Schema, module.Name, module.Type, secondExists && module.Name == "SecondProc", [])));
+        var service = CreateService((module, _) => Task.FromResult(new SqlMetadataService.ValidationTarget(
+            module.Schema, module.Name, module.Type, secondExists && module.Name == "SecondProc", [])));
+        var result = await service.ValidateTsqlScriptAsync(script, null, "summary", CancellationToken.None);
 
         var json = JsonSerializer.SerializeToElement(result, JsonResponse.Options);
         Assert.Equal(idempotent, json.GetProperty("staticValidationPassed").GetBoolean());
@@ -79,10 +79,12 @@ public sealed class TsqlValidationOutputTests
         Assert.Equal(secondExists, json.GetProperty("modules")[1].GetProperty("exists").GetBoolean());
     }
 
-    private static SqlMetadataService CreateService()
+    private static ValidationService CreateService(
+        Func<TsqlModuleTarget, CancellationToken, Task<SqlMetadataService.ValidationTarget>> loadTarget)
     {
         var options = new SqlServerMcpOptions { Server = "localhost", Database = "SampleDb", CredentialTarget = "fake" };
-        return new SqlMetadataService(options, new SqlConnectionFactory(options, new RejectCredentials()), new ReadonlySqlGuard(options));
+        var source = new SqlMetadataService(options, new SqlConnectionFactory(options, new RejectCredentials()), new ReadonlySqlGuard(options));
+        return new ValidationService(source, loadTarget, source.GetModuleDefinitionCoreAsync);
     }
 
     private sealed class RejectCredentials : IWindowsCredentialReader
@@ -93,7 +95,7 @@ public sealed class TsqlValidationOutputTests
     [Fact]
     public void EvaluateDeploymentReadiness_TargetDriftIsNeverReady()
     {
-        var assessment = SqlMetadataService.EvaluateDeploymentReadiness(
+        var assessment = DeploymentAssessment.EvaluateDeploymentReadiness(
             staticValidationPassed: true,
             targetComparisonState: "definition_mismatch");
 
@@ -107,11 +109,11 @@ public sealed class TsqlValidationOutputTests
     [Fact]
     public void BuildReadyToDeployContract_LegacyValidationKeepsStaticSemanticsWhenTargetIsUncompared()
     {
-        var assessment = SqlMetadataService.EvaluateDeploymentReadiness(
+        var assessment = DeploymentAssessment.EvaluateDeploymentReadiness(
             staticValidationPassed: true,
             targetComparisonState: "not_compared");
 
-        var contract = SqlMetadataService.BuildReadyToDeployContract(
+        var contract = DeploymentAssessment.BuildReadyToDeployContract(
             staticValidationPassed: true,
             deploymentReady: assessment.DeploymentReady,
             preserveLegacyStaticSemantics: true);
@@ -125,11 +127,11 @@ public sealed class TsqlValidationOutputTests
     [Fact]
     public void BuildReadyToDeployContract_NewValidateDeploymentUsesStrictSemanticsForTargetDrift()
     {
-        var assessment = SqlMetadataService.EvaluateDeploymentReadiness(
+        var assessment = DeploymentAssessment.EvaluateDeploymentReadiness(
             staticValidationPassed: true,
             targetComparisonState: "definition_mismatch");
 
-        var contract = SqlMetadataService.BuildReadyToDeployContract(
+        var contract = DeploymentAssessment.BuildReadyToDeployContract(
             staticValidationPassed: true,
             deploymentReady: assessment.DeploymentReady,
             preserveLegacyStaticSemantics: false);
@@ -143,11 +145,11 @@ public sealed class TsqlValidationOutputTests
     [Fact]
     public void BuildReadyToDeployContract_LegacyBatchKeepsStaticSemanticsDespiteTargetDrift()
     {
-        var assessment = SqlMetadataService.EvaluateDeploymentReadiness(
+        var assessment = DeploymentAssessment.EvaluateDeploymentReadiness(
             staticValidationPassed: true,
             targetComparisonState: "definition_mismatch");
 
-        var contract = SqlMetadataService.BuildReadyToDeployContract(
+        var contract = DeploymentAssessment.BuildReadyToDeployContract(
             staticValidationPassed: true,
             deploymentReady: assessment.DeploymentReady,
             preserveLegacyStaticSemantics: true);
@@ -168,18 +170,18 @@ public sealed class TsqlValidationOutputTests
             ["readyToDeploySemantics"] = "legacy_alias_of_staticValidationPassed",
             ["readyToDeployDeprecated"] = true
         };
-        var failure = SqlMetadataService.ClassifyTargetComparisonFailure(
+        var failure = DeploymentAssessment.ClassifyTargetComparisonFailure(
             new SqlMcpException(
                 ErrorCodes.ViewDefinitionPermissionRequired,
                 "Definition is not available.",
                 "OBJECT_DEFINITION returned NULL.",
                 "Ask an administrator to review VIEW DEFINITION."));
 
-        var result = SqlMetadataService.BuildInconclusiveDeploymentResult(
+        var result = DeploymentAssessment.BuildInconclusiveDeploymentResult(
             validation,
             new { schema = "dbo", name = "Sample" },
             staticValidationPassed: true,
-            Assert.IsType<SqlMetadataService.TargetComparisonFailure>(failure));
+            Assert.IsType<DeploymentAssessment.TargetComparisonFailure>(failure));
         var json = JsonSerializer.SerializeToElement(result, JsonResponse.Options);
 
         Assert.True(json.GetProperty("validation").GetProperty("readyToDeploy").GetBoolean());
@@ -255,12 +257,12 @@ public sealed class TsqlValidationOutputTests
             "EncryptedModule",
             hasViewDefinition: true,
             isEncrypted: true);
-        var failure = Assert.IsType<SqlMetadataService.TargetComparisonFailure>(
-            SqlMetadataService.ClassifyTargetComparisonFailure(exception));
+        var failure = Assert.IsType<DeploymentAssessment.TargetComparisonFailure>(
+            DeploymentAssessment.ClassifyTargetComparisonFailure(exception));
 
         Assert.Null(failure.RequiredPermission);
 
-        var result = SqlMetadataService.BuildInconclusiveDeploymentResult(
+        var result = DeploymentAssessment.BuildInconclusiveDeploymentResult(
             validation,
             new { schema = "dbo", name = "EncryptedModule" },
             staticValidationPassed: true,
@@ -282,7 +284,7 @@ public sealed class TsqlValidationOutputTests
     [InlineData(ErrorCodes.UnknownError)]
     public void ClassifyTargetComparisonFailure_DoesNotSwallowConnectivityTimeoutOrUnknownErrors(string errorCode)
     {
-        var failure = SqlMetadataService.ClassifyTargetComparisonFailure(
+        var failure = DeploymentAssessment.ClassifyTargetComparisonFailure(
             new SqlMcpException(errorCode, "Failure must propagate."));
 
         Assert.Null(failure);
@@ -291,7 +293,7 @@ public sealed class TsqlValidationOutputTests
     [Fact]
     public void EvaluateDeploymentReadiness_UncomparedTargetIsNeverReady()
     {
-        var assessment = SqlMetadataService.EvaluateDeploymentReadiness(
+        var assessment = DeploymentAssessment.EvaluateDeploymentReadiness(
             staticValidationPassed: true,
             targetComparisonState: "not_compared");
 
@@ -336,8 +338,8 @@ public sealed class TsqlValidationOutputTests
             ["tableVariables"] = Array.Empty<object>()
         };
 
-        var summary = SqlMetadataService.FinalizeTsqlValidationResult(source, "summary");
-        var full = SqlMetadataService.FinalizeTsqlValidationResult(source, "full");
+        var summary = TsqlValidation.FinalizeTsqlValidationResult(source, "summary");
+        var full = TsqlValidation.FinalizeTsqlValidationResult(source, "full");
         var summaryLength = JsonSerializer.Serialize(summary, JsonResponse.Options).Length;
         var fullLength = JsonSerializer.Serialize(full, JsonResponse.Options).Length;
 

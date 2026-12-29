@@ -1,5 +1,7 @@
 using System.Text.Json;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core.Validation;
+using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Features.Diagnostics;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
@@ -968,7 +970,7 @@ public sealed class AuditGapRegressionTests
         var missingFile = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.sql");
         // VerifyDeploymentSet preflights all targets. Its comparison service still isolates item errors.
         var metadata = host.Runtime.Current.Lookup("lab", "MainDb").Metadata;
-        var result = await metadata.CompareModulesToFilesAsync(
+        var result = await metadata.Validation.CompareModulesToFilesAsync(
             [new("sales.P_Missing", missingFile), new("sales.P_Conflict", missingFile, "hr")],
             diffMode: null, onlyMismatches: false, includeDiff: null, maxTotalTokens: null, fields: null, cancellationToken: default);
         var response = JsonSerializer.SerializeToElement(result, JsonResponse.Options);

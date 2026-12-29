@@ -1,3 +1,4 @@
+using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 
@@ -252,7 +253,7 @@ public sealed class DeploymentVerificationTests
     public void VerificationPreservesConnectionFailureDiagnostics()
     {
         var failure = SqlConnectionFailure.Create([18456]);
-        var item = SqlMetadataService.BuildDeploymentErrorItem("module", "dbo", "Sample", null, failure);
+        var item = DeploymentSetOutput.BuildDeploymentErrorItem("module", "dbo", "Sample", null, failure);
         Assert.Equal(18456, item["sqlErrorNumber"]);
         Assert.Equal("login_rejected", Assert.IsType<SqlConnectionFailure>(item["errorDetails"]).Reason);
         Assert.Equal(failure.Hint, item["hint"]);
@@ -261,7 +262,7 @@ public sealed class DeploymentVerificationTests
     [Fact]
     public void BuildDeploymentErrorItem_MapsMissingLocalFileToInconclusive()
     {
-        var item = SqlMetadataService.BuildDeploymentErrorItem(
+        var item = DeploymentSetOutput.BuildDeploymentErrorItem(
             "module",
             "dbo",
             "Sample",

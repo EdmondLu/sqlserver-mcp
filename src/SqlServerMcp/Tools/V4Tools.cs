@@ -15,7 +15,6 @@ namespace SqlServerMcp.Tools;
 /// <summary>One stable tool catalog. Only parameter binding and authorization vary per request.</summary>
 internal static class V4Tools
 {
-    private static readonly string[] Existing = ["VerifyDeploymentSet"];
     private static readonly string[] LowCode = ["SearchConfigText", "VerifyConfigPatchFile"];
 
     internal static string Instructions(ConnectionRegistry registry)
@@ -36,7 +35,7 @@ internal static class V4Tools
         var groups = registry.Config.ToolGroups;
         var names = registry.Names;
         var registered = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var definition in DatabaseTools.Definitions.Concat(CatalogTools.Definitions).Concat(QueryTools.Definitions).Concat(DiagnosticTools.Definitions))
+        foreach (var definition in DatabaseTools.Definitions.Concat(ValidationTools.Definitions).Concat(CatalogTools.Definitions).Concat(QueryTools.Definitions).Concat(DiagnosticTools.Definitions))
         {
             if (!groups.Contains(definition.Policy.Group)) continue;
             Claim(definition.Policy.Name);
@@ -44,7 +43,7 @@ internal static class V4Tools
         }
 
         // Transitional bindings for the remaining operations share the exact same policy table.
-        var methods = Existing.Concat(LowCode)
+        var methods = LowCode
             .Select(name => typeof(SqlServerMcpTools).GetMethod(name)!)
             .Concat(typeof(V4Tools).GetMethods(BindingFlags.Public | BindingFlags.Static)
                 .Where(m => m.IsDefined(typeof(McpServerToolAttribute))))
@@ -71,22 +70,6 @@ internal static class V4Tools
         {
             if (!registered.Add(name)) throw new InvalidOperationException($"Duplicate tool binding: {name}");
         }
-    }
-
-    [McpServerTool(ReadOnly = true), Description("Check T-SQL without executing it. Supply script or filePath. detailLevel: summary (default) or full. For deployment checks use filePath + targetCheck=true.")]
-    public static Task<CallToolResult> ValidateTsql(SqlServerToolService service,
-        [Description("Inline T-SQL for static validation. Omit filePath.")] string? script = null,
-        [Description("Absolute path to a .sql file. Required for targetCheck.")] string? filePath = null,
-        bool targetCheck = false, string? sourceName = null,
-        [Description("summary (default) or full. Static checks alone cannot confirm deployment readiness.")] string? detailLevel = null,
-        string? diffMode = null, bool includeDiff = false, string? database = null, CancellationToken cancellationToken = default)
-    {
-        if (string.IsNullOrWhiteSpace(script) == string.IsNullOrWhiteSpace(filePath) ||
-            (targetCheck && string.IsNullOrWhiteSpace(filePath)))
-            throw V4Config.Invalid("Provide script or filePath; targetCheck requires filePath.");
-        if (targetCheck) return SqlServerMcpTools.ValidateDeployment(service, filePath!, detailLevel, diffMode, includeDiff, database, cancellationToken);
-        if (!string.IsNullOrWhiteSpace(filePath)) return SqlServerMcpTools.ValidateTsqlFile(service, filePath, detailLevel, database, cancellationToken);
-        return SqlServerMcpTools.ValidateTsqlScript(service, script!, sourceName, detailLevel, database, cancellationToken);
     }
 
     [McpServerTool(ReadOnly = true), Description("Inspect pageRef: dep:form:123 (表单), dep:query:456, menu:CODE or dyncui:Page. Use fields for specific DyncUI columns and linked scripts. " +

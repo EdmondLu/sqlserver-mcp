@@ -6,6 +6,7 @@ using ModelContextProtocol.Protocol;
 using Serilog;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Features;
+using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 using SqlServerMcp.Mcp;
@@ -310,9 +311,9 @@ public sealed class SqlFileExecutionTests : IDisposable
     {
         Assert.Equal("objects", SqlMetadataService.NormalizeRowFormat(null));
         Assert.Equal("compact", SqlMetadataService.NormalizeRowFormat("array"));
-        Assert.Equal("summary", SqlMetadataService.NormalizeValidationDetailLevel(null));
-        Assert.Equal("full", SqlMetadataService.NormalizeValidationDetailLevel("detailed"));
-        Assert.Throws<SqlMcpException>(() => SqlMetadataService.NormalizeValidationDetailLevel("invalid"));
+        Assert.Equal("summary", TsqlValidation.NormalizeValidationDetailLevel(null));
+        Assert.Equal("full", TsqlValidation.NormalizeValidationDetailLevel("detailed"));
+        Assert.Throws<SqlMcpException>(() => TsqlValidation.NormalizeValidationDetailLevel("invalid"));
     }
 
     [Theory]

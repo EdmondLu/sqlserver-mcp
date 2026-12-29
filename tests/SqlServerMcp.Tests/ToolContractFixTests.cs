@@ -6,6 +6,8 @@ using Serilog;
 using Serilog.Core;
 using Serilog.Events;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core.Validation;
+using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Features;
 using SqlServerMcp.Features.Catalog;
 using SqlServerMcp.Features.Batch;
@@ -159,8 +161,7 @@ public sealed class ToolContractFixTests : IDisposable
         services.AddSingleton(_backend.Options);
         await using var provider = services.BuildServiceProvider();
         const string name = "verify_deployment_set";
-        var method = typeof(SqlServerMcpTools).GetMethod(nameof(SqlServerMcpTools.VerifyDeploymentSet))!;
-        var tool = McpServerTool.Create(method, (object?)null, new McpServerToolCreateOptions { Services = provider, Name = name });
+        var tool = ValidationTools.Definitions.Single(d => d.Policy.Name == name).Create(["lab"]);
         await using var server = McpServer.Create(new StreamServerTransport(Stream.Null, Stream.Null),
             new McpServerOptions(), loggerFactory: null, serviceProvider: provider);
         foreach (var field in new[] { "tables", "modules", "configPatches" })
@@ -185,7 +186,7 @@ public sealed class ToolContractFixTests : IDisposable
     {
         var api = _backend.Metadata;
         Task<object> Verify(DeploymentTableInput[]? tables, DeploymentModuleInput[]? modules)
-            => api.VerifyDeploymentSetAsync(tables, modules, null, false, false, null, null, default);
+            => api.Validation.VerifyDeploymentSetAsync(tables, modules, null, false, false, null, null, default);
         var path = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.sql");
         await Assert.ThrowsAsync<SqlMcpException>(() => Verify([new("Other.dbo.T", path)], null));
         await Assert.ThrowsAsync<SqlMcpException>(() => Verify(null, [new("P", path, "Other.dbo")]));
