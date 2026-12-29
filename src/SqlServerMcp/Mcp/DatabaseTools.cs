@@ -87,7 +87,7 @@ internal static class DatabaseTools
             schema, name);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Compare by absolute filePath or list candidates with absolute root (no diff options). Procedures use kind=module (default). " +
+    [McpServerTool(ReadOnly = true), Description("Compare via absolute filePath or list via absolute root (no diff). For procedures use kind=module (default) and omit includeDetails. " +
         "Only kind=table with filePath accepts includeDetails, includeDescriptions, maxTotalTokens or fields. " +
         "Use exactly one path on the MCP host. Discovery never opens SQL or selects a file. Verify the path and call again with filePath alone. " +
         "For module files use diffMode summary, compact or full.")]

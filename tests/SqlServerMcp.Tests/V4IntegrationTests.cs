@@ -310,6 +310,7 @@ public sealed partial class V4IntegrationTests : IDisposable
     public void DiscoveryExposesUsableExamplesAndBoundsEvenWithShortDescriptions()
     {
         var compare = _tools["compare_local_to_db"].ProtocolTool.Description!;
+        Assert.Contains("omit includeDetails", compare[..Math.Min(155, compare.Length)]);
         var modes = compare[..Math.Min(235, compare.Length)];
         foreach (var term in new[] { "root", "filePath", "kind=module (default)", "kind=table",
                      "includeDetails", "includeDescriptions", "maxTotalTokens", "fields" })

@@ -13,7 +13,7 @@ internal static class StdioBaseline
             "Eam098LVvPOuQADyDmTDZuo/v+kM78ssqTWaSo6vLZ8=", "ORX6n4OqTfy4+BMWaSuMT1pv73Vxqusz5ZlXy2gUOQ8=", "dSFBJtYLs02trcvX2MHmx8J7Cw2G4F/Wceat2s/Rh8s="),
         // S2 documents mutually exclusive filePath/root modes and kind values. Same 18 keys and invalid-input response.
         ("core", "compare_local_to_db",
-            "IetfVc3AWzK0/tGqFpW1mBhtqUUMyEh158fI2CbE3Qw=", "87VGAY4/idFO38h/yeUzROarz2J6By4NuPzbHDD9yno=", "hn2TCYem+5uAnf6Er5NwosYLmAJjwXzgMqXXx9J2x0E="),
+            "vvk408e5TYXqlKK/tptl8zVhMUpWiEGH0Uj6U+UGZJc=", "0N6Qnu7EYvlD8V1/jEPjR0v5jP3gojUeyGQecXoRlXM=", "hn2TCYem+5uAnf6Er5NwosYLmAJjwXzgMqXXx9J2x0E="),
         ("core", "compare_modules",
             "WxI0ljSQzBXczS1dw9Uipv7m8E8KyjOxfFmRN5f00bA=", "+gTwoKW/rRknqn7wOPYLCwXd7MCnXeZVwxUAtK37gE4=", "UeAUgoInotHES3fcr1As1X0LgwFTGPEogWY2vtMZ4Ec="),
         ("core", "deploy_tsql_script",
