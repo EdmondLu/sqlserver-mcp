@@ -1,5 +1,7 @@
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
+using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Features.Validation;
 
@@ -14,7 +16,15 @@ internal static class LocalComparisonInput
         ICollection<string> supplied)
     {
         if (kind is not ("module" or "table"))
-            throw V4Config.Invalid("Use kind=module or kind=table with filePath.");
+        {
+            var hint = "Use kind=module (default) for procedures, views, functions and triggers. Tables need kind=table and filePath.";
+            if (root is not null && filePath is null)
+            {
+                var extra = Module.Concat(Table).Where(supplied.Contains).ToArray();
+                if (extra.Length > 0) hint += $" With root, omit {string.Join(", ", extra)}.";
+            }
+            throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Use kind=module or kind=table with filePath.", hint: hint);
+        }
         if ((filePath is null) == (root is null))
             throw V4Config.Invalid("Provide exactly one absolute filePath for comparison or root for module discovery.");
         if (kind == "table" && root is not null)
@@ -24,15 +34,28 @@ internal static class LocalComparisonInput
             throw V4Config.Invalid($"Use an absolute {(root is null ? "filePath" : "root")} on the MCP host.");
         MetadataIdentifier.Validate(schema, nameof(schema));
         MetadataIdentifier.Validate(name, nameof(name));
-        if (root is null) Reject(Discovery, "root for module discovery");
-        if (root is not null || kind != "module") Reject(Module, "filePath with kind=module");
-        if (root is not null || kind != "table") Reject(Table, "filePath with kind=table");
+        // Keep the original first error, but let the caller fix the entire request in one retry.
+        string? firstError = null;
+        List<string>? conflicts = null;
+        if (root is null) Collect(Discovery, "root for module discovery");
+        if (root is not null || kind != "module") Collect(Module, "filePath with kind=module");
+        if (root is not null || kind != "table") Collect(Table, "filePath with kind=table");
+        if (conflicts is not null)
+        {
+            var hint = $"Omit {string.Join(", ", conflicts)}.";
+            if (root is null && kind == "module") hint += " " + ModuleDiff.DiffModeHint;
+            throw new SqlMcpException(ErrorCodes.ConfigInvalid, firstError!, hint: hint);
+        }
         return path;
 
-        void Reject(string[] keys, string required)
+        void Collect(string[] keys, string required)
         {
-            if (keys.FirstOrDefault(supplied.Contains) is { } key)
-                throw V4Config.Invalid($"'{key}' requires {required}. Omit it for this operation.");
+            foreach (var key in keys)
+            {
+                if (!supplied.Contains(key)) continue;
+                firstError ??= $"'{key}' requires {required}. Omit it for this operation.";
+                (conflicts ??= []).Add(key);
+            }
         }
     }
 }

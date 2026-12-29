@@ -87,7 +87,10 @@ internal static class DatabaseTools
             schema, name);
     }
 
-    [McpServerTool(ReadOnly = true), Description("Compare a module or table using an absolute filePath, or discover module candidates under an explicit absolute root. Choose exactly one path on the MCP host. Discovery never opens SQL or selects a file, even for a single candidate. Review the paths and call again with filePath.")]
+    [McpServerTool(ReadOnly = true), Description("Compare by absolute filePath or list candidates with absolute root (no diff options). Procedures use kind=module (default). " +
+        "Only kind=table with filePath accepts includeDetails, includeDescriptions, maxTotalTokens or fields. " +
+        "Use exactly one path on the MCP host. Discovery never opens SQL or selects a file. Verify the path and call again with filePath alone. " +
+        "For module files use diffMode summary, compact or full.")]
     private static Task<CallToolResult> CompareLocalToDb(RequestContext<CallToolRequestParams> context,
         [Description("Target object name. A database qualifier must match the explicit target.")] string name,
         [Description("Exact absolute SQL file. Omit root and all search options.")] string? filePath = null,

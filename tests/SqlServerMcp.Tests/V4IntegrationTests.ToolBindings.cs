@@ -243,6 +243,77 @@ public sealed partial class V4IntegrationTests
     }
 
     [Fact]
+    public async Task LocalComparisonListsAllConflictsBeforeOpeningAFileOrReadingCredentials()
+    {
+        const string tool = "compare_local_to_db";
+        var file = Path.Combine(_directory.FullName, "sensitive-path.sql");
+        var module = await Call(tool, new
+        {
+            connection = "dev", database = "Test", name = "Audit", filePath = file,
+            patterns = new[] { "private-pattern" }, excludePatterns = Array.Empty<string>(), maxCandidates = 0,
+            includeDetails = false, includeDescriptions = true, maxTotalTokens = 9000, fields = Array.Empty<string>(),
+            diffMode = "unified", maxHunks = 1
+        }, true);
+        Assert.Equal(ErrorCodes.ConfigInvalid, module.GetProperty("errorCode").GetString());
+        Assert.StartsWith("'patterns' requires root", module.GetProperty("message").GetString());
+        var hint = module.GetProperty("hint").GetString()!;
+        foreach (var key in new[] { "patterns", "excludePatterns", "maxCandidates", "includeDetails",
+                     "includeDescriptions", "maxTotalTokens", "fields", "summary", "compact", "full" })
+            Assert.Contains(key, hint);
+        Assert.DoesNotContain("maxHunks", hint);
+        Assert.DoesNotContain("private-pattern", hint);
+        Assert.DoesNotContain("sensitive-path", hint);
+
+        var discovery = await Call(tool, new
+        {
+            connection = "dev", database = "Test", name = "Audit", root = _directory.FullName,
+            patterns = new[] { "*.sql" }, includeDetails = false, diffMode = "full", contextLines = 0
+        }, true);
+        Assert.StartsWith("'contextLines' requires filePath", discovery.GetProperty("message").GetString());
+        var discoveryHint = discovery.GetProperty("hint").GetString()!;
+        Assert.Contains("includeDetails", discoveryHint);
+        Assert.Contains("diffMode", discoveryHint);
+        Assert.Contains("contextLines", discoveryHint);
+        Assert.DoesNotContain("patterns", discoveryHint);
+
+        var table = await Call(tool, new
+        {
+            connection = "dev", database = "Test", name = "Audit", filePath = file, kind = "table",
+            excludePatterns = Array.Empty<string>(), maxHunks = 2, maxDiffLinesPerSide = 3, includeDetails = true
+        }, true);
+        var tableHint = table.GetProperty("hint").GetString()!;
+        Assert.Contains("excludePatterns", tableHint);
+        Assert.Contains("maxHunks", tableHint);
+        Assert.Contains("maxDiffLinesPerSide", tableHint);
+        Assert.DoesNotContain("includeDetails", tableHint);
+        Assert.False(_runtime.Current.Lookup("dev", "Test").HasServices);
+        Assert.Equal(0, _reader.Count);
+    }
+
+    [Fact]
+    public async Task ProcedureKindIsRejectedWithModuleGuidanceAndNullOptionsDoNotSelectAMode()
+    {
+        var root = _directory.FullName;
+        var failure = await Call("compare_local_to_db", new
+        {
+            connection = "dev", database = "Test", name = "Audit", root, kind = "procedure",
+            includeDetails = true, includeDescriptions = true
+        }, true);
+        Assert.Equal(ErrorCodes.ConfigInvalid, failure.GetProperty("errorCode").GetString());
+        Assert.Contains("kind=module", failure.GetProperty("hint").GetString());
+        Assert.Contains("includeDetails", failure.GetProperty("hint").GetString());
+        Assert.Contains("includeDescriptions", failure.GetProperty("hint").GetString());
+        var ok = await Call("compare_local_to_db", new
+        {
+            connection = "dev", database = "Test", name = "Audit", root,
+            filePath = (string?)null, diffMode = (string?)null, includeDetails = (bool?)null
+        });
+        Assert.False(ok.GetProperty("compared").GetBoolean());
+        Assert.False(_runtime.Current.Lookup("dev", "Test").HasServices);
+        Assert.Equal(0, _reader.Count);
+    }
+
+    [Fact]
     public async Task FileComparisonChecksDeclaredTargetBeforeReadingTheDatabase()
     {
         var file = Path.Combine(_directory.FullName, "审核.sql");

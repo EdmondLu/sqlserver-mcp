@@ -6,6 +6,8 @@ namespace SqlServerMcp.Sql;
 
 internal static class ModuleDiff
 {
+    internal const string DiffModeHint = "Use diffMode 'summary', 'compact', or 'full'.";
+
     private const int MaxDiffSyncLookahead = 200;
 
     private const int DefaultCompactDiffHunks = 8;
@@ -31,7 +33,7 @@ internal static class ModuleDiff
                 ErrorCodes.ConfigInvalid,
                 "Invalid diffMode.",
                 diffMode,
-                "Use diffMode 'summary', 'compact', or 'full'.");
+                DiffModeHint);
         }
 
         var defaultMaxHunks = mode == "full" ? MaxConfiguredDiffHunks : DefaultCompactDiffHunks;
