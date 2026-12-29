@@ -1,4 +1,5 @@
 using System.Text.Json;
+using SqlServerMcp.Features.Catalog;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 using Xunit.Abstractions;
@@ -7,12 +8,12 @@ namespace SqlServerMcp.Tests;
 
 public sealed class CalleeCallSiteTests(ITestOutputHelper output)
 {
-    private static SqlMetadataService.CalleeCallSite[] ReadSites(string body, int limit = 50)
+    private static DependencyService.CalleeCallSite[] ReadSites(string body, int limit = 50)
     {
         var sql = "CREATE PROCEDURE dbo.Sample AS\r\n" + body;
         var analysis = TsqlScriptAnalyzer.Analyze(sql);
         Assert.True(analysis.SyntaxValid);
-        return SqlMetadataService.BuildCalleeCallSites(sql, analysis.ObjectReferences, limit);
+        return DependencyService.BuildCalleeCallSites(sql, analysis.ObjectReferences, limit);
     }
 
     [Fact]

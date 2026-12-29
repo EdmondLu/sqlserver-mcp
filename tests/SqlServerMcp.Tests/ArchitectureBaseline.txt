@@ -52,14 +52,11 @@ SqlServerMcp.Sql.SqlMetadataService -> SqlServerMcp.Extensions.LowCode.LowCodePa
 SqlServerMcp.Sql.SqlMetadataService -> SqlServerMcp.Extensions.LowCode.LowCodeResult
 SqlServerMcp.Sql.SqlMetadataService -> SqlServerMcp.Extensions.LowCode.LowCodeRow
 SqlServerMcp.Sql.SqlMetadataService -> SqlServerMcp.Extensions.LowCode.PageSelection
-SqlServerMcp.Sql.SqlMetadataService -> SqlServerMcp.Infrastructure.ConnectionRegistry
 SqlServerMcp.Sql.SqlMetadataService -> SqlServerMcp.Infrastructure.JsonResponse
 SqlServerMcp.Sql.SqlMetadataService -> SqlServerMcp.Infrastructure.SqlConnectionFactory
 SqlServerMcp.Sql.SqlMetadataService -> SqlServerMcp.Tools.DeploymentConfigPatchInput
 SqlServerMcp.Sql.SqlMetadataService -> SqlServerMcp.Tools.DeploymentModuleInput
 SqlServerMcp.Sql.SqlMetadataService -> SqlServerMcp.Tools.DeploymentTableInput
-SqlServerMcp.Sql.SqlMetadataService -> SqlServerMcp.Tools.MetadataBatchRequest
-SqlServerMcp.Sql.SqlMetadataService.FindObjectsQuery -> Microsoft.Data.SqlClient.SqlParameter
 SqlServerMcp.Sql.SqlMetadataService.ReadonlySession -> Microsoft.Data.SqlClient.SqlCommand
 SqlServerMcp.Sql.SqlMetadataService.ReadonlySession -> Microsoft.Data.SqlClient.SqlConnection
 SqlServerMcp.Sql.SqlMetadataService.ReadonlySession -> Microsoft.Data.SqlClient.SqlParameter

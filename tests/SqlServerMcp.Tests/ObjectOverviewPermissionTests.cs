@@ -1,7 +1,7 @@
 using System.Text.Json;
+using SqlServerMcp.Features.Catalog;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
-using SqlServerMcp.Tools;
 
 namespace SqlServerMcp.Tests;
 
@@ -19,7 +19,7 @@ public sealed class ObjectOverviewPermissionTests
     [Fact]
     public async Task DirectOutgoingReturnsOnlyCatalogRowsWithoutReportingATextScan()
     {
-        var reads = new SqlMetadataService.DependencyReads(Rows(null, "target"), null, null);
+        var reads = new DependencyService.DependencyReads(Rows(null, "target"), null, null);
         var result = JsonSerializer.SerializeToElement(await reads.CompleteAsync(Procedure), JsonResponse.Options);
         Assert.Equal("target", Assert.Single(result.GetProperty("outgoing").EnumerateArray()).GetString());
         Assert.False(result.GetProperty("textSearchIncluded").GetBoolean());
@@ -34,7 +34,7 @@ public sealed class ObjectOverviewPermissionTests
         string type, bool outgoing, bool suggestSource)
     {
         var failure = Denied(229);
-        var reads = new SqlMetadataService.DependencyReads(
+        var reads = new DependencyService.DependencyReads(
             outgoing ? Rows(failure, "") : null, outgoing ? null : Rows(failure, ""), null);
         var error = await Assert.ThrowsAsync<SqlMcpException>(() => reads.CompleteAsync(Procedure with { Type = type }));
         Assert.Equal(failure.ErrorCode, error.ErrorCode);
@@ -48,7 +48,7 @@ public sealed class ObjectOverviewPermissionTests
     public async Task OtherCatalogErrorsKeepTheirOriginalDiagnostics()
     {
         var failure = new SqlMcpException(ErrorCodes.SqlTimeout, "timeout");
-        var reads = new SqlMetadataService.DependencyReads(Rows(failure, ""), null, null);
+        var reads = new DependencyService.DependencyReads(Rows(failure, ""), null, null);
         Assert.Same(failure, await Assert.ThrowsAsync<SqlMcpException>(() => reads.CompleteAsync(Procedure)));
     }
 
@@ -57,14 +57,14 @@ public sealed class ObjectOverviewPermissionTests
         Exception? structure = null, bool includeDependencies = true, string type = "U",
         CancellationToken token = default)
     {
-        var result = await SqlMetadataService.BuildObjectOverviewAsync(
+        var result = await CatalogService.BuildObjectOverviewAsync(
             new(1, "dbo", "Sample", type, ObjectTypeMapper.ToTypeDescription(type), default, default, "description"),
             null,
             () => storage is null ? Task.FromResult<object?>(new { rowCount = 42 }) : Task.FromException<object?>(storage),
             () => structure is null
-                ? Task.FromResult(new SqlMetadataService.OverviewStructure(
+                ? Task.FromResult(new CatalogService.OverviewStructure(
                     ["id"], ["ix"], new { checkDefinition = "id > 0" }, ["fk"], ["tr"]))
-                : Task.FromException<SqlMetadataService.OverviewStructure>(structure),
+                : Task.FromException<CatalogService.OverviewStructure>(structure),
             includeDependencies ? () => new(
                 Rows(outgoing, "target"), Rows(incoming, "caller"), Rows(null, "matched-snippet")) : null,
             token);

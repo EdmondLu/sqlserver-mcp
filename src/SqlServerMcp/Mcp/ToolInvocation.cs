@@ -42,12 +42,21 @@ internal sealed class ToolInvocation(ToolPolicy policy, RuntimeCatalog.RequestLe
     internal CallToolResult OfflineResult(object body) =>
         JsonResponse.SuccessResult(policy.Name, body, target.Options, null, 0);
 
+    internal Task<CallToolResult> RunObjectAsync(string schema, string name,
+        Func<string, string, Task<object>> action, string? auditName = null) =>
+        RunAsync(() =>
+        {
+            var options = target.Options;
+            var (_, s, n) = options.ResolveQualifiedObject(options.Database, schema, name);
+            return action(s, n);
+        }, schema, name, auditName: auditName);
+
     internal async Task<CallToolResult> RunAsync<TResult>(Func<Task<TResult>> action,
         string? schema = null, string? objectName = null, string? sql = null,
-        Func<string?>? resolvedSql = null) where TResult : notnull
+        Func<string?>? resolvedSql = null, string? auditName = null) where TResult : notnull
     {
         var options = target.Options;
-        var log = logger.ForContext("tool_name", policy.Name);
+        var log = logger.ForContext("tool_name", auditName ?? policy.Name);
         if (policy.HasDatabase) log = log.ForContext("database", options.Database);
         if (objectName != null) log = log.ForContext("schema", schema).ForContext("object", objectName);
         if (options.Logging.LogSql && sql != null) log = log.ForContext("sql", SensitiveDataRedactor.Redact(sql));

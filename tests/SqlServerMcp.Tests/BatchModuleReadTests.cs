@@ -1,13 +1,14 @@
 using System.Text.Json;
+using SqlServerMcp.Features;
+using SqlServerMcp.Features.Batch;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
-using SqlServerMcp.Tools;
 
 namespace SqlServerMcp.Tests;
 
 public sealed class BatchModuleReadTests
 {
-    private readonly SqlMetadataService _api = SqlServerRouterTests.Router().Lookup("dev", "Test").Metadata;
+    private readonly MetadataBatchService _api = SqlServerRouterTests.Router().Lookup("dev", "Test").Metadata.Batch;
     private const string Op = "get_module_definition";
     private int _reads;
 
@@ -65,5 +66,32 @@ public sealed class BatchModuleReadTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             _api.BatchMetadataCoreAsync([first, first], new CancellationToken(true), Load));
         Assert.Equal(0, _reads);
+    }
+
+    [Fact]
+    public async Task LowCodePermissionFailureRejectsTheWholeBatchBeforeModuleReads()
+    {
+        var denied = await Assert.ThrowsAsync<SqlMcpException>(() => Batch(new(Op, Name: "P"),
+            new("verify_config_patch_file", FilePath: Path.Combine(Path.GetTempPath(), "unused.sql"))));
+        Assert.Equal(ErrorCodes.SqlGuardRejected, denied.ErrorCode);
+        Assert.Contains("requests[1]", denied.Message);
+        Assert.Equal(0, _reads);
+    }
+
+    [Fact]
+    public async Task ExecutionUsesThePreflightedRequestsAndPreservesOperationSpelling()
+    {
+        const string alias = " Get_Module_Definition ";
+        MetadataBatchRequest[] input = [new(Op, Name: "P"), new(alias, Name: "[Test].[dbo].[P]", Outline: true)];
+        var result = await _api.BatchMetadataCoreAsync(input, default, (schema, name, ct) =>
+        {
+            // A callback changing the caller's array must not replace an already authorized item.
+            input[1] = new(Op, Name: "Different");
+            return Load(schema, name, ct);
+        });
+        var items = JsonSerializer.SerializeToElement(result, JsonResponse.Options).GetProperty("items");
+        Assert.Equal(1, _reads);
+        Assert.Equal(alias, items[1].GetProperty("operation").GetString());
+        Assert.True(items[1].GetProperty("result").TryGetProperty("outline", out _));
     }
 }

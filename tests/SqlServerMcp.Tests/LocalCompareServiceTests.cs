@@ -1,5 +1,6 @@
 using System.Text;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Features;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
@@ -25,17 +26,18 @@ public sealed class LocalCompareServiceTests : IDisposable
     private sealed class OfflineReader : IWindowsCredentialReader
     {
         internal int Attempts { get; private set; }
+        internal SqlMcpException Failure { get; set; } = new(ErrorCodes.ObjectNotFound, "Synthetic missing target.");
 
         public WindowsCredential ReadGenericCredential(string target)
         {
             Attempts++;
-            throw new SqlMcpException(ErrorCodes.ObjectNotFound, "Synthetic missing target.");
+            throw Failure;
         }
     }
 
     private Task<object> CompareAsync(string kind, string? diffMode = null, string[]? fields = null,
         CancellationToken cancellationToken = default) =>
-        LocalCompareService.CompareFileAsync(_source, "dbo", "Audit", _path, kind,
+        LocalCompareService.CompareFileAsync(_source.LocalComparison, "dbo", "Audit", _path, kind,
             null, diffMode, null, null, true, true, 1, fields, cancellationToken);
 
     [Theory]
@@ -173,6 +175,49 @@ public sealed class LocalCompareServiceTests : IDisposable
         var hunk = Assert.Single(result.Diff.Hunks);
         Assert.Equal(2, Assert.Single(hunk.FileLines).LineNumber);
         Assert.Equal(2, Assert.Single(hunk.DatabaseLines).LineNumber);
+    }
+
+    private sealed class TableReader(Func<string, string, CancellationToken, Task<TableSchemaModel?>> read)
+        : ILocalComparisonSource
+    {
+        public string Database => "SampleDb";
+        public Task<SqlMetadataService.ModuleDefinitionInfo> ReadModuleAsync(
+            string schema, string name, CancellationToken token) => throw new InvalidOperationException();
+        public Task<TableSchemaModel?> TryReadTableAsync(string schema, string name, CancellationToken token) =>
+            read(schema, name, token);
+    }
+
+    [Theory]
+    [InlineData("int", "equivalent", 0)]
+    [InlineData("bigint", "definition_mismatch", 1)]
+    public async Task ReadsOnlyTheResolvedTableAndComparesTheOriginalFile(string type, string status, int count)
+    {
+        File.WriteAllText(_path, "CREATE TABLE [SampleDb].[dbo].[Audit] (id int NOT NULL);");
+        using var cancellation = new CancellationTokenSource();
+        var reads = 0;
+        var source = new TableReader((schema, name, token) =>
+        {
+            reads++;
+            Assert.Equal(("dbo", "Audit", cancellation.Token), (schema, name, token));
+            File.WriteAllText(_path, "CREATE TABLE dbo.Other (x int);");
+            return Task.FromResult<TableSchemaModel?>(new TableSchemaModel(schema, name,
+                [new TableColumnSpec(1, "id", type, false, false, false, null, null, null)], [], [], [], [], []));
+        });
+        var result = Assert.IsType<Dictionary<string, object?>>(await LocalCompareService.CompareFileAsync(
+            source, "dbo", "Audit", _path, "table", null, null, null, null, true, false, null, null, cancellation.Token));
+        Assert.Equal(1, reads);
+        Assert.Equal(status, result["status"]);
+        Assert.Equal(count, result["differenceCount"]);
+        Assert.Equal("int", Assert.Single(Assert.IsType<TableSchemaModel>(result["local"]).Columns).TypeSignature);
+    }
+
+    [Fact]
+    public async Task TableLookupDoesNotConvertPermissionFailureToMissingTable()
+    {
+        File.WriteAllText(_path, "CREATE TABLE dbo.Audit (id int);");
+        _reader.Failure = new SqlMcpException(ErrorCodes.SqlServerPermissionRequired, "permission denied");
+        Assert.Same(_reader.Failure, await Assert.ThrowsAsync<SqlMcpException>(() => CompareAsync("table")));
+        Assert.Equal(1, _reader.Attempts);
     }
 
     [Fact]

@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Features;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
@@ -11,6 +12,29 @@ namespace SqlServerMcp.Tests;
 
 public sealed class ModuleCompareServiceTests
 {
+    private sealed class Reader(IModuleComparisonSource target,
+        Func<IModuleComparisonSource, string, string, CancellationToken, Task<Module>> read) : IModuleComparisonSource
+    {
+        private IModuleComparisonSource Target { get; } = target;
+        public string ConnectionName => Target.ConnectionName;
+        public string Server => Target.Server;
+        public (string Database, string Schema, string Name) ResolveObject(string schema, string name) =>
+            Target.ResolveObject(schema, name);
+        public bool IsSameTarget(IModuleComparisonSource other) =>
+            other is Reader reader && Target.IsSameTarget(reader.Target);
+        public Task<Module> ReadModuleAsync(string schema, string name, CancellationToken token) =>
+            read(Target, schema, name, token);
+        public void EnsureResultBudget(object result) => Target.EnsureResultBudget(result);
+    }
+
+    internal static Task<object> CompareWithReaderAsync(IModuleComparisonSource left, IModuleComparisonSource right,
+        string schema, string name, string otherSchema, string otherName,
+        bool ignoreDeclaredName, string? diffMode, int? maxHunks, int? maxDiffLinesPerSide,
+        CancellationToken cancellationToken,
+        Func<IModuleComparisonSource, string, string, CancellationToken, Task<Module>> read) =>
+        ModuleCompareService.CompareAsync(new Reader(left, read), new Reader(right, read), schema, name,
+            otherSchema, otherName, ignoreDeclaredName, diffMode, maxHunks, maxDiffLinesPerSide, cancellationToken);
+
     private static Module Definition(string schema, string name, string text) =>
         new(schema, name, "procedure", "SQL_STORED_PROCEDURE", DateTime.UnixEpoch, DateTime.UnixEpoch, true, false, text);
 
@@ -33,7 +57,7 @@ public sealed class ModuleCompareServiceTests
         var left = registry.Lookup("dev", "Test");
         var right = registry.Lookup("dev", "History");
         var error = await Assert.ThrowsAsync<SqlMcpException>(() => ModuleCompareService.CompareAsync(
-            left, right, schema, name, otherSchema, otherName, true, mode, null, null, default));
+            left.ModuleComparison, right.ModuleComparison, schema, name, otherSchema, otherName, true, mode, null, null, default));
         Assert.Equal(ErrorCodes.ConfigInvalid, error.ErrorCode);
         Assert.StartsWith(message, error.Message);
         Assert.False(left.HasMetadata);
@@ -52,10 +76,10 @@ public sealed class ModuleCompareServiceTests
         string connection, string database, string schema, string name, int expectedReads)
     {
         var registry = SqlServerRouterTests.Router();
-        var left = registry.Lookup("dev", "Test");
-        var right = registry.Lookup(connection, database);
-        var reads = new List<(SqlBackend, string, string)>();
-        var result = await ModuleCompareService.CompareWithReaderAsync(left, right,
+        var left = registry.Lookup("dev", "Test").ModuleComparison;
+        var right = registry.Lookup(connection, database).ModuleComparison;
+        var reads = new List<(IModuleComparisonSource, string, string)>();
+        var result = await CompareWithReaderAsync(left, right,
             "dbo", "[test].[dbo].[ReviewA]", schema, name, true, null, null, null, default, (target, s, n, _) =>
             {
                 reads.Add((target, s, n));
@@ -71,17 +95,28 @@ public sealed class ModuleCompareServiceTests
     }
 
     [Fact]
+    public void SeparatesIdenticallyNamedTargetsFromDifferentSnapshotsWithoutMaterializingMetadata()
+    {
+        var first = SqlServerRouterTests.Router().Lookup("dev", "Test");
+        var next = SqlServerRouterTests.Router().Lookup("dev", "Test");
+        Assert.True(first.ModuleComparison.IsSameTarget(first.ModuleComparison));
+        Assert.False(first.ModuleComparison.IsSameTarget(next.ModuleComparison));
+        Assert.False(first.HasMetadata);
+        Assert.False(next.HasMetadata);
+    }
+
+    [Fact]
     public async Task WaitsForLeftAndDiffsOriginalLinesEvenWhenIgnoringTheDeclaration()
     {
         var registry = SqlServerRouterTests.Router();
-        var left = registry.Lookup("dev", "Test");
-        var right = registry.Lookup("live", "History");
+        var left = registry.Lookup("dev", "Test").ModuleComparison;
+        var right = registry.Lookup("live", "History").ModuleComparison;
         using var cancellation = new CancellationTokenSource();
         var first = new TaskCompletionSource<Module>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var calls = new List<(SqlBackend, string, string)>();
+        var calls = new List<(IModuleComparisonSource, string, string)>();
         const string source = "CREATE PROC [sales].[A.B]\nAS SELECT 1;";
         const string other = "CREATE PROC [sales].[Q]]R]\nAS SELECT 1;";
-        var comparison = ModuleCompareService.CompareWithReaderAsync(left, right,
+        var comparison = CompareWithReaderAsync(left, right,
             "dbo", "[Test].[sales].[A.B]", "[History].[sales]", "[Q]]R]", true, " FULL ", null, null,
             cancellation.Token, (target, schema, name, ct) =>
             {
@@ -111,7 +146,8 @@ public sealed class ModuleCompareServiceTests
     public async Task HonorsModeAndClampsHunkAndLineLimits(string? mode, int lineLimit, int lineCount, bool linesTruncated)
     {
         var target = SqlServerRouterTests.Router().Lookup("dev", "Test");
-        var result = await ModuleCompareService.CompareWithReaderAsync(target, target, "dbo", "A", "dbo", "B",
+        var result = await CompareWithReaderAsync(
+            target.ModuleComparison, target.ModuleComparison, "dbo", "A", "dbo", "B",
             false, mode, 0, lineLimit, default, (_, schema, name, _) => Task.FromResult(Definition(schema, name,
                 $"CREATE PROC dbo.{name} AS\nSELECT 1;\nSELECT '{name}';")));
         var diff = JsonSerializer.SerializeToElement(result, JsonResponse.Options).GetProperty("diff");
@@ -131,8 +167,8 @@ public sealed class ModuleCompareServiceTests
         var failure = SqlMetadataService.BuildModuleDefinitionUnavailableException("dbo", "P", false, false);
         using var cancellation = new CancellationTokenSource();
         var reads = 0;
-        Task<object> Compare(CancellationToken token) => ModuleCompareService.CompareWithReaderAsync(
-            target, target, "dbo", "P", "dbo", "Q", false, null, null, null, token, (_, _, _, ct) =>
+        Task<object> Compare(CancellationToken token) => CompareWithReaderAsync(
+            target.ModuleComparison, target.ModuleComparison, "dbo", "P", "dbo", "Q", false, null, null, null, token, (_, _, _, ct) =>
             {
                 reads++;
                 if (ct.CanBeCanceled) cancellation.Cancel();
@@ -151,8 +187,8 @@ public sealed class ModuleCompareServiceTests
     {
         var target = SqlServerRouterTests.Router().Lookup("dev", "Test");
         var oversized = new string('x', 5 * 1024 * 1024 + 1);
-        var error = await Assert.ThrowsAsync<SqlMcpException>(() => ModuleCompareService.CompareWithReaderAsync(
-            target, target, "dbo", "P", "dbo", "Q", true, null, null, null, default,
+        var error = await Assert.ThrowsAsync<SqlMcpException>(() => CompareWithReaderAsync(
+            target.ModuleComparison, target.ModuleComparison, "dbo", "P", "dbo", "Q", true, null, null, null, default,
             (_, schema, name, _) => Task.FromResult(Definition(schema, name, name == "P" ? "SELECT 1" : oversized))));
         Assert.Equal(ErrorCodes.ResultTooLarge, error.ErrorCode);
         Assert.Equal("Module definition exceeds the comparison size limit.", error.Message);
@@ -164,7 +200,8 @@ public sealed class ModuleCompareServiceTests
         var target = SqlServerRouterTests.Router().Lookup("dev", "Test");
         target.Options.Limits.MaxResultMb = 1;
         var padding = new string('x', 270_000);
-        Task<object> Compare() => ModuleCompareService.CompareWithReaderAsync(target, target, "dbo", "P", "dbo", "Q",
+        Task<object> Compare() => CompareWithReaderAsync(
+            target.ModuleComparison, target.ModuleComparison, "dbo", "P", "dbo", "Q",
             false, null, null, null, default, (_, schema, name, _) =>
                 Task.FromResult(Definition(schema, name, $"CREATE PROC dbo.{name} AS SELECT 1; --{padding}")));
         target.Options.Response.Format = ResponseOptions.ContentJson;

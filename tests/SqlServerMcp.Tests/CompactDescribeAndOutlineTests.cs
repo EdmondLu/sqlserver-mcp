@@ -4,6 +4,8 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Features;
+using SqlServerMcp.Features.Catalog;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 
@@ -226,8 +228,9 @@ public sealed class CompactDescribeAndOutlineTests
     public void FindObjects_BindsDatesAndGeneratesValidReadOnlySql(
         string? keyword, string since, string? sort, string expected, SqlDbType dateType)
     {
-        var query = SqlMetadataService.BuildFindObjectsQuery(keyword, ["trigger"], since, sort);
-        Assert.Equal(expected, query.SortBy);
+        var filter = CatalogService.BuildFindObjectsFilter(keyword, ["trigger"], since, sort);
+        var query = SqlMetadataService.BuildFindObjectsQuery(filter);
+        Assert.Equal(expected, filter.SortBy);
         Assert.Equal(dateType, query.Parameters.Single(p => p.ParameterName == "@modifiedSince").SqlDbType);
         Assert.Equal("TR", query.Parameters.Single(p => p.ParameterName == "@type0").Value);
         Assert.Equal("trigger", ObjectTypeMapper.ToPublicType("TR"));
@@ -255,7 +258,7 @@ public sealed class CompactDescribeAndOutlineTests
     [InlineData("x", null, "order by name")]
     public void FindObjects_InvalidInputsFailBeforeQuerying(string? keyword, string? since, string? sort)
     {
-        var error = Assert.Throws<SqlMcpException>(() => SqlMetadataService.BuildFindObjectsQuery(keyword, null, since, sort));
+        var error = Assert.Throws<SqlMcpException>(() => CatalogService.BuildFindObjectsFilter(keyword, null, since, sort));
         Assert.Equal(ErrorCodes.ConfigInvalid, error.ErrorCode);
         if (string.IsNullOrWhiteSpace(keyword) && string.IsNullOrWhiteSpace(since))
         {
@@ -269,13 +272,13 @@ public sealed class CompactDescribeAndOutlineTests
         var options = new SqlServerMcpOptions { Database = "SampleDb", Server = "localhost", CredentialTarget = "stub" };
         var factory = new SqlConnectionFactory(options, new MissingCredentialReader());
         var service = new SqlMetadataService(options, factory, new ReadonlySqlGuard(options));
-        var query = SqlMetadataService.BuildFindObjectsQuery("order", ["trigger", "table"], "2026-12-21", "name");
+        var query = CatalogService.BuildFindObjectsFilter("order", ["trigger", "table"], "2026-12-21", "name");
         var trigger = new SqlMetadataService.ObjectMatchRow(1, "dbo", "OrderAudit", "TR", "SQL_TRIGGER",
             null, "Orders", new DateTime(2026, 1, 1), new DateTime(2026, 12, 21), null,
             true, false, false, false, false);
         var table = trigger with { ObjectId = 2, ObjectType = "U", ObjectName = "Orders", ParentObject = null };
         var page = JsonSerializer.SerializeToElement(
-            service.BuildFindObjectsPage([trigger, table], query, 1, null, 0), JsonResponse.Options);
+            service.Catalog.BuildFindObjectsPage([trigger, table], query, 1, null, 0), JsonResponse.Options);
         var item = Assert.Single(page.GetProperty("items").EnumerateArray());
         Assert.Equal("trigger", item.GetProperty("type").GetString());
         Assert.Equal("Orders", item.GetProperty("parentObject").GetString());
@@ -287,16 +290,16 @@ public sealed class CompactDescribeAndOutlineTests
         var cursor = next.GetProperty("cursor").GetString();
         Assert.False(string.IsNullOrEmpty(cursor));
         var invalid = await Assert.ThrowsAsync<SqlMcpException>(() =>
-            service.FindObjectsAsync(query.Keyword, query.ObjectTypes, 1, cursor, modifiedSince: query.ModifiedSince, sortBy: "modify_date"));
+            service.Catalog.FindObjectsAsync(query.Keyword, query.ObjectTypes, 1, cursor, modifiedSince: query.ModifiedSince, sortBy: "modify_date"));
         Assert.Equal(ErrorCodes.ConfigInvalid, invalid.ErrorCode);
         Assert.Contains("cursor", invalid.Message);
 
         var accepted = await Assert.ThrowsAsync<SqlMcpException>(() =>
-            service.FindObjectsAsync(query.Keyword, query.ObjectTypes, 1, cursor, modifiedSince: query.ModifiedSince, sortBy: query.SortBy));
+            service.Catalog.FindObjectsAsync(query.Keyword, query.ObjectTypes, 1, cursor, modifiedSince: query.ModifiedSince, sortBy: query.SortBy));
         Assert.Equal(ErrorCodes.CredentialNotFound, accepted.ErrorCode);
 
         var wide = Enumerable.Repeat(table, 20_001).ToArray();
-        var capped = JsonSerializer.SerializeToElement(service.BuildFindObjectsPage(wide, query, 2, cursor, 1), JsonResponse.Options);
+        var capped = JsonSerializer.SerializeToElement(service.Catalog.BuildFindObjectsPage(wide, query, 2, cursor, 1), JsonResponse.Options);
         Assert.True(capped.GetProperty("scanTruncated").GetBoolean());
         Assert.Equal(1, capped.GetProperty("count").GetInt32());
         Assert.NotEqual(cursor, capped.GetProperty("nextCursor").GetString());
@@ -311,13 +314,14 @@ public sealed class CompactDescribeAndOutlineTests
     [Fact]
     public void FindObjects_CursorFingerprintBindsEveryFilterAndEffectiveSort()
     {
-        var query = SqlMetadataService.BuildFindObjectsQuery("item's", ["table"], "2026-12-21", null);
+        var filter = CatalogService.BuildFindObjectsFilter("item's", ["table"], "2026-12-21", null);
+        var query = SqlMetadataService.BuildFindObjectsQuery(filter);
         Assert.DoesNotContain("item's", query.Sql);
         Assert.Equal("%item's%", query.Parameters.Single(p => p.ParameterName == "@term0").Value);
-        Assert.Equal(query.Fingerprint, SqlMetadataService.BuildFindObjectsQuery("item's", ["TABLE"], "2026-12-21", "relevance").Fingerprint);
-        Assert.NotEqual(query.Fingerprint, SqlMetadataService.BuildFindObjectsQuery("item", ["table"], "2026-12-21", null).Fingerprint);
-        Assert.NotEqual(query.Fingerprint, SqlMetadataService.BuildFindObjectsQuery("item's", ["trigger"], "2026-12-21", null).Fingerprint);
-        Assert.NotEqual(query.Fingerprint, SqlMetadataService.BuildFindObjectsQuery("item's", ["table"], null, null).Fingerprint);
-        Assert.NotEqual(query.Fingerprint, SqlMetadataService.BuildFindObjectsQuery("item's", ["table"], "2026-12-21", "name").Fingerprint);
+        Assert.Equal(filter.Fingerprint, CatalogService.BuildFindObjectsFilter("item's", ["TABLE"], "2026-12-21", "relevance").Fingerprint);
+        Assert.NotEqual(filter.Fingerprint, CatalogService.BuildFindObjectsFilter("item", ["table"], "2026-12-21", null).Fingerprint);
+        Assert.NotEqual(filter.Fingerprint, CatalogService.BuildFindObjectsFilter("item's", ["trigger"], "2026-12-21", null).Fingerprint);
+        Assert.NotEqual(filter.Fingerprint, CatalogService.BuildFindObjectsFilter("item's", ["table"], null, null).Fingerprint);
+        Assert.NotEqual(filter.Fingerprint, CatalogService.BuildFindObjectsFilter("item's", ["table"], "2026-12-21", "name").Fingerprint);
     }
 }

@@ -6,7 +6,11 @@ using Serilog;
 using Serilog.Core;
 using Serilog.Events;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Features;
+using SqlServerMcp.Features.Catalog;
+using SqlServerMcp.Features.Batch;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Mcp;
 using SqlServerMcp.Sql;
 using SqlServerMcp.Tools;
 
@@ -63,14 +67,16 @@ public sealed class ToolContractFixTests : IDisposable
     [InlineData("Both", "get_dependencies")]
     public async Task DirectionSelectsCatalogOrModuleAnalysis(string direction, string tool)
     {
-        await V4Tools.GetDependencies(_service, "Sample", direction: direction, database: "SampleDb");
+        await new BoundTool(_backend, _logger).InvokeAsync("get_dependencies", ctx =>
+            CatalogTools.GetDependencies(ctx, "Sample", direction: direction));
         Assert.Equal(tool, ((ScalarValue)Assert.Single(_events.Items).Properties["tool_name"]).Value);
     }
 
     [Fact]
     public async Task OutgoingDepthKeepsGraphTraversal()
     {
-        await V4Tools.GetDependencies(_service, "Sample", direction: "OUTGOING", maxDepth: 2, database: "SampleDb");
+        await new BoundTool(_backend, _logger).InvokeAsync("get_dependencies", ctx =>
+            CatalogTools.GetDependencies(ctx, "Sample", direction: "OUTGOING", maxDepth: 2));
         Assert.Equal("get_dependency_graph", ((ScalarValue)Assert.Single(_events.Items).Properties["tool_name"]).Value);
         Assert.Equal(1, _reader.Reads);
     }
@@ -122,7 +128,7 @@ public sealed class ToolContractFixTests : IDisposable
         ];
         foreach (var last in invalid)
         {
-            var ex = await Assert.ThrowsAsync<SqlMcpException>(() => _backend.Metadata.BatchMetadataAsync(
+            var ex = await Assert.ThrowsAsync<SqlMcpException>(() => _backend.Metadata.Batch.BatchMetadataAsync(
                 [new("describe_table", Name: "SampleDb.dbo.T"), last], default));
             Assert.Contains("requests[1]", ex.Message);
             Assert.Equal(0, _reader.Reads);
@@ -132,7 +138,7 @@ public sealed class ToolContractFixTests : IDisposable
     [Fact]
     public async Task ValidBatchPreservesColumnAliasAndSameDatabaseQualifiers()
     {
-        var result = await _backend.Metadata.BatchMetadataAsync([
+        var result = await _backend.Metadata.Batch.BatchMetadataAsync([
             new("find_column", Name: "ItemId"),
             new("get_indexes", Name: "[SampleDb].[dbo].[Item]"),
             new("describe_table", Schema: "SampleDb.dbo", Name: "Item", Mode: "full", IncludeTriggers: true),
@@ -192,10 +198,10 @@ public sealed class ToolContractFixTests : IDisposable
     [Fact]
     public void PaginationPreservesTarget()
     {
-        var query = SqlMetadataService.BuildFindObjectsQuery("Item", null, null, null);
+        var query = CatalogService.BuildFindObjectsFilter("Item", null, null, null);
         var first = new SqlMetadataService.ObjectMatchRow(1, "dbo", "ItemA", "U", "USER_TABLE",
             null, null, default, default, null, true, false, false, false, false);
-        var page = _backend.Metadata.BuildFindObjectsPage([first, first with { ObjectId = 2, ObjectName = "ItemB" }], query, 1, null, 0);
+        var page = _backend.Metadata.Catalog.BuildFindObjectsPage([first, first with { ObjectId = 2, ObjectName = "ItemB" }], query, 1, null, 0);
         var next = JsonSerializer.SerializeToElement(page, JsonResponse.Options).GetProperty("nextRequest");
         Assert.Equal("lab", next.GetProperty("connection").GetString());
         Assert.Equal("SampleDb", next.GetProperty("database").GetString());

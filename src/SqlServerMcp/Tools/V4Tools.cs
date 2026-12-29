@@ -15,12 +15,7 @@ namespace SqlServerMcp.Tools;
 /// <summary>One stable tool catalog. Only parameter binding and authorization vary per request.</summary>
 internal static class V4Tools
 {
-    private static readonly string[] Existing =
-    [
-        "DescribeTable", "GetObjectOverview", "ProfileColumn", "SearchSqlModules", "FindUsage",
-        "VerifyDeploymentSet",
-        "BatchMetadata"
-    ];
+    private static readonly string[] Existing = ["VerifyDeploymentSet"];
     private static readonly string[] LowCode = ["SearchConfigText", "VerifyConfigPatchFile"];
 
     internal static string Instructions(ConnectionRegistry registry)
@@ -41,7 +36,7 @@ internal static class V4Tools
         var groups = registry.Config.ToolGroups;
         var names = registry.Names;
         var registered = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var definition in DatabaseTools.Definitions.Concat(QueryTools.Definitions).Concat(DiagnosticTools.Definitions))
+        foreach (var definition in DatabaseTools.Definitions.Concat(CatalogTools.Definitions).Concat(QueryTools.Definitions).Concat(DiagnosticTools.Definitions))
         {
             if (!groups.Contains(definition.Policy.Group)) continue;
             Claim(definition.Policy.Name);
@@ -76,58 +71,6 @@ internal static class V4Tools
         {
             if (!registered.Add(name)) throw new InvalidOperationException($"Duplicate tool binding: {name}");
         }
-    }
-
-    [McpServerTool(ReadOnly = true), Description("Locate SQL objects. Choose keyword/modifiedSince, column to find tables with that field, or resolve for one name and alternatives.")]
-    public static Task<CallToolResult> FindObjects(SqlServerToolService service,
-        string? keyword = null, string? modifiedSince = null, string? column = null, string? resolve = null,
-        string? schema = null, bool exact = true,
-        [Description("Filter by table, view, procedure, function or trigger. Omit for all.")] string[]? objectTypes = null, int? limit = null,
-        string? cursor = null, string? sortBy = null, string? database = null, CancellationToken cancellationToken = default)
-    {
-        if ((column is not null ? 1 : 0) + (resolve is not null ? 1 : 0) +
-            (keyword is not null || modifiedSince is not null ? 1 : 0) != 1)
-            throw V4Config.Invalid("Choose one of keyword/modifiedSince, column, or resolve.");
-        if (column is not null)
-            return SqlServerMcpTools.FindColumn(service, column, exact, limit, cursor, database, cancellationToken);
-        if (resolve is not null)
-            return SqlServerMcpTools.ResolveObject(service, resolve, schema, objectTypes, limit, database, cancellationToken);
-        return SqlServerMcpTools.FindObjects(service, keyword, objectTypes, limit, cursor, database,
-            cancellationToken, modifiedSince, sortBy);
-    }
-
-    [McpServerTool(ReadOnly = true), Description("Read SQL logic for a known procedure, view, trigger or function. Use keywords for merged excerpts or startLine/endLine for a range. outline=true locates static references by line. Combine separate selections in batch_metadata.")]
-    public static Task<CallToolResult> GetModuleDefinition(SqlServerToolService service, string name, string schema = "dbo",
-        string? keyword = null, string[]? keywords = null, int? startLine = null, int? endLine = null,
-        int? contextLines = null, int? beforeLines = null, int? afterLines = null, int? maxMatches = null,
-        int? occurrence = null, bool collapseOverlaps = true, bool includeLineNumbers = false,
-        [Description("Return structure only. Omit keywords and line ranges.")] bool outline = false,
-        [Description("Run temp table analysis only, ignoring all definition filters.")] bool analyzeTempTables = false,
-        string? database = null, CancellationToken cancellationToken = default)
-        => analyzeTempTables
-            ? SqlServerMcpTools.AnalyzeModuleTempTables(service, name, schema, database, cancellationToken)
-            : SqlServerMcpTools.GetModuleDefinition(service, name, schema, keyword, keywords, startLine, endLine, contextLines,
-                beforeLines, afterLines, maxMatches, occurrence, collapseOverlaps, includeLineNumbers, database, cancellationToken, outline);
-
-    [McpServerTool(ReadOnly = true), Description("Trace SQL dependencies of a known object. Use batch_metadata for multiple direct catalog lookups (both or outgoing). For callers, callees or a graph with maxDepth, use this tool.")]
-    public static Task<CallToolResult> GetDependencies(SqlServerToolService service, string name,
-        string schema = "dbo", string direction = "both", int? maxDepth = null, int? limit = null,
-        [Description("With both and no maxDepth, also scan incoming text references.")] bool includeTextMatches = false,
-        string[]? objectTypes = null, string? database = null, CancellationToken cancellationToken = default)
-    {
-        var mode = direction?.Trim().ToLowerInvariant();
-        if (mode == "incoming") mode = "callers";
-        if (mode is not ("outgoing" or "both" or "callers" or "callees"))
-            throw V4Config.Invalid("direction must be incoming, outgoing, both, callers or callees.");
-        if (maxDepth is not null)
-            return SqlServerMcpTools.GetDependencyGraph(service, name, schema, mode == "outgoing" ? "callees" : mode,
-                maxDepth.Value, limit, database, cancellationToken);
-        return mode switch
-        {
-            "callers" => SqlServerMcpTools.GetCallers(service, name, schema, objectTypes, limit, database, cancellationToken),
-            "callees" => SqlServerMcpTools.GetCallees(service, name, schema, limit, database, cancellationToken),
-            _ => service.GetDependenciesAsync(schema, name, mode, cancellationToken, database, includeTextMatches)
-        };
     }
 
     [McpServerTool(ReadOnly = true), Description("Check T-SQL without executing it. Supply script or filePath. detailLevel: summary (default) or full. For deployment checks use filePath + targetCheck=true.")]

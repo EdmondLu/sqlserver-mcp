@@ -7,7 +7,7 @@ namespace SqlServerMcp.Features.Validation;
 internal static class LocalCompareService
 {
     internal static async Task<object> CompareFileAsync(
-        SqlMetadataService source, string schema, string name, string filePath, string kind,
+        ILocalComparisonSource source, string schema, string name, string filePath, string kind,
         int? contextLines, string? diffMode, int? maxHunks, int? maxDiffLinesPerSide,
         bool includeDetails, bool includeDescriptions, int? maxTotalTokens, string[]? fields,
         CancellationToken cancellationToken)
@@ -15,25 +15,26 @@ internal static class LocalCompareService
         if (kind == "module")
         {
             var options = SqlMetadataService.BuildDiffOutputOptions(contextLines, diffMode, maxHunks, maxDiffLinesPerSide);
-            return await CompareModuleAsync(source.ComparisonDatabase, schema, name, filePath, options,
-                source.GetModuleDefinitionCoreAsync, cancellationToken);
+            return await CompareModuleAsync(source.Database, schema, name, filePath, options,
+                source.ReadModuleAsync, cancellationToken);
         }
 
         if (kind != "table")
             throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Use kind=module or kind=table with filePath.");
 
-        var (file, script) = await ReadCheckedFileAsync(source.ComparisonDatabase, schema, name, filePath, kind, cancellationToken);
+        var (file, script) = await ReadCheckedFileAsync(source.Database, schema, name, filePath, kind, cancellationToken);
         var analysis = TableScriptAnalyzer.Analyze(script, schema, name, (target, database) =>
         {
             if (target.ServerIdentifier is not null || (!string.IsNullOrEmpty(database)
-                && !source.ComparisonDatabase.Equals(database, StringComparison.OrdinalIgnoreCase)))
+                && !source.Database.Equals(database, StringComparison.OrdinalIgnoreCase)))
                 throw new SqlMcpException(ErrorCodes.ConfigInvalid, "target_conflict: Table operation uses another catalog.",
-                    $"Expected '{source.ComparisonDatabase}.{schema}.{name}'. Check the statement at line {target.StartLine}.",
+                    $"Expected '{source.Database}.{schema}.{name}'. Check the statement at line {target.StartLine}.",
                     "Check USE and explicit database qualifiers in the local file.");
         });
         cancellationToken.ThrowIfCancellationRequested();
-        return await source.CompareTableScriptAsync(schema, name, file, analysis, includeDetails, includeDescriptions,
-            maxTotalTokens, fields, cancellationToken);
+        var actual = analysis.Table is null ? null : await source.TryReadTableAsync(schema, name, cancellationToken);
+        return SqlMetadataService.BuildTableComparisonResult(schema, name, file, analysis, actual,
+            includeDetails, includeDescriptions, maxTotalTokens, fields);
     }
 
     internal static async Task<SqlMetadataService.ModuleFileComparisonResult> CompareModuleAsync(

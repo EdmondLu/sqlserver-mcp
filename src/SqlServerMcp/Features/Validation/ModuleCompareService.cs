@@ -1,5 +1,4 @@
 using Microsoft.SqlServer.TransactSql.ScriptDom;
-using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
@@ -10,38 +9,29 @@ namespace SqlServerMcp.Features.Validation;
 internal static class ModuleCompareService
 {
     // Both targets are authorized by the caller under the same request lease.
-    internal static Task<object> CompareAsync(SqlBackend left, SqlBackend right,
+    internal static async Task<object> CompareAsync(IModuleComparisonSource left, IModuleComparisonSource right,
         string schema, string name, string otherSchema, string otherName,
         bool ignoreDeclaredName, string? diffMode, int? maxHunks, int? maxDiffLinesPerSide,
         CancellationToken cancellationToken)
-        => CompareWithReaderAsync(left, right, schema, name, otherSchema, otherName, ignoreDeclaredName,
-            diffMode, maxHunks, maxDiffLinesPerSide, cancellationToken,
-            static (target, s, n, ct) => target.Metadata.GetModuleDefinitionCoreAsync(s, n, ct));
-
-    internal static async Task<object> CompareWithReaderAsync(SqlBackend left, SqlBackend right,
-        string schema, string name, string otherSchema, string otherName,
-        bool ignoreDeclaredName, string? diffMode, int? maxHunks, int? maxDiffLinesPerSide,
-        CancellationToken cancellationToken,
-        Func<SqlBackend, string, string, CancellationToken, Task<ModuleDefinitionInfo>> readModule)
     {
         // Qualifiers must agree with each bound catalog. Finish both preflights before the first read.
-        var leftObject = left.Options.ResolveQualifiedObject(left.Options.Database, schema, name);
-        var rightObject = right.Options.ResolveQualifiedObject(right.Options.Database, otherSchema, otherName);
+        var leftObject = left.ResolveObject(schema, name);
+        var rightObject = right.ResolveObject(otherSchema, otherName);
         MetadataIdentifier.Validate(leftObject.Schema, nameof(schema));
         MetadataIdentifier.Validate(leftObject.Name, nameof(name));
         MetadataIdentifier.Validate(rightObject.Schema, nameof(otherSchema));
         MetadataIdentifier.Validate(rightObject.Name, nameof(otherName));
         var diffOptions = SqlMetadataService.BuildDiffOutputOptions(3, diffMode, maxHunks, maxDiffLinesPerSide);
 
-        var leftModule = await readModule(left, leftObject.Schema, leftObject.Name, cancellationToken);
+        var leftModule = await left.ReadModuleAsync(leftObject.Schema, leftObject.Name, cancellationToken);
         // Preserve compare_modules' case-insensitive reuse, distinct from batch metadata reads.
-        var reuse = ReferenceEquals(left, right)
+        var reuse = left.IsSameTarget(right)
             && leftObject.Database.Equals(rightObject.Database, StringComparison.OrdinalIgnoreCase)
             && leftObject.Schema.Equals(rightObject.Schema, StringComparison.OrdinalIgnoreCase)
             && leftObject.Name.Equals(rightObject.Name, StringComparison.OrdinalIgnoreCase);
         var rightModule = reuse
             ? leftModule
-            : await readModule(right, rightObject.Schema, rightObject.Name, cancellationToken);
+            : await right.ReadModuleAsync(rightObject.Schema, rightObject.Name, cancellationToken);
 
         if (leftModule.Definition.Length > SqlMetadataService.MaxCompareFileBytes / 2
             || rightModule.Definition.Length > SqlMetadataService.MaxCompareFileBytes / 2)
@@ -54,8 +44,8 @@ internal static class ModuleCompareService
         var diff = SqlMetadataService.BuildLineDiff(leftModule.Definition, rightModule.Definition, diffOptions);
         var result = new
         {
-            left = Describe(left.Options, leftObject.Database, leftModule),
-            right = Describe(right.Options, rightObject.Database, rightModule),
+            left = Describe(left, leftObject.Database, leftModule),
+            right = Describe(right, rightObject.Database, rightModule),
             comparison = match,
             diff = new
             {
@@ -80,14 +70,14 @@ internal static class ModuleCompareService
             },
             note = "Source comparison only; no temporary files or target execution. Definitions are read sequentially, not as an atomic snapshot. Token matches do not prove runtime equivalence or deployment history. Diff lines always refer to original definitions, including declared names."
         };
-        left.Metadata.EnsureQueryResultBudget(result);
+        left.EnsureResultBudget(result);
         return result;
     }
 
-    private static object Describe(SqlServerMcpOptions options, string database, ModuleDefinitionInfo module) => new
+    private static object Describe(IModuleComparisonSource source, string database, ModuleDefinitionInfo module) => new
     {
-        connection = options.ConnectionName,
-        server = options.Server,
+        connection = source.ConnectionName,
+        server = source.Server,
         database,
         module.Schema,
         module.Name,

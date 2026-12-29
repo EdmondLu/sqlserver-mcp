@@ -1,6 +1,4 @@
-using System.Collections;
 using System.IO.Compression;
-using System.Reflection;
 using System.Text.Json;
 using ModelContextProtocol.Protocol;
 using SqlServerMcp.Configuration;
@@ -33,7 +31,9 @@ public sealed partial class V4IntegrationTests
             "replace_report_payload_fragment", "test_connection",
             "health_check", "inspect_report_payload", "compare_report_payloads", "generate_guarded_report_patch",
             "get_query_store_summary", "get_query_store_plan", "run_readonly_query", "run_readonly_batch",
-            "describe_query_result", "explain_query_plan", "read_lob"
+            "describe_query_result", "explain_query_plan", "read_lob",
+            "find_objects", "describe_table", "get_object_overview", "profile_column", "get_module_definition",
+            "search_sql_modules", "find_usage", "get_dependencies", "batch_metadata"
         ];
         Assert.Equal(expected.Order(StringComparer.Ordinal), migrated.Order(StringComparer.Ordinal));
         Assert.Throws<SqlMcpException>(() => ToolPolicy.For("unregistered"));
@@ -68,17 +68,22 @@ public sealed partial class V4IntegrationTests
 
     private async Task CheckInvalidationAsync(bool migrated, bool dryRun)
     {
-        // Seed only the private cache. The injected terminal never runs a SQL command.
-        static IDictionary Prime(ConnectionRegistry registry, string name)
+        // Keep versions stable so even an expired snapshot reuses the original definition
+        // unless the cleanup path really invalidated this target.
+        static async Task<string> Read(SqlMetadataService metadata, string definition)
         {
-            var source = registry.Lookup(name, "Test").Metadata;
-            var field = typeof(SqlMetadataService).GetField("_moduleCatalogSnapshots",
-                BindingFlags.Instance | BindingFlags.NonPublic)!;
-            var cache = (IDictionary)field.GetValue(source)!;
-            var snapshot = field.FieldType.GetGenericArguments()[1];
-            cache.Add("Test", Activator.CreateInstance(snapshot, DateTimeOffset.UtcNow,
-                Array.Empty<SqlMetadataService.UsageModuleSource>(), new Dictionary<int, DateTime>()));
-            return cache;
+            var modules = await metadata.MetadataCache.GetModulesAsync("Test",
+                _ => Task.FromResult<SqlMetadataService.UsageModuleSource[]>(
+                    [new("dbo", "Probe", "procedure", "SQL_STORED_PROCEDURE", definition, DateTime.UnixEpoch, 1)]),
+                _ => Task.FromResult(new Dictionary<int, DateTime> { [1] = DateTime.UnixEpoch }), default);
+            return Assert.Single(modules).Definition;
+        }
+
+        static async Task<SqlMetadataService> Prime(ConnectionRegistry registry, string name)
+        {
+            var metadata = registry.Lookup(name, "Test").Metadata;
+            Assert.Equal("before", await Read(metadata, "before"));
+            return metadata;
         }
 
         const string operation = "deploy_tsql_script";
@@ -88,24 +93,25 @@ public sealed partial class V4IntegrationTests
             _tools[operation] = new ToolDefinition(ToolPolicy.For(operation), Stub).Create(_runtime.Current.Names);
         }
         var prior = _runtime.Current;
-        var caches = new List<IDictionary> { Prime(prior, "dev"), Prime(prior, "mirror") };
-        var unaffected = Prime(prior, "live");
+        var targets = new List<SqlMetadataService> { await Prime(prior, "dev"), await Prime(prior, "mirror") };
+        var unaffected = await Prime(prior, "live");
         var result = await Invoke(operation, new { connection = "dev", database = "Test", dryRun },
-            terminal: (_, _) =>
+            terminal: async (_, _) =>
             {
                 var state = _management.GetState();
                 state.Config.Limits.DefaultLimit++;
                 _management.SaveConfig(state.Config, state.Revision);
                 using var next = _runtime.Acquire();
-                caches.Add(Prime(next.Registry, "dev"));
-                caches.Add(Prime(next.Registry, "mirror"));
+                targets.Add(await Prime(next.Registry, "dev"));
+                targets.Add(await Prime(next.Registry, "mirror"));
                 throw new SqlMcpException(ErrorCodes.UnknownError, "Simulated failure after the target was bound.");
             });
         Assert.True(result.IsError);
         Assert.NotSame(prior, _runtime.Current);
-        Assert.Equal(4, caches.Count);
-        Assert.All(caches, cache => Assert.Equal(dryRun ? 1 : 0, cache.Count));
-        Assert.Single(unaffected);
+        Assert.Equal(4, targets.Count);
+        foreach (var target in targets)
+            Assert.Equal(dryRun ? "before" : "after", await Read(target, "after"));
+        Assert.Equal("before", await Read(unaffected, "after"));
         Assert.Equal(0, _reader.Count);
     }
 

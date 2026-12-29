@@ -1,3 +1,4 @@
+using SqlServerMcp.Runtime;
 using System.Collections.Concurrent;
 using System.Data;
 using System.Data.Common;
@@ -36,7 +37,6 @@ public sealed partial class SqlMetadataService
     internal const double UnscopedColumnCandidateThreshold = 0.45;
     private const int MaxReferencedObjectsForErrorSuggestions = 16;
     private const int MaxInvalidColumnsForErrorSuggestions = 10;
-    private static readonly TimeSpan ModuleCatalogFreshness = TimeSpan.FromSeconds(10);
     private static readonly Regex Sql207InvalidColumnRegex = new(
         @"(?:Invalid column name\s+'(?<value>[^']+)'|列名\s*'(?<value>[^']+)'\s*无效)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
@@ -66,12 +66,6 @@ public sealed partial class SqlMetadataService
         "SELECT", "SET", "TABLE", "THEN", "THROW", "TOP", "TRAN", "TRANSACTION", "TRIGGER", "TRUNCATE", "TRY",
         "UNION", "UPDATE", "VALUES", "VIEW", "WHEN", "WHERE", "WITH"
     };
-    private static readonly string[] ModuleSearchNextActions =
-    [
-        "Use get_module_definition with keywords or startLine/endLine and includeLineNumbers=true.",
-        "Compare an exact local SQL file with compare_local_to_db and an absolute filePath.",
-        "To find candidates, supply an absolute root and project-specific excludePatterns. Check the paths before comparing."
-    ];
     private static readonly string[] ModuleDefinitionNextActions =
     [
         "Use compare_local_to_db with an absolute filePath to compare definitions. Use root separately to list module candidates."
@@ -104,10 +98,7 @@ public sealed partial class SqlMetadataService
     private readonly SqlConnectionFactory _connectionFactory;
     private readonly ReadonlySqlGuard _sqlGuard;
     private readonly DdlDeploymentSqlGuard _deploymentGuard;
-    private readonly SemaphoreSlim _moduleCatalogRefreshLock = new(1, 1);
-    private readonly SemaphoreSlim _dependencyEdgeRefreshLock = new(1, 1);
-    private readonly ConcurrentDictionary<string, ModuleCatalogSnapshot> _moduleCatalogSnapshots = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, DependencyEdgeSnapshot> _dependencyEdgeSnapshots = new(StringComparer.OrdinalIgnoreCase);
+    internal TargetMetadataCache<UsageModuleSource, DependencyEdge> MetadataCache { get; } = new();
 
     public SqlMetadataService(
         SqlServerMcpOptions options,
@@ -121,75 +112,33 @@ public sealed partial class SqlMetadataService
         _deploymentGuard = deploymentGuard ?? new DdlDeploymentSqlGuard(options);
     }
 
-    internal void ClearMetadataCaches()
+    internal SqlServerMcpOptions Options => _options;
+    internal string CurrentDatabase => _connectionFactory.CurrentDatabase;
+
+    internal void ClearMetadataCaches() => MetadataCache.Clear();
+
+    internal void ClearDatabaseMetadataCaches(string database) => MetadataCache.Clear(database);
+
+    internal const int FindObjectsScanLimit = 20_000;
+
+    internal sealed record FindObjectsFilter(
+        string? Keyword, string[]? ObjectTypes, string[] ObjectTypeCodes, string? ModifiedSince,
+        DateTimeOffset? Since, string SortBy, string Fingerprint);
+
+    internal static (string Sql, List<SqlParameter> Parameters) BuildFindObjectsQuery(FindObjectsFilter filter)
     {
-        _moduleCatalogSnapshots.Clear();
-        _dependencyEdgeSnapshots.Clear();
-    }
-
-    internal void ClearDatabaseMetadataCaches(string database)
-    {
-        if (string.IsNullOrWhiteSpace(database))
-        {
-            return;
-        }
-
-        _moduleCatalogSnapshots.TryRemove(database, out _);
-        _dependencyEdgeSnapshots.TryRemove(database, out _);
-    }
-
-    private const int FindObjectsScanLimit = 20_000;
-
-    internal sealed record FindObjectsQuery(
-        string Sql, List<SqlParameter> Parameters, string? Keyword, string[]? ObjectTypes,
-        string? ModifiedSince, string SortBy, string Fingerprint);
-
-    internal static FindObjectsQuery BuildFindObjectsQuery(
-        string? keyword, string[]? objectTypes, string? modifiedSince, string? sortBy)
-    {
-        keyword = string.IsNullOrWhiteSpace(keyword) ? null : keyword.Trim();
-        modifiedSince = string.IsNullOrWhiteSpace(modifiedSince) ? null : modifiedSince.Trim();
-        if (keyword is null && modifiedSince is null)
-        {
-            throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Either 'keyword' or 'modifiedSince' is required.");
-        }
-
-        sortBy = sortBy?.Trim().ToLowerInvariant() switch
-        {
-            null or "relevance" => keyword is null ? "modify_date" : "relevance",
-            "modify_date" => "modify_date",
-            "name" => "name",
-            _ => throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Invalid sortBy.", sortBy,
-                "Use relevance, modify_date, or name.")
-        };
-        var orderBy = sortBy switch
+        var orderBy = filter.SortBy switch
         {
             "modify_date" => "modify_date DESC, schema_name, object_name",
             "name" => "schema_name, object_name",
             _ => "matched_object_name DESC, matched_schema_name DESC, matched_description DESC, object_name, schema_name"
         };
 
-        var objectTypeCodes = ObjectTypeMapper.MapObjectTypes(objectTypes);
-        var fingerprint = ComputeSha256Hex(JsonSerializer.Serialize(new
-        {
-            tool = "find_objects",
-            keyword,
-            objectTypeCodes,
-            modifiedSince,
-            sortBy
-        }));
         var parameters = new List<SqlParameter>();
-        var typePredicates = BuildInPredicate("O.type", "type", objectTypeCodes, parameters);
+        var typePredicates = BuildInPredicate("O.type", "type", filter.ObjectTypeCodes, parameters);
         var dateFilter = string.Empty;
-        if (modifiedSince is not null)
+        if (filter.ModifiedSince is { } modifiedSince && filter.Since is { } since)
         {
-            string[] formats = ["yyyy-MM-dd", "yyyy-MM-dd'T'HH:mmK", "yyyy-MM-dd'T'HH:mm:ssK", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFK"];
-            if (!DateTimeOffset.TryParseExact(modifiedSince, formats, CultureInfo.InvariantCulture,
-                    DateTimeStyles.AssumeUniversal, out var since))
-            {
-                throw new SqlMcpException(ErrorCodes.ConfigInvalid, "modifiedSince must be an ISO 8601 date or timestamp.");
-            }
-
             // sys.objects stores server-local time. Only convert inputs that specify an offset.
             if (modifiedSince.EndsWith('Z') || modifiedSince.AsSpan(10).ContainsAny('+', '-'))
             {
@@ -203,7 +152,7 @@ public sealed partial class SqlMetadataService
             }
         }
 
-        var terms = SplitKeyword(keyword ?? string.Empty);
+        var terms = SplitKeyword(filter.Keyword ?? string.Empty);
         for (var i = 0; i < terms.Count; i++)
         {
             parameters.Add(new($"@term{i}", SqlDbType.NVarChar, 4000) { Value = $"%{terms[i]}%" });
@@ -250,25 +199,17 @@ public sealed partial class SqlMetadataService
                    WHERE object_rank > @offset AND object_rank <= @lastRank
                    ORDER BY object_rank, column_id;
                    """;
-        return new(sql, parameters, keyword, objectTypes, modifiedSince, sortBy, fingerprint);
+        return (sql, parameters);
     }
 
-    public async Task<object> FindObjectsAsync(
-        string? keyword = null,
-        string[]? objectTypes = null,
-        int? limit = null,
-        string? cursor = null,
-        CancellationToken cancellationToken = default,
-        string? modifiedSince = null,
-        string? sortBy = null)
+    internal Task<List<ObjectMatchRow>> ReadObjectMatchesAsync(
+        FindObjectsFilter filter, int offset, int effectiveLimit, CancellationToken cancellationToken)
     {
-        var query = BuildFindObjectsQuery(keyword, objectTypes, modifiedSince, sortBy);
-        var effectiveLimit = _options.Limits.ClampRows(limit);
-        var offset = DecodeCursor(cursor, query.Fingerprint);
+        var query = BuildFindObjectsQuery(filter);
         query.Parameters.Add(new("@offset", SqlDbType.Int) { Value = offset });
         query.Parameters.Add(new("@lastRank", SqlDbType.BigInt) { Value = (long)offset + effectiveLimit + 1 });
 
-        var rows = await QueryAsync(query.Sql, query.Parameters, reader => new ObjectMatchRow(
+        return QueryAsync(query.Sql, query.Parameters, reader => new ObjectMatchRow(
             reader.GetInt32("object_id"),
             reader.GetString("schema_name"),
             reader.GetString("object_name"),
@@ -285,87 +226,12 @@ public sealed partial class SqlMetadataService
             reader.GetBooleanFromInt("matched_column_name"),
             reader.GetBooleanFromInt("matched_column_description")),
             cancellationToken);
-
-        return BuildFindObjectsPage(rows, query, effectiveLimit, cursor, offset);
     }
 
-    internal object BuildFindObjectsPage(
-        IReadOnlyList<ObjectMatchRow> rows, FindObjectsQuery query, int effectiveLimit, string? cursor, int offset)
-    {
-        var scanTruncated = rows.Count > FindObjectsScanLimit;
-        var groupedItems = rows.Take(FindObjectsScanLimit)
-            .GroupBy(row => row.ObjectId)
-            .Select(group =>
-            {
-                var first = group.First();
-                var matchedBy = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
-                var matchedColumns = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
-
-                foreach (var row in group)
-                {
-                    if (row.MatchedObjectName) matchedBy.Add("object_name");
-                    if (row.MatchedSchemaName) matchedBy.Add("schema_name");
-                    if (row.MatchedDescription) matchedBy.Add("description");
-                    if (row.MatchedColumnName) matchedBy.Add("column_name");
-                    if (row.MatchedColumnDescription) matchedBy.Add("column_description");
-                    if ((row.MatchedColumnName || row.MatchedColumnDescription) && !string.IsNullOrWhiteSpace(row.ColumnName))
-                    {
-                        matchedColumns.Add(row.ColumnName);
-                    }
-                }
-
-                return new
-                {
-                    schema = first.SchemaName,
-                    name = first.ObjectName,
-                    type = ObjectTypeMapper.ToPublicType(first.ObjectType),
-                    typeDesc = first.ObjectTypeDesc,
-                    description = first.Description,
-                    parentObject = first.ParentObject,
-                    createDate = first.CreateDate,
-                    modifyDate = first.ModifyDate,
-                    matchedBy = matchedBy.ToArray(),
-                    matchedColumns = matchedColumns.ToArray()
-                };
-            })
-            .ToArray();
-
-        // Defer a potentially incomplete group, except when one very wide object fills the entire scan.
-        var completeGroups = scanTruncated ? Math.Max(1, groupedItems.Length - 1) : groupedItems.Length;
-        var items = groupedItems.Take(Math.Min(effectiveLimit, completeGroups)).ToArray();
-        var nextOffset = offset + items.Length;
-        var hasMore = scanTruncated || items.Length < groupedItems.Length;
-        var nextCursor = hasMore ? EncodeCursor(nextOffset, query.Fingerprint) : null;
-
-        var hint = scanTruncated && groupedItems.Length == 1
-            ? "Column matches exceeded the scan limit. Narrow keyword or use nextRequest.cursor for subsequent objects."
-            : hasMore ? "Use nextRequest.cursor for the next page, or narrow keyword/objectTypes." : null;
-
-        return new
-        {
-            items,
-            count = items.Length,
-            limit = effectiveLimit,
-            cursor,
-            nextCursor,
-            hasMore,
-            scanTruncated,
-            truncated = hasMore,
-            resultInfo = BuildResultInfo(items.Length, effectiveLimit, hasMore, hint, hasMore ? "page" : null),
-            nextRequest = hasMore
-                ? new { connection = _options.ConnectionName, database = _connectionFactory.CurrentDatabase,
-                    query.Keyword, query.ObjectTypes, query.ModifiedSince, query.SortBy, limit = effectiveLimit, cursor = nextCursor }
-                : null,
-            hint
-        };
-    }
-
-    public async Task<object> ResolveObjectAsync(
-        string name,
-        string? schema,
-        string[]? objectTypes,
-        int? limit,
-        CancellationToken cancellationToken)
+    // Shared with SQL error 208 suggestions, which only need the ranked names.
+    internal async Task<(string Schema, string Name, ObjectResolutionCandidate[] Candidates, int Scanned, bool Truncated)>
+        ReadObjectCandidatesAsync(
+            string name, string? schema, string[]? objectTypes, int? limit, CancellationToken cancellationToken)
     {
         var (resolvedDatabase, requestedSchema, requestedName) = _options.ResolveQualifiedObject(
             null,
@@ -433,28 +299,7 @@ public sealed partial class SqlMetadataService
             .ThenBy(candidate => candidate.Name, StringComparer.OrdinalIgnoreCase)
             .Take(effectiveLimit)
             .ToArray();
-        var exact = candidates.FirstOrDefault(candidate =>
-            candidate.Name.Equals(requestedName, StringComparison.OrdinalIgnoreCase)
-            && candidate.Schema.Equals(requestedSchema, StringComparison.OrdinalIgnoreCase));
-
-        return new
-        {
-            input = new
-            {
-                original = name,
-                schema = requestedSchema,
-                name = requestedName
-            },
-            exists = exact is not null,
-            resolved = exact,
-            candidates,
-            candidateCount = candidates.Length,
-            scannedObjectCount = rows.Count,
-            scanTruncated = rows.Count >= scanLimit,
-            hint = exact is null
-                ? "Use a high-ranked candidate, then inspect it with get_object_overview or describe_table."
-                : null
-        };
+        return (requestedSchema, requestedName, candidates, rows.Count, rows.Count >= scanLimit);
     }
 
     public async Task<IReadOnlyList<string>> GetSqlErrorSuggestionsAsync(
@@ -473,11 +318,8 @@ public sealed partial class SqlMetadataService
                 return [];
             }
 
-            var resolved = await ResolveObjectAsync(quotedReference.Groups["value"].Value, null, null, 5, cancellationToken);
-            var element = JsonSerializer.SerializeToElement(resolved, JsonResponse.Options);
-            return element.GetProperty("candidates")
-                .EnumerateArray()
-                .Select(candidate => $"{candidate.GetProperty("schema").GetString()}.{candidate.GetProperty("name").GetString()}")
+            var resolved = await ReadObjectCandidatesAsync(quotedReference.Groups["value"].Value, null, null, 5, cancellationToken);
+            return resolved.Candidates.Select(candidate => $"{candidate.Schema}.{candidate.Name}")
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToArray();
         }
@@ -1361,194 +1203,67 @@ public sealed partial class SqlMetadataService
         }
     }
 
-    public async Task<object> DescribeTableAsync(
-        string schema,
-        string name,
-        string? mode,
-        string[]? selectedColumns,
-        bool? includeIndexes,
-        bool? includeConstraints,
-        bool? includeForeignKeys,
-        bool? includeDefaults,
-        bool? includeDescriptions,
-        CancellationToken cancellationToken,
-        string? columnPattern = null,
-        bool? includeTriggers = null)
-    {
-        var preset = BuildDescribeTablePreset(mode);
-        var effectiveIncludeIndexes = includeIndexes ?? preset.IncludeIndexes;
-        var effectiveIncludeConstraints = includeConstraints ?? preset.IncludeConstraints;
-        var effectiveIncludeForeignKeys = includeForeignKeys ?? preset.IncludeForeignKeys;
-        var effectiveIncludeDefaults = includeDefaults ?? preset.IncludeDefaults;
-        var effectiveIncludeDescriptions = includeDescriptions ?? preset.IncludeDescriptions;
-        var effectiveIncludeTriggers = includeTriggers ?? preset.IncludeTriggers;
-        var resolution = await GetStructureObjectAsync(schema, name, cancellationToken);
-        var dbObject = resolution.Object;
-        var rows = await LoadColumnsAsync(dbObject.ObjectId, cancellationToken);
-        var (columns, columnSelection) = FormatDescribeColumns(
-            rows, preset.Mode == "compact", effectiveIncludeDefaults, effectiveIncludeDescriptions,
-            selectedColumns, columnPattern);
+    // Kept private for the legacy batch dispatcher until its table item uses the feature service.
+    internal sealed record TableStructure(
+        StructureObjectResolution Resolution, IReadOnlyList<ColumnInfo> Rows,
+        Func<Task<object[]>> ReadIndexes, Func<Task<object>> ReadConstraints,
+        Func<Task<object[]>> ReadForeignKeys, Func<Task<object[]>> ReadTriggers);
 
+    internal async Task<TableStructure> ReadTableStructureAsync(
+        string schema, string name, CancellationToken cancellationToken)
+    {
+        var resolution = await GetStructureObjectAsync(schema, name, cancellationToken);
+        var id = resolution.Object.ObjectId;
+        var rows = await LoadColumnsAsync(id, cancellationToken);
+        return new TableStructure(resolution, rows,
+            () => GetIndexesCoreAsync(id, cancellationToken),
+            () => GetConstraintsCoreAsync(id, cancellationToken),
+            () => GetForeignKeysCoreAsync(id, cancellationToken),
+            () => GetTriggersCoreAsync(id, cancellationToken));
+    }
+
+    internal static object BuildTableDescription(TableStructure structure, DescribeTablePreset preset,
+        object[] columns, DescribeColumnSelection? columnSelection, object[]? indexes, object? constraints,
+        object[]? foreignKeys, object[]? triggers)
+    {
+        var dbObject = structure.Resolution.Object;
         return new
         {
             schema = dbObject.Schema,
             name = dbObject.Name,
             type = ObjectTypeMapper.ToPublicType(dbObject.Type),
             typeDesc = dbObject.TypeDesc,
-            description = effectiveIncludeDescriptions ? dbObject.Description : null,
-            resolution = BuildResolutionInfo(resolution),
+            description = preset.IncludeDescriptions ? dbObject.Description : null,
+            resolution = BuildResolutionInfo(structure.Resolution),
             mode = preset.Mode,
             includes = new
             {
-                indexes = effectiveIncludeIndexes,
-                constraints = effectiveIncludeConstraints,
-                foreignKeys = effectiveIncludeForeignKeys,
-                defaults = effectiveIncludeDefaults,
-                descriptions = effectiveIncludeDescriptions,
-                triggers = effectiveIncludeTriggers
+                indexes = preset.IncludeIndexes,
+                constraints = preset.IncludeConstraints,
+                foreignKeys = preset.IncludeForeignKeys,
+                defaults = preset.IncludeDefaults,
+                descriptions = preset.IncludeDescriptions,
+                triggers = preset.IncludeTriggers
             },
             columnCount = columns.Length,
-            totalColumnCount = columnSelection is null ? (int?)null : rows.Count,
+            totalColumnCount = columnSelection is null ? (int?)null : structure.Rows.Count,
             columnSelection,
             columns,
-            indexes = effectiveIncludeIndexes ? await GetIndexesCoreAsync(dbObject.ObjectId, cancellationToken) : null,
-            constraints = effectiveIncludeConstraints ? await GetConstraintsCoreAsync(dbObject.ObjectId, cancellationToken) : null,
-            foreignKeys = effectiveIncludeForeignKeys ? await GetForeignKeysCoreAsync(dbObject.ObjectId, cancellationToken) : null,
-            triggers = effectiveIncludeTriggers ? await GetTriggersCoreAsync(dbObject.ObjectId, cancellationToken) : null
+            indexes,
+            constraints,
+            foreignKeys,
+            triggers
         };
     }
 
-    public Task<object> GetObjectOverviewAsync(
-        string schema,
-        string name,
-        bool includeColumns,
-        bool includeIndexes,
-        bool includeDependencies,
-        CancellationToken cancellationToken)
-        => GetObjectOverviewCoreAsync(schema, name, includeColumns, includeIndexes, includeDependencies,
-            includeTextMatches: true, cancellationToken);
+    internal sealed record ColumnMatchRow(
+        string Schema, string ObjectName, string ObjectType, string ObjectTypeDesc,
+        string ColumnName, string DataType, short MaxLength, byte Precision, byte Scale,
+        bool Nullable, int Ordinal, string? Description);
 
-    private async Task<object> GetObjectOverviewCoreAsync(
-        string schema,
-        string name,
-        bool includeColumns,
-        bool includeIndexes,
-        bool includeDependencies,
-        bool includeTextMatches,
-        CancellationToken cancellationToken)
+    internal Task<List<ColumnMatchRow>> ReadColumnMatchesAsync(
+        string column, bool exact, int offset, int queryLimit, CancellationToken cancellationToken)
     {
-        var structureResolution = MapStructureObjectName(name) is not null
-            ? await GetStructureObjectAsync(schema, name, cancellationToken)
-            : null;
-        var dbObject = structureResolution?.Object
-            ?? await GetObjectAsync(
-                schema,
-                name,
-                ["U", "V", "P", "PC", "FN", "IF", "TF", "FS", "FT", "TR"],
-                cancellationToken);
-
-        var id = dbObject.ObjectId;
-        return await BuildObjectOverviewAsync(
-            dbObject, structureResolution is null ? null : BuildResolutionInfo(structureResolution),
-            () => GetStorageSummaryAsync(id, cancellationToken),
-            async () => new OverviewStructure(
-                includeColumns ? await GetColumnsAsync(id, cancellationToken) : null,
-                includeIndexes ? await GetIndexesCoreAsync(id, cancellationToken) : null,
-                await GetConstraintsCoreAsync(id, cancellationToken),
-                await GetForeignKeysCoreAsync(id, cancellationToken),
-                await GetTriggersCoreAsync(id, cancellationToken)),
-            includeDependencies ? () => StartDependencyReads(dbObject, "both", includeTextMatches, cancellationToken) : null,
-            cancellationToken);
-    }
-
-    internal sealed record OverviewStructure(
-        object[]? Columns, object[]? Indexes, object Constraints, object[] ForeignKeys, object[] Triggers);
-
-    internal static async Task<object> BuildObjectOverviewAsync(
-        DbObjectInfo dbObject, object? resolution,
-        Func<Task<object?>> readStorage,
-        Func<Task<OverviewStructure>> readStructure,
-        Func<DependencyReads>? readDependencies,
-        CancellationToken cancellationToken)
-    {
-        var unavailableSections = new List<object>();
-        var isTableOrView = dbObject.Type is "U" or "V";
-        var storage = isTableOrView ? readStorage() : null;
-        if (storage is not null && !await IsAvailableAsync("storage", [storage]))
-            storage = null;
-
-        var structure = isTableOrView ? await readStructure() : null;
-        var dependencies = readDependencies?.Invoke();
-        if (dependencies is not null && !await IsAvailableAsync("dependencies", dependencies.Tasks))
-            dependencies = null;
-
-        cancellationToken.ThrowIfCancellationRequested();
-
-        return new
-        {
-            schema = dbObject.Schema,
-            name = dbObject.Name,
-            type = ObjectTypeMapper.ToPublicType(dbObject.Type),
-            typeDesc = dbObject.TypeDesc,
-            description = dbObject.Description,
-            createDate = dbObject.CreateDate,
-            modifyDate = dbObject.ModifyDate,
-            resolution,
-            storage = storage?.Result,
-            columns = structure?.Columns,
-            indexes = structure?.Indexes,
-            constraints = structure?.Constraints,
-            foreignKeys = structure?.ForeignKeys,
-            triggers = structure?.Triggers,
-            dependencies = dependencies?.ToResult(dbObject),
-            incomplete = unavailableSections.Count != 0,
-            unavailableSections
-        };
-
-        async Task<bool> IsAvailableAsync(string section, IEnumerable<Task> reads)
-        {
-            // Handle denials before WhenAll so they cannot mask a sibling failure or cancellation.
-            var errors = await Task.WhenAll(reads.Select(async read =>
-            {
-                try
-                {
-                    await read;
-                    return (int?)null;
-                }
-                catch (SqlMcpException ex) when (ex.ErrorCode == ErrorCodes.SqlServerPermissionRequired
-                    && ex.SqlErrorNumber is 229 or 262 or 297 or 300)
-                {
-                    return ex.SqlErrorNumber;
-                }
-            }));
-            cancellationToken.ThrowIfCancellationRequested();
-            if (errors.FirstOrDefault(e => e.HasValue) is not int sqlErrorNumber)
-                return true;
-
-            unavailableSections.Add(new { section, errorCode = ErrorCodes.SqlServerPermissionRequired, sqlErrorNumber });
-            return false;
-        }
-    }
-
-    private static string FindColumnFingerprint(string column, bool exact) =>
-        ComputeSha256Hex($"find_column\n{column}\n{exact}");
-
-    public async Task<object> FindColumnAsync(
-        string column,
-        bool exact,
-        int? limit,
-        string? cursor,
-        CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(column))
-        {
-            throw new SqlMcpException(ErrorCodes.ColumnNotFound, "column is required.");
-        }
-
-        var effectiveLimit = _options.Limits.ClampRows(limit);
-        var fingerprint = FindColumnFingerprint(column, exact);
-        var offset = DecodeCursor(cursor, fingerprint);
-        var queryLimit = effectiveLimit + 1;
         var sql = $"""
                    SELECT
                        schema_name=S.name,
@@ -1579,82 +1294,32 @@ public sealed partial class SqlMetadataService
                    """;
 
         var parameterValue = exact ? column : $"%{column}%";
-        var rows = await QueryAsync(
+        return QueryAsync(
             sql,
             [
                 new("@limit", SqlDbType.Int) { Value = queryLimit },
                 new("@offset", SqlDbType.Int) { Value = offset },
                 new("@column", SqlDbType.NVarChar, 256) { Value = parameterValue }
             ],
-            reader => new
-            {
-                schema = reader.GetString("schema_name"),
-                objectName = reader.GetString("object_name"),
-                objectType = ObjectTypeMapper.ToPublicType(reader.GetString("object_type")),
-                objectTypeDesc = reader.GetString("object_type_desc"),
-                columnName = reader.GetString("column_name"),
-                dataType = reader.GetString("data_type"),
-                maxLengthBytes = NormalizeMaxLengthBytes(reader.GetInt16("max_length")),
-                maxLengthCharacters = NormalizeMaxLengthCharacters(reader.GetInt16("max_length"), reader.GetString("data_type")),
-                precision = reader.GetByte("precision"),
-                scale = reader.GetByte("scale"),
-                nullable = reader.GetBoolean("is_nullable"),
-                ordinal = reader.GetInt32("column_id"),
-                description = reader.GetNullableString("description")
-            },
+            reader => new ColumnMatchRow(
+                reader.GetString("schema_name"),
+                reader.GetString("object_name"),
+                reader.GetString("object_type"),
+                reader.GetString("object_type_desc"),
+                reader.GetString("column_name"),
+                reader.GetString("data_type"),
+                reader.GetInt16("max_length"),
+                reader.GetByte("precision"),
+                reader.GetByte("scale"),
+                reader.GetBoolean("is_nullable"),
+                reader.GetInt32("column_id"),
+                reader.GetNullableString("description")),
             cancellationToken);
-
-        var items = rows.Take(effectiveLimit).ToArray();
-        var hasMore = rows.Count > effectiveLimit;
-        var nextCursor = hasMore ? EncodeCursor(offset + items.Length, fingerprint) : null;
-        var hint = hasMore
-            ? "Use nextRequest.cursor for the next page, or narrow the column search."
-            : null;
-
-        return new
-        {
-            items,
-            count = items.Length,
-            limit = effectiveLimit,
-            cursor,
-            nextCursor,
-            hasMore,
-            truncated = hasMore,
-            resultInfo = BuildResultInfo(items.Length, effectiveLimit, hasMore, hint, hasMore ? "page" : null),
-            nextRequest = hasMore
-                ? new { connection = _options.ConnectionName, database = _connectionFactory.CurrentDatabase,
-                    column, exact, limit = effectiveLimit, cursor = nextCursor }
-                : null,
-            hint
-        };
     }
 
-    public async Task<object> ProfileColumnAsync(
-        string schema,
-        string name,
-        string column,
-        string? expectedFormat,
-        int sampleLimit,
-        CancellationToken cancellationToken)
+    internal async Task<ProfileColumnMetadata?> ReadProfileColumnMetadataAsync(
+        int objectId, string column, CancellationToken cancellationToken)
     {
-        if (!IsSafeIdentifier(column))
-        {
-            throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Invalid column identifier.", column);
-        }
-
-        var normalizedFormat = string.IsNullOrWhiteSpace(expectedFormat)
-            ? null
-            : expectedFormat.Trim().ToLowerInvariant();
-        if (normalizedFormat is not (null or "json" or "numeric" or "csv"))
-        {
-            throw new SqlMcpException(
-                ErrorCodes.ConfigInvalid,
-                "expectedFormat must be json, numeric, or csv.");
-        }
-
-        var effectiveSampleLimit = Math.Clamp(sampleLimit, 0, 20);
-        var resolution = await GetStructureObjectAsync(schema, name, cancellationToken);
-        var dbObject = resolution.Object;
         const string metadataSql = """
                                    SELECT TOP 1
                                        data_type=T.name,
@@ -1669,7 +1334,7 @@ public sealed partial class SqlMetadataService
         var metadataRows = await QueryAsync(
             metadataSql,
             [
-                new("@objectId", SqlDbType.Int) { Value = dbObject.ObjectId },
+                new("@objectId", SqlDbType.Int) { Value = objectId },
                 new("@column", SqlDbType.NVarChar, 128) { Value = column }
             ],
             reader => new ProfileColumnMetadata(
@@ -1679,15 +1344,23 @@ public sealed partial class SqlMetadataService
                 reader.GetByte("scale"),
                 reader.GetBoolean("is_nullable")),
             cancellationToken);
-        var metadata = metadataRows.SingleOrDefault()
-            ?? throw new SqlMcpException(
-                ErrorCodes.ColumnNotFound,
-                $"Column '{dbObject.Schema}.{dbObject.Name}.{column}' was not found.");
+        return metadataRows.SingleOrDefault();
+    }
 
+    private static (string QualifiedObject, string QuotedColumn, string TextExpression) ColumnProfileExpressions(
+        DbObjectInfo dbObject, string column)
+    {
         var qualifiedObject = $"{QuoteIdentifier(dbObject.Schema)}.{QuoteIdentifier(dbObject.Name)}";
         var quotedColumn = QuoteIdentifier(column);
         var textExpression = $"CONVERT(NVARCHAR(MAX), {quotedColumn})";
-        var declaredMaxCharacters = NormalizeMaxLengthCharacters(metadata.MaxLength, metadata.DataType);
+        return (qualifiedObject, quotedColumn, textExpression);
+    }
+
+    internal async Task<object> ReadColumnStatisticsAsync(
+        DbObjectInfo dbObject, string column, int? declaredMaxCharacters, string? normalizedFormat,
+        CancellationToken cancellationToken)
+    {
+        var (qualifiedObject, quotedColumn, textExpression) = ColumnProfileExpressions(dbObject, column);
         var atLimitExpression = declaredMaxCharacters is > 0
             ? $"CASE WHEN LEN({textExpression}) >= @declaredMaxCharacters THEN 1 ELSE 0 END"
             : "0";
@@ -1713,7 +1386,7 @@ public sealed partial class SqlMetadataService
         var aggregateParameters = declaredMaxCharacters is > 0
             ? new[] { new SqlParameter("@declaredMaxCharacters", SqlDbType.Int) { Value = declaredMaxCharacters.Value } }
             : [];
-        var aggregate = (await QueryAsync(
+        return (await QueryAsync(
             aggregateSql,
             aggregateParameters,
             reader => new
@@ -1728,6 +1401,12 @@ public sealed partial class SqlMetadataService
                 invalidFormatCount = GetNullableInt64(reader, "invalid_format_count") ?? 0
             },
             cancellationToken)).Single();
+    }
+
+    internal Task<List<object>> ReadColumnLengthsAsync(
+        DbObjectInfo dbObject, string column, CancellationToken cancellationToken)
+    {
+        var (qualifiedObject, quotedColumn, textExpression) = ColumnProfileExpressions(dbObject, column);
         var distributionSql = $"""
                               SELECT TOP (100)
                                   value_length=LEN({textExpression}),
@@ -1737,7 +1416,7 @@ public sealed partial class SqlMetadataService
                               GROUP BY LEN({textExpression})
                               ORDER BY value_length;
                               """;
-        var distribution = await QueryAsync(
+        return QueryAsync<object>(
             distributionSql,
             [],
             reader => new
@@ -1746,6 +1425,12 @@ public sealed partial class SqlMetadataService
                 count = GetNullableInt64(reader, "value_count") ?? 0
             },
             cancellationToken);
+    }
+
+    internal Task<List<object>> ReadColumnSamplesAsync(
+        DbObjectInfo dbObject, string column, int effectiveSampleLimit, CancellationToken cancellationToken)
+    {
+        var (qualifiedObject, quotedColumn, textExpression) = ColumnProfileExpressions(dbObject, column);
         var sampleSql = $"""
                         SELECT TOP (@sampleLimit)
                             sample_value=LEFT({textExpression}, @maxTextLength),
@@ -1754,43 +1439,18 @@ public sealed partial class SqlMetadataService
                         WHERE {quotedColumn} IS NOT NULL
                         ORDER BY LEN({textExpression}) DESC, LEFT({textExpression}, @maxTextLength);
                         """;
-        var samples = effectiveSampleLimit == 0
-            ? []
-            : await QueryAsync(
-                sampleSql,
-                [
-                    new("@sampleLimit", SqlDbType.Int) { Value = effectiveSampleLimit },
-                    new("@maxTextLength", SqlDbType.Int) { Value = _options.Limits.MaxTextLength }
-                ],
-                reader => new
-                {
-                    value = reader.GetNullableString("sample_value"),
-                    length = reader.GetNullableInt32("value_length")
-                },
-                cancellationToken);
-
-        return new
-        {
-            schema = dbObject.Schema,
-            name = dbObject.Name,
-            column,
-            resolution = BuildResolutionInfo(resolution),
-            dataType = metadata.DataType,
-            maxLengthBytes = NormalizeMaxLengthBytes(metadata.MaxLength),
-            maxLengthCharacters = declaredMaxCharacters,
-            metadata.Precision,
-            metadata.Scale,
-            nullable = metadata.Nullable,
-            statistics = aggregate,
-            lengthDistribution = distribution,
-            lengthDistributionTruncated = distribution.Count >= 100,
-            expectedFormat = normalizedFormat,
-            formatCheck = normalizedFormat == "csv"
-                ? "csv_unbalanced_quotes"
-                : normalizedFormat,
-            samples,
-            sampleLimit = effectiveSampleLimit
-        };
+        return QueryAsync<object>(
+            sampleSql,
+            [
+                new("@sampleLimit", SqlDbType.Int) { Value = effectiveSampleLimit },
+                new("@maxTextLength", SqlDbType.Int) { Value = _options.Limits.MaxTextLength }
+            ],
+            reader => new
+            {
+                value = reader.GetNullableString("sample_value"),
+                length = reader.GetNullableInt32("value_length")
+            },
+            cancellationToken);
     }
 
     public async Task<object> GetIndexesAsync(string schema, string name, CancellationToken cancellationToken)
@@ -1832,26 +1492,13 @@ public sealed partial class SqlMetadataService
         };
     }
 
-    public async Task<object> SearchSqlModulesAsync(
-        string keyword,
-        string[]? objectTypes,
-        int? limit,
-        string? cursor,
-        CancellationToken cancellationToken)
+    internal Task<List<T>> ReadModuleMatchesAsync<T>(
+        IReadOnlyList<string> terms, string[] objectTypeCodes, int offset, int queryLimit,
+        Func<UsageModuleSource, T> project, CancellationToken cancellationToken)
     {
-        var terms = SplitKeyword(keyword);
-        if (terms.Count == 0)
-        {
-            throw new SqlMcpException(ErrorCodes.ConfigInvalid, "keyword is required.");
-        }
-
-        var objectTypeCodes = ObjectTypeMapper.MapModuleTypes(objectTypes);
-        var effectiveLimit = _options.Limits.ClampRows(limit);
-        var fingerprint = ComputeSha256Hex($"search_sql_modules\n{keyword}\n{string.Join(",", objectTypeCodes)}");
-        var offset = DecodeCursor(cursor, fingerprint);
         var parameters = new List<SqlParameter>
         {
-            new("@limit", SqlDbType.Int) { Value = effectiveLimit + 1 },
+            new("@limit", SqlDbType.Int) { Value = queryLimit },
             new("@offset", SqlDbType.Int) { Value = offset }
         };
 
@@ -1882,52 +1529,20 @@ public sealed partial class SqlMetadataService
                    OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY;
                    """;
 
-        var rows = await QueryAsync(
+        return QueryAsync(
             sql,
             parameters,
-            reader =>
-            {
-                var definition = reader.GetNullableString("definition") ?? string.Empty;
-                return new
-                {
-                    schema = reader.GetString("schema_name"),
-                    name = reader.GetString("object_name"),
-                    type = ObjectTypeMapper.ToPublicType(reader.GetString("object_type")),
-                    typeDesc = reader.GetString("object_type_desc"),
-                    matchedSnippet = BuildSnippet(definition, terms[0]),
-                    modifyDate = reader.GetDateTime("modify_date")
-                };
-            },
+            reader => project(new UsageModuleSource(
+                reader.GetString("schema_name"),
+                reader.GetString("object_name"),
+                ObjectTypeMapper.ToPublicType(reader.GetString("object_type")),
+                reader.GetString("object_type_desc"),
+                reader.GetNullableString("definition") ?? string.Empty,
+                reader.GetDateTime("modify_date"))),
             cancellationToken);
-
-        var items = rows.Take(effectiveLimit).ToArray();
-        var hasMore = rows.Count > effectiveLimit;
-        var nextCursor = hasMore ? EncodeCursor(offset + items.Length, fingerprint) : null;
-
-        var hint = hasMore
-            ? "Use nextRequest.cursor, objectTypes, or get_module_definition keyword slices."
-            : null;
-
-        return new
-        {
-            items,
-            count = items.Length,
-            limit = effectiveLimit,
-            cursor,
-            nextCursor,
-            hasMore,
-            truncated = hasMore,
-            resultInfo = BuildResultInfo(items.Length, effectiveLimit, hasMore, hint, hasMore ? "page" : null),
-            nextRequest = hasMore
-                ? new { connection = _options.ConnectionName, database = _connectionFactory.CurrentDatabase,
-                    keyword, objectTypes, limit = effectiveLimit, cursor = nextCursor }
-                : null,
-            hint,
-            nextActions = ModuleSearchNextActions
-        };
     }
 
-    private static void ValidateModuleSelection(bool outline, string? keyword, string[]? keywords,
+    internal static void ValidateModuleSelection(bool outline, string? keyword, string[]? keywords,
         int? startLine, int? endLine, int? occurrence)
     {
         if (outline && (keyword is not null || keywords is not null || startLine.HasValue || endLine.HasValue))
@@ -1944,63 +1559,23 @@ public sealed partial class SqlMetadataService
                 "Use 1-based line numbers with startLine less than or equal to endLine.");
     }
 
-    public async Task<object> GetModuleDefinitionAsync(
-        string schema,
-        string name,
-        string? keyword,
-        string[]? keywords,
-        int? startLine,
-        int? endLine,
-        int? contextLines,
-        int? beforeLines,
-        int? afterLines,
-        int? maxMatches,
-        int? occurrence,
-        bool collapseOverlaps,
-        bool includeLineNumbers,
-        CancellationToken cancellationToken,
-        bool outline = false)
-    {
-        ValidateModuleSelection(outline, keyword, keywords, startLine, endLine, occurrence);
-        var module = await GetModuleDefinitionCoreAsync(schema, name, cancellationToken);
-        return ProjectModuleDefinition(module, keyword, keywords, startLine, endLine, contextLines, beforeLines,
-            afterLines, maxMatches, occurrence, collapseOverlaps, includeLineNumbers, outline);
-    }
+    internal int ModuleMaxRows => _options.Limits.MaxRows;
 
-    private object ProjectModuleDefinition(
-        ModuleDefinitionInfo module, string? keyword, string[]? keywords, int? startLine, int? endLine,
-        int? contextLines, int? beforeLines, int? afterLines, int? maxMatches, int? occurrence,
-        bool collapseOverlaps, bool includeLineNumbers, bool outline)
+    internal const string OutlineBudgetHint = "Use startLine/endLine to retrieve a smaller section.";
+    internal const string DefinitionBudgetHint =
+        "Use keyword/keywords or startLine/endLine to slice large module definitions within maxResultMb.";
+
+    // The legacy batch path already owns the in-flight module read.
+    internal static object BuildModuleDefinitionResult(ModuleDefinitionInfo module, ModuleDefinitionSlice slice,
+        string? keyword, int? occurrence, bool collapseOverlaps, bool includeLineNumbers, int maxRows)
     {
         var definition = module.Definition;
-        if (outline)
-        {
-            var summary = BuildModuleOutline(module);
-            EnsureQueryResultBudget(summary, "Use startLine/endLine to retrieve a smaller section.");
-            return summary;
-        }
-
-        var slice = BuildModuleDefinitionSlice(
-            definition,
-            keyword,
-            keywords,
-            startLine,
-            endLine,
-            contextLines,
-            beforeLines,
-            afterLines,
-            maxMatches,
-            occurrence,
-            collapseOverlaps,
-            _options.Limits.MaxRows,
-            includeLineNumbers);
-
         var hint = slice.KeywordsTruncated ? "Split searches into groups of at most 20 distinct keywords."
             : slice.MatchesTruncated ? "Use a narrower keyword, a specific occurrence, or a larger maxMatches."
             : slice.Truncated ? "Use a narrower keyword, smaller line range, or lower contextLines."
             : null;
 
-        var result = new
+        return new
         {
             schema = module.Schema,
             name = module.Name,
@@ -2037,7 +1612,7 @@ public sealed partial class SqlMetadataService
             },
             resultInfo = BuildResultInfo(
                 slice.SelectedLineCount,
-                GetModuleDefinitionEffectiveLimit(slice.Reason, _options.Limits.MaxRows),
+                GetModuleDefinitionEffectiveLimit(slice.Reason, maxRows),
                 slice.Truncated,
                 hint,
                 slice.Reason,
@@ -2053,10 +1628,6 @@ public sealed partial class SqlMetadataService
             nextActions = ModuleDefinitionNextActions,
             lines = (object?)null
         };
-        EnsureQueryResultBudget(
-            result,
-            "Use keyword/keywords or startLine/endLine to slice large module definitions within maxResultMb.");
-        return result;
     }
 
     internal static object BuildModuleOutline(ModuleDefinitionInfo module)
@@ -3255,8 +2826,9 @@ public sealed partial class SqlMetadataService
     {
         var (file, script) = await ReadCompareFileAsync(filePath, cancellationToken);
         var analysis = TableScriptAnalyzer.Analyze(script, schema, name);
-        return await CompareTableScriptAsync(schema, name, file, analysis, includeDetails, includeDescriptions,
-            maxTotalTokens, fields, cancellationToken);
+        var actual = analysis.Table is null ? null : await TryLoadTableSchemaModelAsync(schema, name, cancellationToken);
+        return BuildTableComparisonResult(schema, name, file, analysis, actual,
+            includeDetails, includeDescriptions, maxTotalTokens, fields);
     }
 
     internal string ComparisonDatabase => _connectionFactory.CurrentDatabase;
@@ -3269,10 +2841,9 @@ public sealed partial class SqlMetadataService
         return (file, decoded.Text);
     }
 
-    internal async Task<object> CompareTableScriptAsync(
-        string schema, string name, FileInfo file, TableScriptAnalysis analysis,
-        bool includeDetails, bool includeDescriptions, int? maxTotalTokens, string[]? fields,
-        CancellationToken cancellationToken)
+    internal static object BuildTableComparisonResult(
+        string schema, string name, FileInfo file, TableScriptAnalysis analysis, TableSchemaModel? actual,
+        bool includeDetails, bool includeDescriptions, int? maxTotalTokens, string[]? fields)
     {
         var staticValidationState = analysis.Diagnostics.Any(diagnostic => diagnostic.Severity == "error")
             ? "error"
@@ -3308,9 +2879,8 @@ public sealed partial class SqlMetadataService
             return FinalizeTableComparisonResult(invalid, includeDetails, fields, maxTotalTokens);
         }
 
-        try
+        if (actual is not null)
         {
-            var actual = await LoadTableSchemaModelAsync(schema, name, cancellationToken);
             var comparison = TableScriptAnalyzer.Compare(analysis.Table, actual, includeDescriptions);
             var result = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
             {
@@ -3340,7 +2910,7 @@ public sealed partial class SqlMetadataService
 
             return FinalizeTableComparisonResult(result, includeDetails, fields, maxTotalTokens);
         }
-        catch (SqlMcpException ex) when (ex.ErrorCode == ErrorCodes.ObjectNotFound)
+        else
         {
             var missing = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
             {
@@ -3865,483 +3435,6 @@ public sealed partial class SqlMetadataService
         };
     }
 
-    public async Task<object> AnalyzeModuleTempTablesAsync(
-        string schema,
-        string name,
-        CancellationToken cancellationToken)
-    {
-        var module = await GetModuleDefinitionCoreAsync(schema, name, cancellationToken);
-        var analysis = AnalyzeTempTables(module.Definition);
-
-        return new
-        {
-            schema = module.Schema,
-            name = module.Name,
-            type = module.Type,
-            typeDesc = module.TypeDesc,
-            module.ModifyDate,
-            lineCount = SplitDefinitionLines(module.Definition).Length,
-            tempTableCount = analysis.TempTables.Length,
-            analysis.TempTables
-        };
-    }
-
-    public async Task<object> GetDependenciesAsync(
-        string schema,
-        string name,
-        string? direction,
-        CancellationToken cancellationToken,
-        bool includeTextMatches = true)
-    {
-        var dbObject = await GetObjectAsync(
-            schema,
-            name,
-            ["U", "V", "P", "PC", "FN", "IF", "TF", "FS", "FT", "TR"],
-            cancellationToken);
-
-        var normalizedDirection = string.IsNullOrWhiteSpace(direction)
-            ? "both"
-            : direction.Trim().ToLowerInvariant();
-
-        if (normalizedDirection is not ("incoming" or "outgoing" or "both"))
-        {
-            throw new SqlMcpException(
-                ErrorCodes.ConfigInvalid,
-                "direction must be incoming, outgoing, or both.");
-        }
-
-        var reads = StartDependencyReads(dbObject, normalizedDirection, includeTextMatches, cancellationToken);
-        return await reads.CompleteAsync(dbObject);
-    }
-
-    private DependencyReads StartDependencyReads(
-        DbObjectInfo dbObject, string normalizedDirection, bool includeTextMatches, CancellationToken cancellationToken)
-    {
-        // Defer the potentially expensive text search for catalog-only calls.
-        var outgoing = normalizedDirection is "outgoing" or "both"
-            ? GetOutgoingDependenciesAsync(dbObject.ObjectId, cancellationToken) : null;
-        var incoming = normalizedDirection is "incoming" or "both"
-            ? GetIncomingDependenciesAsync(dbObject.ObjectId, cancellationToken) : null;
-        var matches = incoming != null && includeTextMatches
-            ? GetIncomingTextMatchesAsync(dbObject.Name, dbObject.ObjectId, 30, cancellationToken) : null;
-        return new(outgoing, incoming, matches);
-    }
-
-    internal sealed record DependencyReads(Task<object[]>? Outgoing, Task<object[]>? Incoming, Task<object[]>? Matches)
-    {
-        internal IEnumerable<Task<object[]>> Tasks => new[] { Outgoing, Incoming, Matches }.OfType<Task<object[]>>();
-
-        internal async Task<object> CompleteAsync(DbObjectInfo dbObject)
-        {
-            try
-            {
-                await Task.WhenAll(Tasks);
-            }
-            catch (SqlMcpException ex) when (ex.ErrorCode == ErrorCodes.SqlServerPermissionRequired
-                && ex.SqlErrorNumber == 229 && ex.Hint is null)
-            {
-                var hint = "Dependency lookup denied. Check access to sys.sql_expression_dependencies. " +
-                    "Missing results do not mean there are no dependencies.";
-                if (Outgoing is not null && dbObject.Type is "P" or "V" or "FN" or "IF" or "TF" or "TR")
-                    hint += " For readable SQL modules, get_module_definition with outline=true shows static " +
-                        "outgoing references only. These are not confirmed catalog dependencies.";
-                throw new SqlMcpException(ex.ErrorCode, ex.Message, ex.Detail, hint, ex, ex.SqlErrorNumber,
-                    ex.LineNumber, ex.Suggestions, ex.ErrorDetails);
-            }
-            return ToResult(dbObject);
-        }
-
-        internal object ToResult(DbObjectInfo dbObject) => new
-        {
-            schema = dbObject.Schema, name = dbObject.Name, type = ObjectTypeMapper.ToPublicType(dbObject.Type),
-            outgoing = Outgoing?.Result, incoming = Incoming?.Result, textMatches = Matches?.Result,
-            textSearchIncluded = Matches != null
-        };
-    }
-
-    public async Task<object> GetCallersAsync(
-        string schema,
-        string name,
-        string[]? objectTypes,
-        int? limit,
-        CancellationToken cancellationToken)
-    {
-        var target = await GetObjectAsync(
-            schema,
-            name,
-            ["U", "V", "P", "PC", "FN", "IF", "TF", "FS", "FT", "TR"],
-            cancellationToken);
-        var effectiveLimit = _options.Limits.ClampRows(limit);
-        var allowedTypes = ObjectTypeMapper.MapModuleTypes(objectTypes).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var dependencyTask = LoadDependencyEdgesForObjectAsync(target.ObjectId, incoming: true, cancellationToken);
-        var staticMatchesTask = FindUsageModuleMatchesAsync(
-            target.Name,
-            target.Schema,
-            objectTypes,
-            "ranked",
-            cancellationToken);
-        await Task.WhenAll(dependencyTask, staticMatchesTask);
-        var dependencyEdges = dependencyTask.Result;
-        var confirmed = dependencyEdges
-            .Where(edge => edge.ToObjectId == target.ObjectId && allowedTypes.Contains(edge.FromType))
-            .OrderBy(edge => edge.FromSchema, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(edge => edge.FromName, StringComparer.OrdinalIgnoreCase)
-            .Take(effectiveLimit)
-            .ToArray();
-        var transactionSignals = await LoadModuleTransactionSignalsAsync(
-            confirmed.Select(edge => edge.FromObjectId).Distinct().ToArray(),
-            cancellationToken);
-        var staticMatches = staticMatchesTask.Result;
-        var staticPage = staticMatches
-            .Where(match => !match.Schema.Equals(target.Schema, StringComparison.OrdinalIgnoreCase)
-                            || !match.ObjectName.Equals(target.Name, StringComparison.OrdinalIgnoreCase))
-            .Where(match => match.MatchKind is not "text_contains")
-            .Take(effectiveLimit)
-            .ToArray();
-
-        return new
-        {
-            target = new
-            {
-                target.Schema,
-                target.Name,
-                type = ObjectTypeMapper.ToPublicType(target.Type)
-            },
-            confirmedCallers = confirmed.Select(edge => new
-            {
-                schema = edge.FromSchema,
-                name = edge.FromName,
-                type = ObjectTypeMapper.ToPublicType(edge.FromType),
-                source = "sys.sql_expression_dependencies",
-                confidence = 1.0,
-                lineNumber = (int?)null,
-                columnNumber = (int?)null,
-                context = "Confirmed dependency; SQL Server metadata does not retain source line.",
-                transactionSignals = transactionSignals.GetValueOrDefault(edge.FromObjectId, [])
-            }).ToArray(),
-            staticCallSites = staticPage,
-            dynamicSqlCallSites = staticPage
-                .Where(match => match.MatchKind == "dynamic_sql_string")
-                .ToArray(),
-            notFound = confirmed.Length == 0 && staticPage.Length == 0,
-            truncated = confirmed.Length >= effectiveLimit || staticMatches.Length > effectiveLimit,
-            limit = effectiveLimit,
-            nextActions = new[]
-            {
-                "Use get_module_definition with startLine and endLine around the returned lineNumber.",
-                "Use search_config_text for page or low-code configuration callers."
-            }
-        };
-    }
-
-    public async Task<object> GetCalleesAsync(
-        string schema,
-        string name,
-        int? limit,
-        CancellationToken cancellationToken)
-    {
-        var caller = await GetObjectAsync(
-            schema,
-            name,
-            ["V", "P", "PC", "FN", "IF", "TF", "FS", "FT", "TR"],
-            cancellationToken);
-        var effectiveLimit = _options.Limits.ClampRows(limit);
-        var dependencyTask = LoadDependencyEdgesForObjectAsync(caller.ObjectId, incoming: false, cancellationToken);
-        var moduleTask = GetModuleDefinitionCoreAsync(caller.Schema, caller.Name, cancellationToken);
-        await Task.WhenAll(dependencyTask, moduleTask);
-        var dependencyEdges = dependencyTask.Result;
-        var confirmed = dependencyEdges
-            .Where(edge => edge.FromObjectId == caller.ObjectId)
-            .OrderBy(edge => edge.ToSchema, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(edge => edge.ToName, StringComparer.OrdinalIgnoreCase)
-            .Take(effectiveLimit)
-            .ToArray();
-        var module = moduleTask.Result;
-        var analysis = TsqlScriptAnalyzer.Analyze(module.Definition);
-        var staticCalls = BuildCalleeCallSites(module.Definition, analysis.ObjectReferences, effectiveLimit);
-        var dynamicWarnings = analysis.Diagnostics
-            .Where(diagnostic => diagnostic.Category == "dynamic_sql_unverified")
-            .ToArray();
-
-        return new
-        {
-            caller = new
-            {
-                caller.Schema,
-                caller.Name,
-                type = ObjectTypeMapper.ToPublicType(caller.Type)
-            },
-            confirmedCallees = confirmed.Select(edge => new
-            {
-                schema = edge.ToSchema,
-                name = edge.ToName,
-                type = ObjectTypeMapper.ToPublicType(edge.ToType),
-                source = "sys.sql_expression_dependencies",
-                confidence = 1.0,
-                lineNumber = (int?)null,
-                columnNumber = (int?)null,
-                context = "Confirmed dependency; SQL Server metadata does not retain source line."
-            }).ToArray(),
-            staticCallSites = staticCalls,
-            dynamicSqlWarnings = dynamicWarnings,
-            notFound = confirmed.Length == 0 && staticCalls.Length == 0,
-            truncated = confirmed.Length >= effectiveLimit || staticCalls.Length >= effectiveLimit,
-            limit = effectiveLimit
-        };
-    }
-
-    public async Task<object> GetDependencyGraphAsync(
-        string schema,
-        string name,
-        string direction,
-        int maxDepth,
-        int? limit,
-        CancellationToken cancellationToken)
-    {
-        var normalizedDirection = direction.Trim().ToLowerInvariant();
-        if (normalizedDirection is not ("callers" or "callees" or "both"))
-        {
-            throw new SqlMcpException(
-                ErrorCodes.ConfigInvalid,
-                "direction must be callers, callees, or both.");
-        }
-
-        var effectiveDepth = Math.Clamp(maxDepth, 1, 8);
-        var effectiveLimit = _options.Limits.ClampRows(limit);
-        var root = await GetObjectAsync(
-            schema,
-            name,
-            ["U", "V", "P", "PC", "FN", "IF", "TF", "FS", "FT", "TR"],
-            cancellationToken);
-        var allEdges = await LoadDependencyEdgesAsync(cancellationToken);
-        var selectedEdges = new List<DependencyEdge>();
-        var selectedKeys = new HashSet<(int From, int To)>();
-        var visitedDepth = new Dictionary<int, int> { [root.ObjectId] = 0 };
-        var queue = new Queue<(int ObjectId, int Depth)>();
-        queue.Enqueue((root.ObjectId, 0));
-        var truncated = false;
-
-        while (queue.Count > 0)
-        {
-            var current = queue.Dequeue();
-            if (current.Depth >= effectiveDepth)
-            {
-                continue;
-            }
-
-            var adjacent = allEdges.Where(edge =>
-                (normalizedDirection is "callees" or "both" && edge.FromObjectId == current.ObjectId)
-                || (normalizedDirection is "callers" or "both" && edge.ToObjectId == current.ObjectId));
-            foreach (var edge in adjacent)
-            {
-                if (selectedKeys.Add((edge.FromObjectId, edge.ToObjectId)))
-                {
-                    if (selectedEdges.Count >= effectiveLimit)
-                    {
-                        truncated = true;
-                        break;
-                    }
-
-                    selectedEdges.Add(edge);
-                }
-
-                var nextObjectId = edge.FromObjectId == current.ObjectId
-                    ? edge.ToObjectId
-                    : edge.FromObjectId;
-                if (!visitedDepth.TryGetValue(nextObjectId, out var knownDepth)
-                    || knownDepth > current.Depth + 1)
-                {
-                    visitedDepth[nextObjectId] = current.Depth + 1;
-                    queue.Enqueue((nextObjectId, current.Depth + 1));
-                }
-            }
-
-            if (truncated)
-            {
-                break;
-            }
-        }
-
-        var nodes = selectedEdges
-            .SelectMany(edge => new[]
-            {
-                new DependencyGraphNode(
-                    edge.FromObjectId,
-                    edge.FromSchema,
-                    edge.FromName,
-                    ObjectTypeMapper.ToPublicType(edge.FromType),
-                    visitedDepth.GetValueOrDefault(edge.FromObjectId)),
-                new DependencyGraphNode(
-                    edge.ToObjectId,
-                    edge.ToSchema,
-                    edge.ToName,
-                    ObjectTypeMapper.ToPublicType(edge.ToType),
-                    visitedDepth.GetValueOrDefault(edge.ToObjectId))
-            })
-            .Append(new DependencyGraphNode(
-                root.ObjectId,
-                root.Schema,
-                root.Name,
-                ObjectTypeMapper.ToPublicType(root.Type),
-                0))
-            .GroupBy(node => node.ObjectId)
-            .Select(group => group.OrderBy(node => node.Depth).First())
-            .OrderBy(node => node.Depth)
-            .ThenBy(node => node.Schema, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(node => node.Name, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-
-        return new
-        {
-            root = new { root.Schema, root.Name, type = ObjectTypeMapper.ToPublicType(root.Type) },
-            direction = normalizedDirection,
-            maxDepth = effectiveDepth,
-            nodes,
-            edges = selectedEdges.Select(edge => new
-            {
-                from = new { schema = edge.FromSchema, name = edge.FromName, type = ObjectTypeMapper.ToPublicType(edge.FromType) },
-                to = new { schema = edge.ToSchema, name = edge.ToName, type = ObjectTypeMapper.ToPublicType(edge.ToType) },
-                source = "sys.sql_expression_dependencies",
-                confidence = 1.0
-            }).ToArray(),
-            nodeCount = nodes.Length,
-            edgeCount = selectedEdges.Count,
-            truncated,
-            limit = effectiveLimit
-        };
-    }
-
-    public async Task<object> FindUsageAsync(
-        string name,
-        string? schema,
-        string[]? objectTypes,
-        string? matchMode,
-        int? limit,
-        string? cursor,
-        CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(name))
-        {
-            throw new SqlMcpException(ErrorCodes.ConfigInvalid, "name is required.");
-        }
-
-        var effectiveMatchMode = NormalizeUsageMatchMode(matchMode);
-        var effectiveLimit = _options.Limits.ClampRows(limit);
-        var fingerprint = ComputeSha256Hex(string.Join(
-            "\n",
-            name.Trim(),
-            schema?.Trim() ?? string.Empty,
-            effectiveMatchMode,
-            string.Join(",", ObjectTypeMapper.MapModuleTypes(objectTypes))));
-        var offset = DecodeCursor(cursor, fingerprint);
-
-        var dependencyTask = FindUsageDependencyMatchesAsync(name.Trim(), schema, objectTypes, cancellationToken);
-        var columnTask = FindUsageColumnMatchesAsync(name.Trim(), schema, cancellationToken);
-        var moduleTask = FindUsageModuleMatchesAsync(
-            name.Trim(),
-            schema,
-            objectTypes,
-            effectiveMatchMode,
-            cancellationToken);
-        await Task.WhenAll(dependencyTask, columnTask, moduleTask);
-
-        var allMatches = dependencyTask.Result
-            .Concat(columnTask.Result)
-            .Concat(moduleTask.Result)
-            .GroupBy(
-                match => new
-                {
-                    match.SourceKind,
-                    match.Schema,
-                    match.ObjectName,
-                    match.ObjectType,
-                    match.MatchKind,
-                    match.LineNumber,
-                    match.ColumnNumber,
-                    match.MatchedText
-                })
-            .Select(group => group.OrderByDescending(match => match.Confidence).First())
-            .OrderByDescending(match => match.Confidence)
-            .ThenBy(match => match.Schema, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(match => match.ObjectType, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(match => match.ObjectName, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(match => match.LineNumber ?? int.MaxValue)
-            .ThenBy(match => match.ColumnNumber ?? int.MaxValue)
-            .ToArray();
-
-        if (offset > allMatches.Length)
-        {
-            throw new SqlMcpException(
-                ErrorCodes.ConfigInvalid,
-                "Pagination cursor is beyond the available result set.",
-                $"offset={offset}, resultCount={allMatches.Length}",
-                "Restart find_usage without cursor.");
-        }
-
-        var page = allMatches.Skip(offset).Take(effectiveLimit).ToArray();
-        var nextOffset = offset + page.Length;
-        var hasMore = nextOffset < allMatches.Length;
-        var nextCursor = hasMore ? EncodeCursor(nextOffset, fingerprint) : null;
-        var columnMatches = page.Where(match => match.SourceKind == "column").ToArray();
-        var moduleMatches = page.Where(match => match.SourceKind is "module" or "dependency").ToArray();
-        var sections = new
-        {
-            columnMatches = new
-            {
-                count = columnMatches.Length,
-                total = allMatches.Count(match => match.SourceKind == "column")
-            },
-            moduleMatches = new
-            {
-                count = moduleMatches.Length,
-                total = allMatches.Count(match => match.SourceKind is "module" or "dependency")
-            }
-        };
-        var hint = hasMore
-            ? "Use nextRequest.cursor for the next stable page, or narrow schema/objectTypes/matchMode."
-            : null;
-
-        return new
-        {
-            name,
-            schema,
-            matchMode = effectiveMatchMode,
-            matches = page,
-            columnMatches,
-            moduleMatches,
-            columnMatchCount = columnMatches.Length,
-            moduleMatchCount = moduleMatches.Length,
-            totalMatchCount = allMatches.Length,
-            limit = effectiveLimit,
-            cursor,
-            nextCursor,
-            hasMore,
-            truncated = hasMore,
-            sections,
-            resultInfo = BuildResultInfo(
-                page.Length,
-                effectiveLimit,
-                hasMore,
-                hint,
-                hasMore ? "page" : null,
-                sections),
-            nextRequest = hasMore
-                ? new
-                {
-                    connection = _options.ConnectionName,
-                    database = _connectionFactory.CurrentDatabase,
-                    name,
-                    schema,
-                    objectTypes,
-                    matchMode = effectiveMatchMode == "ranked" ? null : effectiveMatchMode,
-                    limit = effectiveLimit,
-                    cursor = nextCursor
-                }
-                : null,
-            hint
-        };
-    }
-
     public async Task<object> SearchConfigTextAsync(
         string keyword,
         string? profile,
@@ -4650,47 +3743,6 @@ public sealed partial class SqlMetadataService
             || column.ToLowerInvariant() is "version_number" or "version_no" or "version"
                 or "update_user" or "update_time" or "create_user" or "create_time"
                 or "updated_by" or "updated_at" or "created_by" or "created_at";
-    }
-
-    public async Task<object> FindFieldConsumersAsync(
-        string column,
-        string? schema,
-        string? profile,
-        int? limit,
-        CancellationToken cancellationToken)
-    {
-        var columnsTask = FindColumnAsync(column, true, limit, null, cancellationToken);
-        var usageTask = FindUsageAsync(
-            column,
-            schema,
-            null,
-            "exact_identifier",
-            limit,
-            null,
-            cancellationToken);
-        var configTask = SearchConfigTextAsync(
-            column,
-            profile,
-            limit,
-            includeTargets: false,
-            usableOnly: false,
-            cursor: null,
-            cancellationToken);
-        await Task.WhenAll(columnsTask, usageTask, configTask);
-        return new
-        {
-            column,
-            schema,
-            databaseColumns = columnsTask.Result,
-            moduleConsumers = usageTask.Result,
-            configuredConsumers = configTask.Result,
-            nextActions = new[]
-            {
-                "Use describe_table(mode=shape or write_contract) for the owning table.",
-                "Use get_module_definition on returned module line numbers.",
-                "Use profile_column to inspect actual values and length/format quality."
-            }
-        };
     }
 
     public async Task<object> FindPageByConfiguredReferenceAsync(
@@ -5128,230 +4180,7 @@ public sealed partial class SqlMetadataService
 
     }
 
-    public Task<object> BatchMetadataAsync(
-        MetadataBatchRequest[] requests,
-        CancellationToken cancellationToken)
-        => BatchMetadataCoreAsync(requests, cancellationToken, GetModuleDefinitionCoreAsync);
-
-    internal async Task<object> BatchMetadataCoreAsync(
-        MetadataBatchRequest[] requests,
-        CancellationToken cancellationToken,
-        Func<string, string, CancellationToken, Task<ModuleDefinitionInfo>> loadModule)
-    {
-        if (requests is null || requests.Length == 0)
-        {
-            throw new SqlMcpException(ErrorCodes.ConfigInvalid, "requests is required.");
-        }
-
-        if (requests.Length > 20)
-        {
-            throw new SqlMcpException(
-                ErrorCodes.ConfigInvalid,
-                "Too many metadata batch requests.",
-                $"count={requests.Length}",
-                "Pass at most 20 requests.");
-        }
-
-        PreflightBatch(requests);
-        cancellationToken.ThrowIfCancellationRequested();
-        // Only share source text inside this preflighted batch. Use ordinal keys even on
-        // case-insensitive servers so distinct objects are never conflated on a CS database.
-        var modules = new ConcurrentDictionary<(string Database, string Schema, string Name), Lazy<Task<ModuleDefinitionInfo>>>();
-        Task<ModuleDefinitionInfo> ReadOnce(string schema, string name) =>
-            modules.GetOrAdd((_connectionFactory.CurrentDatabase, schema, name),
-                key => new Lazy<Task<ModuleDefinitionInfo>>(() => loadModule(key.Schema, key.Name, cancellationToken))).Value;
-
-        var stopwatch = Stopwatch.StartNew();
-        var tasks = requests
-            .Select((request, index) => ExecuteMetadataBatchItemAsync(index, request, ReadOnce, cancellationToken))
-            .ToArray();
-        var items = await Task.WhenAll(tasks);
-        stopwatch.Stop();
-        return new
-        {
-            count = items.Length,
-            succeeded = items.Count(item => item.Ok),
-            failed = items.Count(item => !item.Ok),
-            parallel = true,
-            items,
-            elapsedMs = stopwatch.ElapsedMilliseconds
-        };
-    }
-
-    private async Task<MetadataBatchItemResult> ExecuteMetadataBatchItemAsync(
-        int index,
-        MetadataBatchRequest? request,
-        Func<string, string, Task<ModuleDefinitionInfo>> readModule,
-        CancellationToken cancellationToken)
-    {
-        var itemDatabase = _connectionFactory.CurrentDatabase;
-        try
-        {
-            if (request is null)
-            {
-                throw new SqlMcpException(
-                    ErrorCodes.ConfigInvalid,
-                    $"requests[{index}] must be an object, not null.");
-            }
-
-            var operation = request.Operation?.Trim().ToLowerInvariant();
-            var resolvedSchema = request.Schema;
-            var resolvedName = request.Name;
-            if (operation is "resolve_object" or "describe_table" or "get_indexes" or "get_object_overview" or "get_dependencies"
-                or "get_module_definition" or "compare_module_to_file" or "compare_table_to_file"
-                && !string.IsNullOrWhiteSpace(request.Name))
-            {
-                (itemDatabase, resolvedSchema, resolvedName) = _options.ResolveOptionalQualifiedObject(
-                    _connectionFactory.CurrentDatabase,
-                    request.Schema,
-                    request.Name,
-                    _connectionFactory.CurrentDatabase);
-            }
-
-            using var _ = _connectionFactory.UseDatabase(itemDatabase);
-            object result = operation switch
-            {
-                "resolve_object" => await ResolveObjectAsync(
-                    RequireBatchValue(resolvedName, "name", operation),
-                    resolvedSchema,
-                    request.ObjectTypes,
-                    request.Limit,
-                    cancellationToken),
-                "describe_table" => await DescribeTableAsync(
-                    resolvedSchema ?? "dbo",
-                    RequireBatchValue(resolvedName, "name", operation),
-                    request.Mode,
-                    request.Columns,
-                    request.IncludeIndexes,
-                    request.IncludeConstraints,
-                    request.IncludeForeignKeys,
-                    request.IncludeDefaults,
-                    request.IncludeDescriptions,
-                    cancellationToken,
-                    request.ColumnPattern,
-                    request.IncludeTriggers),
-                "get_indexes" => await GetIndexesAsync(
-                    resolvedSchema ?? "dbo",
-                    RequireBatchValue(resolvedName, "name", operation),
-                    cancellationToken),
-                "get_object_overview" => await GetObjectOverviewCoreAsync(
-                    resolvedSchema ?? "dbo",
-                    RequireBatchValue(resolvedName, "name", operation),
-                    request.IncludeColumns ?? true,
-                    request.IncludeIndexes ?? true,
-                    request.IncludeDependencies ?? true,
-                    includeTextMatches: false,
-                    cancellationToken),
-                "get_dependencies" => await GetDependenciesAsync(
-                    resolvedSchema ?? "dbo",
-                    RequireBatchValue(resolvedName, "name", operation),
-                    request.Direction ?? "both",
-                    cancellationToken,
-                    includeTextMatches: false),
-                "find_column" => await FindColumnAsync(
-                    RequireBatchValue(request.Column ?? request.Name, "column", operation),
-                    request.Exact ?? true,
-                    request.Limit,
-                    request.Cursor,
-                    cancellationToken),
-                "get_module_definition" => ProjectModuleDefinition(
-                    await readModule(resolvedSchema ?? "dbo", RequireBatchValue(resolvedName, "name", operation)),
-                    request.Keyword,
-                    request.Keywords,
-                    request.StartLine,
-                    request.EndLine,
-                    request.ContextLines,
-                    request.BeforeLines,
-                    request.AfterLines,
-                    request.MaxMatches,
-                    request.Occurrence,
-                    request.CollapseOverlaps ?? true,
-                    request.IncludeLineNumbers ?? false,
-                    request.Outline),
-                "compare_module_to_file" => await CompareModuleToFileAsync(
-                    resolvedSchema ?? "dbo",
-                    RequireBatchValue(resolvedName, "name", operation),
-                    RequireBatchValue(request.FilePath, "filePath", operation),
-                    request.ContextLines,
-                    request.DiffMode ?? "summary",
-                    request.MaxHunks,
-                    request.MaxDiffLinesPerSide,
-                    cancellationToken),
-                "compare_table_to_file" => await CompareTableToFileAsync(
-                    resolvedSchema ?? "dbo",
-                    RequireBatchValue(resolvedName, "name", operation),
-                    RequireBatchValue(request.FilePath, "filePath", operation),
-                    request.IncludeDetails ?? false,
-                    request.IncludeDescriptions ?? false,
-                    request.MaxTotalTokens,
-                    request.Fields,
-                    cancellationToken),
-                "verify_config_patch_file" => await VerifyConfigPatchFileAsync(
-                    RequireBatchValue(request.FilePath, "filePath", operation),
-                    request.Profile,
-                    request.IncludeValues ?? false,
-                    cancellationToken),
-                _ => throw new SqlMcpException(
-                    ErrorCodes.ConfigInvalid,
-                    "Unsupported metadata batch operation.",
-                    request.Operation,
-                    "Use resolve_object, describe_table, get_indexes, get_object_overview, get_dependencies, find_column, get_module_definition, compare_module_to_file, compare_table_to_file, or verify_config_patch_file.")
-            };
-            return new MetadataBatchItemResult(index, request.Operation ?? string.Empty, itemDatabase, true, result, null);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (SqlMcpException ex)
-        {
-            return new MetadataBatchItemResult(
-                index,
-                request?.Operation ?? string.Empty,
-                itemDatabase,
-                false,
-                null,
-                new
-                {
-                    errorCode = ex.ErrorCode,
-                    ex.Message,
-                    ex.Detail,
-                    hint = ex.Hint ?? Core.SqlErrorCatalog.BuildSqlErrorHint(ex.ErrorCode),
-                    ex.SqlErrorNumber,
-                    errorDetails = ex.ErrorDetails as SqlConnectionFailure,
-                    ex.LineNumber,
-                    ex.Suggestions
-                });
-        }
-        catch (Exception ex)
-        {
-            return new MetadataBatchItemResult(
-                index,
-                request?.Operation ?? string.Empty,
-                itemDatabase,
-                false,
-                null,
-                new
-                {
-                    errorCode = ErrorCodes.UnknownError,
-                    message = ex.Message
-                });
-        }
-    }
-
-    private static string RequireBatchValue(string? value, string field, string? operation)
-    {
-        if (!string.IsNullOrWhiteSpace(value))
-        {
-            return value;
-        }
-
-        throw new SqlMcpException(
-            ErrorCodes.ConfigInvalid,
-            $"Batch operation '{operation}' requires {field}.");
-    }
-
-    private async Task<DbObjectInfo> GetObjectAsync(
+    internal async Task<DbObjectInfo> GetObjectAsync(
         string schema,
         string name,
         string[] typeCodes,
@@ -5403,7 +4232,7 @@ public sealed partial class SqlMetadataService
             ?? throw new SqlMcpException(ErrorCodes.ObjectNotFound, $"Object '{schema}.{name}' was not found.");
     }
 
-    private async Task<StructureObjectResolution> GetStructureObjectAsync(
+    internal async Task<StructureObjectResolution> GetStructureObjectAsync(
         string schema,
         string name,
         CancellationToken cancellationToken)
@@ -5595,7 +4424,7 @@ public sealed partial class SqlMetadataService
         return previous[right.Length];
     }
 
-    private static object? BuildResolutionInfo(StructureObjectResolution resolution)
+    internal static object? BuildResolutionInfo(StructureObjectResolution resolution)
     {
         if (resolution.MappedName is null)
         {
@@ -5614,7 +4443,7 @@ public sealed partial class SqlMetadataService
         };
     }
 
-    private static object BuildResultInfo(
+    internal static object BuildResultInfo(
         int returned,
         int? limit,
         bool truncated,
@@ -5633,7 +4462,7 @@ public sealed partial class SqlMetadataService
         };
     }
 
-    private async Task<object?> GetStorageSummaryAsync(int objectId, CancellationToken cancellationToken)
+    internal async Task<object?> GetStorageSummaryAsync(int objectId, CancellationToken cancellationToken)
     {
         const string sql = """
                            SELECT
@@ -5662,78 +4491,54 @@ public sealed partial class SqlMetadataService
         return rows.SingleOrDefault();
     }
 
-    private async Task<DependencyEdge[]> LoadDependencyEdgesAsync(CancellationToken cancellationToken)
+    internal Task<DependencyEdge[]> LoadDependencyEdgesAsync(CancellationToken cancellationToken) =>
+        MetadataCache.GetDependenciesAsync(_connectionFactory.CurrentDatabase, LoadAllDependencyEdgesAsync, cancellationToken);
+
+    private async Task<DependencyEdge[]> LoadAllDependencyEdgesAsync(CancellationToken cancellationToken)
     {
-        var currentDatabase = _connectionFactory.CurrentDatabase;
-        var now = DateTimeOffset.UtcNow;
-        if (_dependencyEdgeSnapshots.TryGetValue(currentDatabase, out var cached)
-            && now - cached.LoadedAt < ModuleCatalogFreshness)
-        {
-            return cached.Edges;
-        }
-
-        await _dependencyEdgeRefreshLock.WaitAsync(cancellationToken);
-        try
-        {
-            now = DateTimeOffset.UtcNow;
-            if (_dependencyEdgeSnapshots.TryGetValue(currentDatabase, out cached)
-                && now - cached.LoadedAt < ModuleCatalogFreshness)
-            {
-                return cached.Edges;
-            }
-
-            const string sql = """
-                               SELECT DISTINCT
-                                   from_object_id=F.object_id,
-                                   from_schema=FS.name,
-                                   from_name=F.name,
-                                   from_type=F.type,
-                                   to_object_id=T.object_id,
-                                   to_schema=TS.name,
-                                   to_name=T.name,
-                                   to_type=T.type
-                               FROM sys.sql_expression_dependencies D
-                               INNER JOIN sys.objects F ON F.object_id=D.referencing_id
-                               INNER JOIN sys.schemas FS ON FS.schema_id=F.schema_id
-                               INNER JOIN sys.objects T ON T.object_id=D.referenced_id
-                               INNER JOIN sys.schemas TS ON TS.schema_id=T.schema_id
-                               WHERE F.is_ms_shipped=0
-                                   AND T.is_ms_shipped=0
-                               ORDER BY FS.name, F.name, TS.name, T.name;
-                               """;
-            var rows = await QueryAsync(
-                sql,
-                [],
-                reader => new DependencyEdge(
-                    reader.GetInt32("from_object_id"),
-                    reader.GetString("from_schema"),
-                    reader.GetString("from_name"),
-                    reader.GetString("from_type").Trim(),
-                    reader.GetInt32("to_object_id"),
-                    reader.GetString("to_schema"),
-                    reader.GetString("to_name"),
-                    reader.GetString("to_type").Trim()),
-                cancellationToken);
-            var edges = rows.ToArray();
-            _dependencyEdgeSnapshots[currentDatabase] = new DependencyEdgeSnapshot(now, edges);
-            return edges;
-        }
-        finally
-        {
-            _dependencyEdgeRefreshLock.Release();
-        }
+        const string sql = """
+                           SELECT DISTINCT
+                               from_object_id=F.object_id,
+                               from_schema=FS.name,
+                               from_name=F.name,
+                               from_type=F.type,
+                               to_object_id=T.object_id,
+                               to_schema=TS.name,
+                               to_name=T.name,
+                               to_type=T.type
+                           FROM sys.sql_expression_dependencies D
+                           INNER JOIN sys.objects F ON F.object_id=D.referencing_id
+                           INNER JOIN sys.schemas FS ON FS.schema_id=F.schema_id
+                           INNER JOIN sys.objects T ON T.object_id=D.referenced_id
+                           INNER JOIN sys.schemas TS ON TS.schema_id=T.schema_id
+                           WHERE F.is_ms_shipped=0
+                               AND T.is_ms_shipped=0
+                           ORDER BY FS.name, F.name, TS.name, T.name;
+                           """;
+        var rows = await QueryAsync(
+            sql,
+            [],
+            reader => new DependencyEdge(
+                reader.GetInt32("from_object_id"),
+                reader.GetString("from_schema"),
+                reader.GetString("from_name"),
+                reader.GetString("from_type").Trim(),
+                reader.GetInt32("to_object_id"),
+                reader.GetString("to_schema"),
+                reader.GetString("to_name"),
+                reader.GetString("to_type").Trim()),
+            cancellationToken);
+        return rows.ToArray();
     }
 
-    private async Task<DependencyEdge[]> LoadDependencyEdgesForObjectAsync(
+    internal async Task<DependencyEdge[]> LoadDependencyEdgesForObjectAsync(
         int objectId,
         bool incoming,
         CancellationToken cancellationToken)
     {
-        var currentDatabase = _connectionFactory.CurrentDatabase;
-        if (_dependencyEdgeSnapshots.TryGetValue(currentDatabase, out var cached)
-            && DateTimeOffset.UtcNow - cached.LoadedAt < ModuleCatalogFreshness)
+        if (MetadataCache.GetFreshDependencies(_connectionFactory.CurrentDatabase) is { } edges)
         {
-            return cached.Edges
+            return edges
                 .Where(edge => incoming
                     ? edge.ToObjectId == objectId
                     : edge.FromObjectId == objectId)
@@ -5779,78 +4584,7 @@ public sealed partial class SqlMetadataService
         return rows.ToArray();
     }
 
-    private async Task<Dictionary<int, ModuleTransactionSignal[]>> LoadModuleTransactionSignalsAsync(
-        IReadOnlyList<int> objectIds,
-        CancellationToken cancellationToken)
-    {
-        if (objectIds.Count == 0)
-        {
-            return [];
-        }
-
-        var requestedObjectIds = objectIds.ToHashSet();
-        var rows = (await LoadModuleCatalogAsync(cancellationToken))
-            .Where(module => requestedObjectIds.Contains(module.ObjectId))
-            .Select(module => new
-            {
-                module.ObjectId,
-                module.Definition
-            })
-            .ToArray();
-        var signalRegex = new Regex(
-            @"\b(?:BEGIN\s+(?:DISTRIBUTED\s+)?TRAN(?:SACTION)?|COMMIT(?:\s+TRAN(?:SACTION)?)?|ROLLBACK(?:\s+TRAN(?:SACTION)?)?|BEGIN\s+TRY|BEGIN\s+CATCH|XACT_STATE\s*\()",
-            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-        return rows.ToDictionary(
-            row => row.ObjectId,
-            row => SplitDefinitionLines(row.Definition)
-                .Select((line, index) => new { line, lineNumber = index + 1, match = signalRegex.Match(line) })
-                .Where(item => item.match.Success)
-                .Select(item => new ModuleTransactionSignal(
-                    item.match.Value,
-                    item.lineNumber,
-                    item.line.Trim()))
-                .Take(50)
-                .ToArray());
-    }
-
-    internal sealed record CalleeCallSite(
-        string Schema, string Name, int LineNumber, int ColumnNumber, string Context,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] int ContextStartColumn = 0,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] int ContextEndColumn = 0)
-    {
-        public string Type => "procedure";
-        public string Source => "module_static_call";
-        public double Confidence => 0.90;
-        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-        public bool ContextTruncated => ContextStartColumn != 0;
-    }
-
-    internal static CalleeCallSite[] BuildCalleeCallSites(
-        string definition, IEnumerable<TsqlObjectReference> references, int limit)
-    {
-        var calls = references.Where(r => r.Kind == "procedure_call").Take(limit).ToArray();
-        if (calls.Length == 0) return [];
-
-        var lines = SplitDefinitionLines(definition);
-        var counts = calls.CountBy(r => r.Line).ToDictionary();
-        return calls.Select(call =>
-        {
-            var line = call.Line >= 1 && call.Line <= lines.Length ? lines[call.Line - 1] : string.Empty;
-            const int width = 500;
-            if (counts[call.Line] == 1 || line.Length <= width || call.Column < 1 || call.Column > line.Length)
-                return new CalleeCallSite(call.Schema, call.Name, call.Line, call.Column, line.Trim());
-
-            // ScriptDom columns refer to the untrimmed line. Return 1-based inclusive UTF-16 bounds.
-            var start = Math.Clamp(call.Column - 1 - 200, 0, line.Length - width);
-            var end = start + width;
-            if (start > 0 && char.IsSurrogatePair(line, start - 1)) start++;
-            if (end < line.Length && char.IsSurrogatePair(line, end - 1)) end--;
-            return new CalleeCallSite(call.Schema, call.Name, call.Line, call.Column,
-                line[start..end], start + 1, end);
-        }).ToArray();
-    }
-
-    private async Task<object[]> GetOutgoingDependenciesAsync(int objectId, CancellationToken cancellationToken)
+    internal async Task<object[]> GetOutgoingDependenciesAsync(int objectId, CancellationToken cancellationToken)
     {
         const string sql = """
                            SELECT
@@ -5894,7 +4628,7 @@ public sealed partial class SqlMetadataService
         return rows.Cast<object>().ToArray();
     }
 
-    private async Task<object[]> GetIncomingDependenciesAsync(int objectId, CancellationToken cancellationToken)
+    internal async Task<object[]> GetIncomingDependenciesAsync(int objectId, CancellationToken cancellationToken)
     {
         const string sql = """
                            SELECT
@@ -5932,56 +4666,7 @@ public sealed partial class SqlMetadataService
         return rows.Cast<object>().ToArray();
     }
 
-    private async Task<object[]> GetIncomingTextMatchesAsync(
-        string name, int objectId, int limit, CancellationToken cancellationToken)
-    {
-        // Reuse the per-catalog snapshot shared with find_usage and caller analysis.
-        // Literal matching avoids treating brackets and underscores as LIKE patterns.
-        var modules = await LoadModuleCatalogAsync(cancellationToken);
-        return modules
-            .Where(m => m.ObjectId != objectId && m.Definition.Contains(name, StringComparison.OrdinalIgnoreCase))
-            .OrderByDescending(m => m.ModifyDate).ThenBy(m => m.Schema).ThenBy(m => m.Name)
-            .Take(limit)
-            .Select(m => (object)new
-            {
-                schema = m.Schema, name = m.Name, type = m.Type, typeDesc = m.TypeDesc,
-                matchedSnippet = BuildSnippet(m.Definition, name), modifyDate = m.ModifyDate
-            }).ToArray();
-    }
-
-    private async Task<UsageMatch[]> FindUsageDependencyMatchesAsync(
-        string name,
-        string? schema,
-        string[]? objectTypes,
-        CancellationToken cancellationToken)
-    {
-        var typeCodes = ObjectTypeMapper.MapModuleTypes(objectTypes);
-        var edges = await LoadDependencyEdgesAsync(cancellationToken);
-        return edges
-            .Where(edge => typeCodes.Contains(edge.FromType, StringComparer.OrdinalIgnoreCase))
-            .Where(edge => edge.ToName.Equals(name, StringComparison.OrdinalIgnoreCase))
-            .Where(edge => string.IsNullOrWhiteSpace(schema)
-                           || edge.ToSchema.Equals(schema, StringComparison.OrdinalIgnoreCase))
-            .Select(edge => new UsageMatch(
-                "dependency",
-                edge.FromSchema,
-                edge.FromName,
-                ObjectTypeMapper.ToPublicType(edge.FromType),
-                ObjectTypeMapper.ToTypeDescription(edge.FromType),
-                "sql_expression_dependency",
-                $"{edge.ToSchema}.{edge.ToName}",
-                null,
-                null,
-                "Confirmed by sys.sql_expression_dependencies.",
-                1.0,
-                null))
-            .OrderBy(match => match.Schema, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(match => match.ObjectType, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(match => match.ObjectName, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-    }
-
-    private async Task<UsageMatch[]> FindUsageColumnMatchesAsync(
+    internal async Task<UsageMatch[]> FindUsageColumnMatchesAsync(
         string name,
         string? schema,
         CancellationToken cancellationToken)
@@ -6035,68 +4720,9 @@ public sealed partial class SqlMetadataService
         return rows.ToArray();
     }
 
-    private async Task<UsageMatch[]> FindUsageModuleMatchesAsync(
-        string name,
-        string? schema,
-        string[]? objectTypes,
-        string matchMode,
-        CancellationToken cancellationToken)
-    {
-        var typeCodes = ObjectTypeMapper.MapModuleTypes(objectTypes);
-        var catalog = await LoadModuleCatalogAsync(cancellationToken);
-        var candidates = catalog
-            .Where(module => typeCodes.Contains(module.TypeCode, StringComparer.OrdinalIgnoreCase))
-            .Where(module => matchMode == "regex"
-                             || module.Definition.Contains(name, StringComparison.OrdinalIgnoreCase));
-        return candidates
-            .SelectMany(row => AnalyzeUsageMatches(row, name, schema, matchMode))
-            .ToArray();
-    }
-
-    private async Task<UsageModuleSource[]> LoadModuleCatalogAsync(CancellationToken cancellationToken)
-    {
-        var currentDatabase = _connectionFactory.CurrentDatabase;
-        var now = DateTimeOffset.UtcNow;
-        if (_moduleCatalogSnapshots.TryGetValue(currentDatabase, out var cached)
-            && now - cached.ValidatedAt < ModuleCatalogFreshness)
-        {
-            return cached.Modules;
-        }
-
-        await _moduleCatalogRefreshLock.WaitAsync(cancellationToken);
-        try
-        {
-            now = DateTimeOffset.UtcNow;
-            if (_moduleCatalogSnapshots.TryGetValue(currentDatabase, out cached)
-                && now - cached.ValidatedAt < ModuleCatalogFreshness)
-            {
-                return cached.Modules;
-            }
-
-            if (cached is not null)
-            {
-                var currentVersions = await LoadModuleCatalogVersionsAsync(cancellationToken);
-                if (ModuleCatalogVersionsMatch(cached.Versions, currentVersions))
-                {
-                    var refreshed = cached with { ValidatedAt = now };
-                    _moduleCatalogSnapshots[currentDatabase] = refreshed;
-                    return refreshed.Modules;
-                }
-            }
-
-            var modules = await LoadAllModuleSourcesAsync(cancellationToken);
-            var snapshot = new ModuleCatalogSnapshot(
-                now,
-                modules,
-                modules.ToDictionary(module => module.ObjectId, module => module.ModifyDate));
-            _moduleCatalogSnapshots[currentDatabase] = snapshot;
-            return snapshot.Modules;
-        }
-        finally
-        {
-            _moduleCatalogRefreshLock.Release();
-        }
-    }
+    internal Task<UsageModuleSource[]> LoadModuleCatalogAsync(CancellationToken cancellationToken) =>
+        MetadataCache.GetModulesAsync(_connectionFactory.CurrentDatabase, LoadAllModuleSourcesAsync,
+            LoadModuleCatalogVersionsAsync, cancellationToken);
 
     private async Task<Dictionary<int, DateTime>> LoadModuleCatalogVersionsAsync(
         CancellationToken cancellationToken)
@@ -6158,16 +4784,6 @@ public sealed partial class SqlMetadataService
             },
             cancellationToken);
         return rows.ToArray();
-    }
-
-    private static bool ModuleCatalogVersionsMatch(
-        IReadOnlyDictionary<int, DateTime> cached,
-        IReadOnlyDictionary<int, DateTime> current)
-    {
-        return cached.Count == current.Count
-               && cached.All(pair =>
-                   current.TryGetValue(pair.Key, out var modifyDate)
-                   && modifyDate == pair.Value);
     }
 
     internal static UsageMatch[] AnalyzeUsageMatches(
@@ -6542,6 +5158,20 @@ public sealed partial class SqlMetadataService
         }
     }
 
+    internal async Task<TableSchemaModel?> TryLoadTableSchemaModelAsync(
+        string schema, string name, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await LoadTableSchemaModelAsync(schema, name, cancellationToken);
+        }
+        catch (SqlMcpException ex) when (ex.ErrorCode == ErrorCodes.ObjectNotFound)
+        {
+            // A missing table is a comparison outcome. Other failures must propagate.
+            return null;
+        }
+    }
+
     private async Task<TableSchemaModel> LoadTableSchemaModelAsync(
         string schema,
         string name,
@@ -6767,7 +5397,7 @@ public sealed partial class SqlMetadataService
             dbObject.Description);
     }
 
-    private async Task<object[]> GetColumnsAsync(int objectId, CancellationToken cancellationToken)
+    internal async Task<object[]> GetColumnsAsync(int objectId, CancellationToken cancellationToken)
     {
         var rows = await LoadColumnsAsync(objectId, cancellationToken);
         return FormatStructuredColumns(rows, true, true);
@@ -6980,7 +5610,7 @@ public sealed partial class SqlMetadataService
             pattern);
     }
 
-    private async Task<object[]> GetIndexesCoreAsync(int objectId, CancellationToken cancellationToken)
+    internal async Task<object[]> GetIndexesCoreAsync(int objectId, CancellationToken cancellationToken)
     {
         const string sql = """
                            SELECT
@@ -7052,7 +5682,7 @@ public sealed partial class SqlMetadataService
             .ToArray();
     }
 
-    private async Task<object> GetConstraintsCoreAsync(int objectId, CancellationToken cancellationToken)
+    internal async Task<object> GetConstraintsCoreAsync(int objectId, CancellationToken cancellationToken)
     {
         var keyConstraints = await GetKeyConstraintsAsync(objectId, cancellationToken);
         var defaultConstraints = await GetDefaultConstraintsAsync(objectId, cancellationToken);
@@ -7175,7 +5805,7 @@ public sealed partial class SqlMetadataService
         return rows.Cast<object>().ToArray();
     }
 
-    private async Task<object[]> GetTriggersCoreAsync(int objectId, CancellationToken cancellationToken)
+    internal async Task<object[]> GetTriggersCoreAsync(int objectId, CancellationToken cancellationToken)
     {
         const string sql = """
                            SELECT
@@ -7230,7 +5860,7 @@ public sealed partial class SqlMetadataService
         }).ToArray();
     }
 
-    private async Task<object[]> GetForeignKeysCoreAsync(int objectId, CancellationToken cancellationToken)
+    internal async Task<object[]> GetForeignKeysCoreAsync(int objectId, CancellationToken cancellationToken)
     {
         const string sql = """
                            SELECT
@@ -8050,7 +6680,7 @@ public sealed partial class SqlMetadataService
             : Convert.ToDecimal(reader.GetValue(ordinal), CultureInfo.InvariantCulture);
     }
 
-    private static IReadOnlyList<string> SplitKeyword(string keyword)
+    internal static IReadOnlyList<string> SplitKeyword(string keyword)
     {
         return keyword
             .Split([' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
@@ -8335,7 +6965,7 @@ public sealed partial class SqlMetadataService
         return merged;
     }
 
-    private static string[] SplitDefinitionLines(string definition)
+    internal static string[] SplitDefinitionLines(string definition)
     {
         var normalized = definition.Replace("\r\n", "\n").Replace('\r', '\n');
         if (normalized.EndsWith('\n'))
@@ -9605,7 +8235,7 @@ public sealed partial class SqlMetadataService
             hint);
     }
 
-    private static int? NormalizeMaxLengthBytes(short maxLength)
+    internal static int? NormalizeMaxLengthBytes(short maxLength)
     {
         return maxLength < 0 ? -1 : maxLength;
     }
@@ -10014,7 +8644,7 @@ public sealed partial class SqlMetadataService
                && (string.IsNullOrWhiteSpace(target.ContentKindColumn) || IsSafeIdentifier(target.ContentKindColumn));
     }
 
-    private static bool IsSafeIdentifier(string value)
+    internal static bool IsSafeIdentifier(string value)
     {
         return value.Length is > 0 and <= 128
                && value.All(character => char.IsLetterOrDigit(character) || character == '_' || character == '#');
@@ -10363,7 +8993,7 @@ public sealed partial class SqlMetadataService
         return Convert.ToHexString(bytes).ToLowerInvariant();
     }
 
-    private static string BuildSnippet(string definition, string keyword)
+    internal static string BuildSnippet(string definition, string keyword)
     {
         if (string.IsNullOrEmpty(definition))
         {
@@ -11020,7 +9650,7 @@ public sealed partial class SqlMetadataService
         string ResolutionKind,
         string? Description);
 
-    private sealed record StructureObjectResolution(
+    internal sealed record StructureObjectResolution(
         DbObjectInfo Object,
         string RequestedSchema,
         string RequestedName,
@@ -11028,7 +9658,7 @@ public sealed partial class SqlMetadataService
         bool ResolvedFromPrefix,
         bool UsedFallback);
 
-    private sealed record DependencyEdge(
+    internal sealed record DependencyEdge(
         int FromObjectId,
         string FromSchema,
         string FromName,
@@ -11037,22 +9667,6 @@ public sealed partial class SqlMetadataService
         string ToSchema,
         string ToName,
         string ToType);
-
-    private sealed record DependencyEdgeSnapshot(
-        DateTimeOffset LoadedAt,
-        DependencyEdge[] Edges);
-
-    private sealed record DependencyGraphNode(
-        int ObjectId,
-        string Schema,
-        string Name,
-        string Type,
-        int Depth);
-
-    private sealed record ModuleTransactionSignal(
-        string Kind,
-        int LineNumber,
-        string Context);
 
     internal sealed record ModuleDefinitionSlice(
         string Definition,
@@ -11358,14 +9972,6 @@ public sealed partial class SqlMetadataService
         public HashSet<string> ColumnsWithTruncatedText { get; } = new(StringComparer.OrdinalIgnoreCase);
     }
 
-    private sealed record MetadataBatchItemResult(
-        int Index,
-        string Operation,
-        string Database,
-        bool Ok,
-        object? Result,
-        object? Error);
-
     private sealed record TextSearchQueryColumn(string Column, string Kind, string Expression);
 
     private sealed record TextSearchLabelValue(string Column, string? Value);
@@ -11404,7 +10010,19 @@ public sealed partial class SqlMetadataService
         bool IncludeForeignKeys,
         bool IncludeDefaults,
         bool IncludeDescriptions,
-        bool IncludeTriggers = false);
+        bool IncludeTriggers = false)
+    {
+        internal DescribeTablePreset WithOverrides(bool? indexes, bool? constraints, bool? foreignKeys,
+            bool? defaults, bool? descriptions, bool? triggers) => this with
+        {
+            IncludeIndexes = indexes ?? IncludeIndexes,
+            IncludeConstraints = constraints ?? IncludeConstraints,
+            IncludeForeignKeys = foreignKeys ?? IncludeForeignKeys,
+            IncludeDefaults = defaults ?? IncludeDefaults,
+            IncludeDescriptions = descriptions ?? IncludeDescriptions,
+            IncludeTriggers = triggers ?? IncludeTriggers
+        };
+    }
 
     internal sealed record ColumnInfo(
         int Ordinal,
@@ -11422,7 +10040,7 @@ public sealed partial class SqlMetadataService
         string? DefaultDefinition,
         string? Description);
 
-    private sealed record ProfileColumnMetadata(
+    internal sealed record ProfileColumnMetadata(
         string DataType,
         short MaxLength,
         byte Precision,
@@ -11438,12 +10056,7 @@ public sealed partial class SqlMetadataService
         DateTime ModifyDate,
         int ObjectId = 0,
         string TypeCode = "",
-        int[]? LineStartOffsets = null);
-
-    private sealed record ModuleCatalogSnapshot(
-        DateTimeOffset ValidatedAt,
-        UsageModuleSource[] Modules,
-        IReadOnlyDictionary<int, DateTime> Versions);
+        int[]? LineStartOffsets = null) : IVersionedModule;
 
     internal sealed record UsageMatch(
         string SourceKind,

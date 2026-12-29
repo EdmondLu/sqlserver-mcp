@@ -4,6 +4,7 @@ using ModelContextProtocol.Server;
 using SqlServerMcp.Core;
 using SqlServerMcp.DataAccess;
 using SqlServerMcp.Extensions.FastReport;
+using SqlServerMcp.Features;
 using SqlServerMcp.Features.Diagnostics;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
@@ -83,7 +84,7 @@ internal static class DatabaseTools
         CancellationToken cancellationToken = default)
     {
         var call = ToolInvocation.Get(context, ToolPolicy.CompareModules);
-        return call.RunAsync(() => ModuleCompareService.CompareAsync(call.Target, call.Other, schema, name,
+        return call.RunAsync(() => ModuleCompareService.CompareAsync(call.Target.ModuleComparison, call.Other.ModuleComparison, schema, name,
             otherSchema, otherName, ignoreDeclaredName, diffMode, maxHunks, maxDiffLinesPerSide, cancellationToken),
             schema, name);
     }
@@ -119,7 +120,7 @@ internal static class DatabaseTools
                 return Task.FromResult(LocalFileDiscovery.Discover(path, resolvedSchema, resolvedName,
                     patterns, excludePatterns, maxCandidates, cancellationToken));
 
-            return LocalCompareService.CompareFileAsync(call.Target.Metadata, resolvedSchema, resolvedName, path,
+            return LocalCompareService.CompareFileAsync(call.Target.Metadata.LocalComparison, resolvedSchema, resolvedName, path,
                 kind, contextLines, diffMode, maxHunks, maxDiffLinesPerSide, includeDetails, includeDescriptions,
                 maxTotalTokens, fields, cancellationToken);
         }, schema, name);

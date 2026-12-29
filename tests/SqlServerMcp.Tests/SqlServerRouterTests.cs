@@ -1,6 +1,8 @@
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Features;
+using SqlServerMcp.Features.Batch;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Management;
@@ -83,12 +85,13 @@ public sealed class SqlServerRouterTests
             Args(new { connection = "dev", database = "Test", otherConnection = "live", otherDatabase = "Test" }));
         Assert.NotNull(right);
         var calls = new List<string>();
-        var result = await ModuleCompareService.CompareWithReaderAsync(left, right, "dbo", "p", "dbo", "p",
+        var result = await ModuleCompareServiceTests.CompareWithReaderAsync(
+            left.ModuleComparison, right.ModuleComparison, "dbo", "p", "dbo", "p",
             true, null, null, null, default, async (backend, schema, name, ct) =>
             {
                 await Task.Yield();
-                calls.Add(backend.Options.ConnectionName);
-                var value = backend == left ? 1 : 2;
+                calls.Add(backend.ConnectionName);
+                var value = backend.IsSameTarget(left.ModuleComparison) ? 1 : 2;
                 return new SqlMetadataService.ModuleDefinitionInfo(schema, name, "procedure", "SQL_STORED_PROCEDURE",
                     DateTime.UnixEpoch, DateTime.UnixEpoch, true, false, $"CREATE PROCEDURE dbo.p AS SELECT {value};");
             });
@@ -137,7 +140,7 @@ public sealed class SqlServerRouterTests
     {
         var credentials = new Credentials();
         var api = Router(credentials).Lookup("dev", "Test").Metadata;
-        foreach (var last in new Tools.MetadataBatchRequest[]
+        foreach (var last in new MetadataBatchRequest[]
         {
             new("describe_table",Name:"History.dbo.Orders"), new("find_column"), new("bad"),
             new("verify_config_patch_file",FilePath:"test.sql"), new("compare_table_to_file", Name:"T"),
@@ -145,7 +148,7 @@ public sealed class SqlServerRouterTests
         })
         {
             var ex = await Assert.ThrowsAsync<SqlMcpException>(() =>
-                api.BatchMetadataAsync([new("describe_table", Name: "Test.dbo.Orders"), last], default));
+                api.Batch.BatchMetadataAsync([new("describe_table", Name: "Test.dbo.Orders"), last], default));
             Assert.Contains("requests[1]", ex.Message);
         }
         Assert.Equal(0, credentials.Reads);
