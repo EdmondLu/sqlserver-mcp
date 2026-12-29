@@ -1,7 +1,6 @@
 using System.Data;
 using System.Data.Common;
 using System.Globalization;
-using Microsoft.Data.SqlClient;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.DataAccess;
@@ -46,6 +45,7 @@ public sealed partial class SqlMetadataService
     {
         _options = options;
         _connectionFactory = connectionFactory;
+        Reader = new SqlQueryReader(connectionFactory.Executor, options.Limits.MaxCommandTimeoutSeconds);
         MeasureResponse = measureResponse ?? throw new ArgumentNullException(nameof(measureResponse));
         LowCodeReader = new LowCodeReader(connectionFactory.OpenConnectionAsync, options.Limits);
         _sqlGuard = sqlGuard;
@@ -54,13 +54,20 @@ public sealed partial class SqlMetadataService
 
     internal SqlServerMcpOptions Options => _options;
     internal MeasureResponse MeasureResponse { get; }
+    internal SqlQueryReader Reader { get; }
+    internal SqlServerMcpOptions QueryOptions => _options;
+    internal ReadonlySqlGuard QueryGuard => _sqlGuard;
+    internal string QueryDatabase => _connectionFactory.CurrentDatabase;
+    internal string? QueryLogin => _connectionFactory.CachedUserName;
+
+
     internal string CurrentDatabase => _connectionFactory.CurrentDatabase;
 
     internal void ClearMetadataCaches() => MetadataCache.Clear();
 
     internal void ClearDatabaseMetadataCaches(string database) => MetadataCache.Clear(database);
 
-    internal static (string Sql, List<SqlParameter> Parameters) BuildFindObjectsQuery(FindObjectsFilter filter)
+    internal static (string Sql, List<QueryArgument> Parameters) BuildFindObjectsQuery(FindObjectsFilter filter)
     {
         var orderBy = filter.SortBy switch
         {
@@ -69,7 +76,7 @@ public sealed partial class SqlMetadataService
             _ => "matched_object_name DESC, matched_schema_name DESC, matched_description DESC, object_name, schema_name"
         };
 
-        var parameters = new List<SqlParameter>();
+        var parameters = new List<QueryArgument>();
         var typePredicates = BuildInPredicate("O.type", "type", filter.ObjectTypeCodes, parameters);
         var dateFilter = string.Empty;
         if (filter.ModifiedSince is { } modifiedSince && filter.Since is { } since)
@@ -77,12 +84,12 @@ public sealed partial class SqlMetadataService
             // sys.objects stores server-local time. Only convert inputs that specify an offset.
             if (modifiedSince.EndsWith('Z') || modifiedSince.AsSpan(10).ContainsAny('+', '-'))
             {
-                parameters.Add(new("@modifiedSince", SqlDbType.DateTimeOffset) { Value = since });
+                parameters.Add(new("@modifiedSince", SqlDbType.DateTimeOffset, since));
                 dateFilter = "AND O.modify_date >= CONVERT(datetime2, SWITCHOFFSET(@modifiedSince, DATEPART(TZOFFSET, SYSDATETIMEOFFSET())))";
             }
             else
             {
-                parameters.Add(new("@modifiedSince", SqlDbType.DateTime2) { Value = since.DateTime });
+                parameters.Add(new("@modifiedSince", SqlDbType.DateTime2, since.DateTime));
                 dateFilter = "AND O.modify_date >= @modifiedSince";
             }
         }
@@ -90,7 +97,7 @@ public sealed partial class SqlMetadataService
         var terms = SplitKeyword(filter.Keyword ?? string.Empty);
         for (var i = 0; i < terms.Count; i++)
         {
-            parameters.Add(new($"@term{i}", SqlDbType.NVarChar, 4000) { Value = $"%{terms[i]}%" });
+            parameters.Add(new($"@term{i}", SqlDbType.NVarChar, $"%{terms[i]}%", 4000));
         }
 
         string Match(string expression) => terms.Count == 0 ? "1=0" : BuildLikeAny(expression, terms.Count);
@@ -141,10 +148,10 @@ public sealed partial class SqlMetadataService
         FindObjectsFilter filter, int offset, int effectiveLimit, CancellationToken cancellationToken)
     {
         var query = BuildFindObjectsQuery(filter);
-        query.Parameters.Add(new("@offset", SqlDbType.Int) { Value = offset });
-        query.Parameters.Add(new("@lastRank", SqlDbType.BigInt) { Value = (long)offset + effectiveLimit + 1 });
+        query.Parameters.Add(new("@offset", SqlDbType.Int, offset));
+        query.Parameters.Add(new("@lastRank", SqlDbType.BigInt, (long)offset + effectiveLimit + 1));
 
-        return QueryAsync(query.Sql, query.Parameters, reader => new ObjectMatchRow(
+        return Reader.QueryAsync(query.Sql, query.Parameters, reader => new ObjectMatchRow(
             reader.GetInt32("object_id"),
             reader.GetString("schema_name"),
             reader.GetString("object_name"),
@@ -185,10 +192,10 @@ public sealed partial class SqlMetadataService
         using var _ = _connectionFactory.UseDatabase(resolvedDatabase);
         var effectiveLimit = Math.Clamp(limit ?? 10, 1, 50);
         var typeCodes = ObjectTypeMapper.MapAllTypes(objectTypes);
-        var parameters = new List<SqlParameter>();
+        var parameters = new List<QueryArgument>();
         var typePredicate = BuildInPredicate("O.type", "resolveType", typeCodes, parameters);
         const int scanLimit = 20_000;
-        parameters.Add(new("@scanLimit", SqlDbType.Int) { Value = scanLimit });
+        parameters.Add(new("@scanLimit", SqlDbType.Int, scanLimit));
 
         var sql = $"""
                    SELECT TOP (@scanLimit)
@@ -211,7 +218,7 @@ public sealed partial class SqlMetadataService
                    ORDER BY S.name, O.type, O.name;
                    """;
 
-        var rows = await QueryAsync(
+        var rows = await Reader.QueryAsync(
             sql,
             parameters,
             reader => new DbObjectInfo(
@@ -276,7 +283,7 @@ public sealed partial class SqlMetadataService
             {
                 var (scopedSql, scopedParameters) = BuildReferencedObjectColumnsQuery(batch.Objects);
                 using var _ = _connectionFactory.UseDatabase(batch.Database);
-                return await QueryAsync(
+                return await Reader.QueryAsync(
                     scopedSql,
                     scopedParameters,
                     reader => (
@@ -291,16 +298,13 @@ public sealed partial class SqlMetadataService
             return suggestions;
         }
 
-        var unscopedParameters = new List<SqlParameter>(invalidColumns.Length);
+        var unscopedParameters = new List<QueryArgument>(invalidColumns.Length);
         var matchPredicates = new List<string>(invalidColumns.Length);
         for (var i = 0; i < invalidColumns.Length; i++)
         {
             var paramName = $"@requested{i}";
             var value = invalidColumns[i];
-            unscopedParameters.Add(new SqlParameter(paramName, SqlDbType.NVarChar, 128)
-            {
-                Value = value.Length <= 128 ? value : value[..128]
-            });
+            unscopedParameters.Add(new QueryArgument(paramName, SqlDbType.NVarChar, value.Length <= 128 ? value : value[..128], 128));
             matchPredicates.Add($"CHARINDEX({paramName}, C.name) > 0 OR CHARINDEX(C.name, {paramName}) > 0");
         }
 
@@ -318,7 +322,7 @@ public sealed partial class SqlMetadataService
                              ABS(LEN(C.name) - LEN(@requested0)),
                              S.name, O.name, C.column_id;
                          """;
-        var rows = await QueryAsync(
+        var rows = await Reader.QueryAsync(
             columnSql,
             unscopedParameters,
             reader => (
@@ -330,28 +334,22 @@ public sealed partial class SqlMetadataService
         return RankColumnSuggestions(invalidColumns, rows, currentDatabase: currentDatabase);
     }
 
-    internal static (string Sql, List<SqlParameter> Parameters) BuildReferencedObjectColumnsQuery(
+    internal static (string Sql, List<QueryArgument> Parameters) BuildReferencedObjectColumnsQuery(
         IReadOnlyList<(string? Schema, string Name)> referencedObjects)
     {
-        var parameters = new List<SqlParameter>(referencedObjects.Count * 2);
+        var parameters = new List<QueryArgument>(referencedObjects.Count * 2);
         var predicates = new List<string>(referencedObjects.Count);
         var idx = 0;
 
         foreach (var obj in referencedObjects.Take(MaxReferencedObjectsForErrorSuggestions))
         {
             var objParam = $"@refObj{idx}";
-            parameters.Add(new SqlParameter(objParam, SqlDbType.NVarChar, 128)
-            {
-                Value = obj.Name.Length <= 128 ? obj.Name : obj.Name[..128]
-            });
+            parameters.Add(new QueryArgument(objParam, SqlDbType.NVarChar, obj.Name.Length <= 128 ? obj.Name : obj.Name[..128], 128));
 
             if (!string.IsNullOrWhiteSpace(obj.Schema))
             {
                 var schemaParam = $"@refSchema{idx}";
-                parameters.Add(new SqlParameter(schemaParam, SqlDbType.NVarChar, 128)
-                {
-                    Value = obj.Schema.Length <= 128 ? obj.Schema : obj.Schema[..128]
-                });
+                parameters.Add(new QueryArgument(schemaParam, SqlDbType.NVarChar, obj.Schema.Length <= 128 ? obj.Schema : obj.Schema[..128], 128));
                 predicates.Add($"(S.name = {schemaParam} AND O.name = {objParam})");
             }
             else
@@ -425,12 +423,12 @@ public sealed partial class SqlMetadataService
                    """;
 
         var parameterValue = exact ? column : $"%{column}%";
-        return QueryAsync(
+        return Reader.QueryAsync(
             sql,
             [
-                new("@limit", SqlDbType.Int) { Value = queryLimit },
-                new("@offset", SqlDbType.Int) { Value = offset },
-                new("@column", SqlDbType.NVarChar, 256) { Value = parameterValue }
+                new("@limit", SqlDbType.Int, queryLimit),
+                new("@offset", SqlDbType.Int, offset),
+                new("@column", SqlDbType.NVarChar, parameterValue, 256)
             ],
             reader => new ColumnMatchRow(
                 reader.GetString("schema_name"),
@@ -462,11 +460,11 @@ public sealed partial class SqlMetadataService
                                    INNER JOIN sys.types T ON T.user_type_id=C.user_type_id
                                    WHERE C.object_id=@objectId AND C.name=@column;
                                    """;
-        var metadataRows = await QueryAsync(
+        var metadataRows = await Reader.QueryAsync(
             metadataSql,
             [
-                new("@objectId", SqlDbType.Int) { Value = objectId },
-                new("@column", SqlDbType.NVarChar, 128) { Value = column }
+                new("@objectId", SqlDbType.Int, objectId),
+                new("@column", SqlDbType.NVarChar, column, 128)
             ],
             reader => new ProfileColumnMetadata(
                 reader.GetString("data_type"),
@@ -515,9 +513,9 @@ public sealed partial class SqlMetadataService
                             FROM {qualifiedObject};
                             """;
         var aggregateParameters = declaredMaxCharacters is > 0
-            ? new[] { new SqlParameter("@declaredMaxCharacters", SqlDbType.Int) { Value = declaredMaxCharacters.Value } }
+            ? new[] { new QueryArgument("@declaredMaxCharacters", SqlDbType.Int, declaredMaxCharacters.Value) }
             : [];
-        return (await QueryAsync(
+        return (await Reader.QueryAsync(
             aggregateSql,
             aggregateParameters,
             reader => new
@@ -547,7 +545,7 @@ public sealed partial class SqlMetadataService
                               GROUP BY LEN({textExpression})
                               ORDER BY value_length;
                               """;
-        return QueryAsync<object>(
+        return Reader.QueryAsync<object>(
             distributionSql,
             [],
             reader => new
@@ -570,11 +568,11 @@ public sealed partial class SqlMetadataService
                         WHERE {quotedColumn} IS NOT NULL
                         ORDER BY LEN({textExpression}) DESC, LEFT({textExpression}, @maxTextLength);
                         """;
-        return QueryAsync<object>(
+        return Reader.QueryAsync<object>(
             sampleSql,
             [
-                new("@sampleLimit", SqlDbType.Int) { Value = effectiveSampleLimit },
-                new("@maxTextLength", SqlDbType.Int) { Value = _options.Limits.MaxTextLength }
+                new("@sampleLimit", SqlDbType.Int, effectiveSampleLimit),
+                new("@maxTextLength", SqlDbType.Int, _options.Limits.MaxTextLength)
             ],
             reader => new
             {
@@ -627,17 +625,17 @@ public sealed partial class SqlMetadataService
         IReadOnlyList<string> terms, string[] objectTypeCodes, int offset, int queryLimit,
         Func<UsageModuleSource, T> project, CancellationToken cancellationToken)
     {
-        var parameters = new List<SqlParameter>
+        var parameters = new List<QueryArgument>
         {
-            new("@limit", SqlDbType.Int) { Value = queryLimit },
-            new("@offset", SqlDbType.Int) { Value = offset }
+            new("@limit", SqlDbType.Int, queryLimit),
+            new("@offset", SqlDbType.Int, offset)
         };
 
         var termPredicates = new List<string>();
         for (var i = 0; i < terms.Count; i++)
         {
             var parameterName = $"@term{i}";
-            parameters.Add(new SqlParameter(parameterName, SqlDbType.NVarChar, 4000) { Value = terms[i] });
+            parameters.Add(new QueryArgument(parameterName, SqlDbType.NVarChar, terms[i], 4000));
             termPredicates.Add($"CHARINDEX({parameterName}, M.definition) > 0");
         }
 
@@ -660,7 +658,7 @@ public sealed partial class SqlMetadataService
                    OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY;
                    """;
 
-        return QueryAsync(
+        return Reader.QueryAsync(
             sql,
             parameters,
             reader => project(new UsageModuleSource(
@@ -684,12 +682,12 @@ public sealed partial class SqlMetadataService
             return [];
         }
 
-        var parameters = new List<SqlParameter>();
+        var parameters = new List<QueryArgument>();
         var predicates = new List<string>();
         for (var i = 0; i < references.Count; i++)
         {
-            parameters.Add(new($"@validationSchema{i}", SqlDbType.NVarChar, 128) { Value = references[i].Schema });
-            parameters.Add(new($"@validationName{i}", SqlDbType.NVarChar, 128) { Value = references[i].Name });
+            parameters.Add(new($"@validationSchema{i}", SqlDbType.NVarChar, references[i].Schema, 128));
+            parameters.Add(new($"@validationName{i}", SqlDbType.NVarChar, references[i].Name, 128));
             predicates.Add($"(S.name=@validationSchema{i} AND O.name=@validationName{i})");
         }
 
@@ -705,7 +703,7 @@ public sealed partial class SqlMetadataService
                    WHERE ({string.Join(" OR ", predicates)})
                    ORDER BY S.name, O.name, C.column_id;
                    """;
-        var rows = await QueryAsync(
+        var rows = await Reader.QueryAsync(
             sql,
             parameters,
             reader => new
@@ -737,12 +735,12 @@ public sealed partial class SqlMetadataService
         IReadOnlyList<TsqlUserTypeReference> uniqueTypes,
         CancellationToken cancellationToken)
     {
-        var parameters = new List<SqlParameter>();
+        var parameters = new List<QueryArgument>();
         var predicates = new List<string>();
         for (var i = 0; i < uniqueTypes.Count; i++)
         {
-            parameters.Add(new($"@typeSchema{i}", SqlDbType.NVarChar, 128) { Value = uniqueTypes[i].Schema });
-            parameters.Add(new($"@typeName{i}", SqlDbType.NVarChar, 128) { Value = uniqueTypes[i].Name });
+            parameters.Add(new($"@typeSchema{i}", SqlDbType.NVarChar, uniqueTypes[i].Schema, 128));
+            parameters.Add(new($"@typeName{i}", SqlDbType.NVarChar, uniqueTypes[i].Name, 128));
             predicates.Add($"(S.name=@typeSchema{i} AND T.name=@typeName{i})");
         }
 
@@ -752,7 +750,7 @@ public sealed partial class SqlMetadataService
                    INNER JOIN sys.schemas S ON S.schema_id=T.schema_id
                    WHERE {string.Join(" OR ", predicates)};
                    """;
-        var rows = await QueryAsync(
+        var rows = await Reader.QueryAsync(
             sql,
             parameters,
             reader => new
@@ -786,11 +784,11 @@ public sealed partial class SqlMetadataService
                            WHERE S.name=@schema AND O.name=@name
                            ORDER BY P.parameter_id;
                            """;
-        var rows = await QueryAsync(
+        var rows = await Reader.QueryAsync(
             sql,
             [
-                new("@schema", SqlDbType.NVarChar, 128) { Value = module.Schema },
-                new("@name", SqlDbType.NVarChar, 128) { Value = module.Name }
+                new("@schema", SqlDbType.NVarChar, module.Schema, 128),
+                new("@name", SqlDbType.NVarChar, module.Name, 128)
             ],
             reader => new
             {
@@ -820,9 +818,6 @@ public sealed partial class SqlMetadataService
 
     internal (string Database, string Schema, string Name) ResolveComparisonTarget(string? schema, string name)
         => _options.ResolveQualifiedObject(ComparisonDatabase, schema, name);
-
-    internal static bool IsMetadataPermissionError(Exception error)
-        => error is SqlException { Number: 229 or 230 or 297 or 300 };
 
     internal int ResolveCommandTimeoutSeconds(int? requested)
     {
@@ -916,10 +911,10 @@ public sealed partial class SqlMetadataService
         string[] typeCodes,
         CancellationToken cancellationToken)
     {
-        var parameters = new List<SqlParameter>
+        var parameters = new List<QueryArgument>
         {
-            new("@schema", SqlDbType.NVarChar, 128) { Value = schema },
-            new("@name", SqlDbType.NVarChar, 128) { Value = name }
+            new("@schema", SqlDbType.NVarChar, schema, 128),
+            new("@name", SqlDbType.NVarChar, name, 128)
         };
 
         var typePredicates = BuildInPredicate("O.type", "type", typeCodes, parameters);
@@ -944,7 +939,7 @@ public sealed partial class SqlMetadataService
                        AND {typePredicates};
                    """;
 
-        var rows = await QueryAsync(
+        var rows = await Reader.QueryAsync(
             sql,
             parameters,
             reader => new DbObjectInfo(
@@ -1015,9 +1010,9 @@ public sealed partial class SqlMetadataService
                                AND PS.index_id IN (0, 1);
                            """;
 
-        var rows = await QueryAsync(
+        var rows = await Reader.QueryAsync(
             sql,
-            [new("@objectId", SqlDbType.Int) { Value = objectId }],
+            [new("@objectId", SqlDbType.Int, objectId)],
             reader => new
             {
                 rowCount = reader.IsDBNull(reader.GetOrdinal("row_count")) ? 0L : Convert.ToInt64(reader.GetValue(reader.GetOrdinal("row_count"))),
@@ -1054,7 +1049,7 @@ public sealed partial class SqlMetadataService
                                AND T.is_ms_shipped=0
                            ORDER BY FS.name, F.name, TS.name, T.name;
                            """;
-        var rows = await QueryAsync(
+        var rows = await Reader.QueryAsync(
             sql,
             [],
             reader => new DependencyEdge(
@@ -1107,9 +1102,9 @@ public sealed partial class SqlMetadataService
                        AND {predicate}
                    ORDER BY FS.name, F.name, TS.name, T.name;
                    """;
-        var rows = await QueryAsync(
+        var rows = await Reader.QueryAsync(
             sql,
-            [new("@objectId", SqlDbType.Int) { Value = objectId }],
+            [new("@objectId", SqlDbType.Int, objectId)],
             reader => new DependencyEdge(
                 reader.GetInt32("from_object_id"),
                 reader.GetString("from_schema"),
@@ -1146,9 +1141,9 @@ public sealed partial class SqlMetadataService
                            ORDER BY referenced_schema_name, referenced_entity_name, referenced_minor_name;
                            """;
 
-        var rows = await QueryAsync(
+        var rows = await Reader.QueryAsync(
             sql,
-            [new("@objectId", SqlDbType.Int) { Value = objectId }],
+            [new("@objectId", SqlDbType.Int, objectId)],
             reader => new
             {
                 referencedServer = reader.GetNullableString("referenced_server_name"),
@@ -1187,9 +1182,9 @@ public sealed partial class SqlMetadataService
                            ORDER BY S.name, O.name, D.referenced_minor_id;
                            """;
 
-        var rows = await QueryAsync(
+        var rows = await Reader.QueryAsync(
             sql,
-            [new("@objectId", SqlDbType.Int) { Value = objectId }],
+            [new("@objectId", SqlDbType.Int, objectId)],
             reader => new
             {
                 referencingSchema = reader.GetString("referencing_schema_name"),
@@ -1228,17 +1223,17 @@ public sealed partial class SqlMetadataService
                    ORDER BY S.name, O.name, C.column_id;
                    """;
 
-        var parameters = new List<SqlParameter>
+        var parameters = new List<QueryArgument>
         {
-            new("@name", SqlDbType.NVarChar, 128) { Value = name }
+            new("@name", SqlDbType.NVarChar, name, 128)
         };
 
         if (!string.IsNullOrWhiteSpace(schema))
         {
-            parameters.Add(new("@schema", SqlDbType.NVarChar, 128) { Value = schema });
+            parameters.Add(new("@schema", SqlDbType.NVarChar, schema, 128));
         }
 
-        var rows = await QueryAsync(
+        var rows = await Reader.QueryAsync(
             sql,
             parameters,
             reader => new UsageMatch(
@@ -1273,7 +1268,7 @@ public sealed partial class SqlMetadataService
                            WHERE O.is_ms_shipped=0
                                AND O.type IN (N'V', N'P', N'PC', N'FN', N'IF', N'TF', N'FS', N'FT', N'TR');
                            """;
-        var rows = await QueryAsync(
+        var rows = await Reader.QueryAsync(
             sql,
             [],
             reader => new
@@ -1303,7 +1298,7 @@ public sealed partial class SqlMetadataService
                                AND O.type IN (N'V', N'P', N'PC', N'FN', N'IF', N'TF', N'FS', N'FT', N'TR')
                            ORDER BY S.name, O.type, O.name;
                            """;
-        var rows = await QueryAsync(
+        var rows = await Reader.QueryAsync(
             sql,
             [],
             reader =>
@@ -1383,9 +1378,9 @@ public sealed partial class SqlMetadataService
                                  WHERE C.object_id=@objectId
                                  ORDER BY C.column_id;
                                  """;
-        var columns = await QueryAsync(
+        var columns = await Reader.QueryAsync(
             columnSql,
-            [new("@objectId", SqlDbType.Int) { Value = dbObject.ObjectId }],
+            [new("@objectId", SqlDbType.Int, dbObject.ObjectId)],
             reader => new TableColumnSpec(
                 reader.GetInt32("column_id"),
                 reader.GetString("column_name"),
@@ -1424,9 +1419,9 @@ public sealed partial class SqlMetadataService
                                 WHERE I.object_id=@objectId AND I.index_id>0 AND I.is_hypothetical=0
                                 ORDER BY I.index_id, IC.key_ordinal, IC.index_column_id;
                                 """;
-        var indexRows = await QueryAsync(
+        var indexRows = await Reader.QueryAsync(
             indexSql,
-            [new("@objectId", SqlDbType.Int) { Value = dbObject.ObjectId }],
+            [new("@objectId", SqlDbType.Int, dbObject.ObjectId)],
             reader => new IndexRow(
                 reader.GetInt32("index_id"),
                 reader.GetNullableString("index_name"),
@@ -1476,9 +1471,9 @@ public sealed partial class SqlMetadataService
                               WHERE KC.parent_object_id=@objectId
                               ORDER BY KC.name, IC.key_ordinal;
                               """;
-        var keyRows = await QueryAsync(
+        var keyRows = await Reader.QueryAsync(
             keySql,
-            [new("@objectId", SqlDbType.Int) { Value = dbObject.ObjectId }],
+            [new("@objectId", SqlDbType.Int, dbObject.ObjectId)],
             reader => new
             {
                 Name = reader.GetString("constraint_name"),
@@ -1508,9 +1503,9 @@ public sealed partial class SqlMetadataService
                                 WHERE parent_object_id=@objectId
                                 ORDER BY name;
                                 """;
-        var checks = await QueryAsync(
+        var checks = await Reader.QueryAsync(
             checkSql,
-            [new("@objectId", SqlDbType.Int) { Value = dbObject.ObjectId }],
+            [new("@objectId", SqlDbType.Int, dbObject.ObjectId)],
             reader => new TableCheckConstraintSpec(
                 reader.GetString("constraint_name"),
                 TableScriptAnalyzer.NormalizeExpression(reader.GetNullableString("definition"))),
@@ -1535,9 +1530,9 @@ public sealed partial class SqlMetadataService
                                      WHERE FK.parent_object_id=@objectId
                                      ORDER BY FK.name, FKC.constraint_column_id;
                                      """;
-        var foreignKeyRows = await QueryAsync(
+        var foreignKeyRows = await Reader.QueryAsync(
             foreignKeySql,
-            [new("@objectId", SqlDbType.Int) { Value = dbObject.ObjectId }],
+            [new("@objectId", SqlDbType.Int, dbObject.ObjectId)],
             reader => new
             {
                 Name = reader.GetString("foreign_key_name"),
@@ -1612,9 +1607,9 @@ public sealed partial class SqlMetadataService
                            ORDER BY C.column_id;
                            """;
 
-        return await QueryAsync(
+        return await Reader.QueryAsync(
             sql,
-            [new("@objectId", SqlDbType.Int) { Value = objectId }],
+            [new("@objectId", SqlDbType.Int, objectId)],
             reader => new ColumnInfo(
                 reader.GetInt32("column_id"),
                 reader.GetString("column_name"),
@@ -1659,9 +1654,9 @@ public sealed partial class SqlMetadataService
                            ORDER BY I.index_id, IC.key_ordinal, IC.index_column_id;
                            """;
 
-        var rows = await QueryAsync(
+        var rows = await Reader.QueryAsync(
             sql,
-            [new("@objectId", SqlDbType.Int) { Value = objectId }],
+            [new("@objectId", SqlDbType.Int, objectId)],
             reader => new IndexRow(
                 reader.GetInt32("index_id"),
                 reader.GetNullableString("index_name"),
@@ -1739,9 +1734,9 @@ public sealed partial class SqlMetadataService
                            ORDER BY KC.name, IC.key_ordinal;
                            """;
 
-        var rows = await QueryAsync(
+        var rows = await Reader.QueryAsync(
             sql,
-            [new("@objectId", SqlDbType.Int) { Value = objectId }],
+            [new("@objectId", SqlDbType.Int, objectId)],
             reader => new
             {
                 Name = reader.GetString("constraint_name"),
@@ -1786,9 +1781,9 @@ public sealed partial class SqlMetadataService
                            ORDER BY C.column_id;
                            """;
 
-        var rows = await QueryAsync(
+        var rows = await Reader.QueryAsync(
             sql,
-            [new("@objectId", SqlDbType.Int) { Value = objectId }],
+            [new("@objectId", SqlDbType.Int, objectId)],
             reader => new
             {
                 name = reader.GetString("constraint_name"),
@@ -1813,9 +1808,9 @@ public sealed partial class SqlMetadataService
                            ORDER BY CC.name;
                            """;
 
-        var rows = await QueryAsync(
+        var rows = await Reader.QueryAsync(
             sql,
-            [new("@objectId", SqlDbType.Int) { Value = objectId }],
+            [new("@objectId", SqlDbType.Int, objectId)],
             reader => new
             {
                 name = reader.GetString("constraint_name"),
@@ -1846,9 +1841,9 @@ public sealed partial class SqlMetadataService
                            ORDER BY T.name, E.type_desc;
                            """;
 
-        var rows = await QueryAsync(
+        var rows = await Reader.QueryAsync(
             sql,
-            [new("@objectId", SqlDbType.Int) { Value = objectId }],
+            [new("@objectId", SqlDbType.Int, objectId)],
             reader => new TriggerEventRow(
                 reader.GetInt32("trigger_id"),
                 reader.GetString("trigger_name"),
@@ -1894,9 +1889,9 @@ public sealed partial class SqlMetadataService
                            ORDER BY FK.name, FKC.constraint_column_id;
                            """;
 
-        var rows = await QueryAsync(
+        var rows = await Reader.QueryAsync(
             sql,
-            [new("@objectId", SqlDbType.Int) { Value = objectId }],
+            [new("@objectId", SqlDbType.Int, objectId)],
             reader => new ForeignKeyRow(
                 reader.GetString("foreign_key_name"),
                 reader.GetString("parent_schema"),
@@ -1936,97 +1931,6 @@ public sealed partial class SqlMetadataService
             .ToArray();
     }
 
-    private async Task<List<T>> QueryAsync<T>(
-        string sql,
-        IEnumerable<SqlParameter> parameters,
-        Func<SqlDataReader, T> map,
-        CancellationToken cancellationToken,
-        int? commandTimeoutSeconds = null,
-        IReadOnlyDictionary<string, object?>? sessionContext = null)
-    {
-        try
-        {
-            await using var connection = await _connectionFactory.OpenConnectionAsync(cancellationToken);
-            await using var session = sessionContext is null ? null
-                : new ReadonlySession(connection, commandTimeoutSeconds ?? _options.Limits.CommandTimeoutSeconds);
-            if (session is not null)
-            {
-                await session.StartAsync(sessionContext, cancellationToken);
-            }
-
-            await using var command = CreateCommand(connection, sql, commandTimeoutSeconds);
-            command.Transaction = session?.Transaction;
-            foreach (var parameter in parameters)
-            {
-                command.Parameters.Add(parameter);
-            }
-
-            var rows = new List<T>();
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                rows.Add(map(reader));
-            }
-
-            return rows;
-        }
-        catch (SqlMcpException)
-        {
-            throw;
-        }
-        catch (SqlException ex) when (ex.Number == -2)
-        {
-            throw new SqlMcpException(ErrorCodes.SqlTimeout, "SQL command timed out.", ex.Message,
-                Core.SqlErrorCatalog.BuildSqlErrorHint(ErrorCodes.SqlTimeout), ex, ex.Number, ex.LineNumber,
-                Core.SqlErrorCatalog.BuildSqlErrorSuggestions(ErrorCodes.SqlTimeout, _options.Limits.MaxCommandTimeoutSeconds));
-        }
-        catch (SqlException ex) when (ex.Number == 1222)
-        {
-            throw new SqlMcpException(ErrorCodes.SqlLockTimeout, "SQL lock timeout.", ex.Message, null, ex);
-        }
-        catch (SqlException ex)
-        {
-            var errorCode = Core.SqlErrorCatalog.ClassifySqlError(ex.Number);
-            throw new SqlMcpException(
-                errorCode,
-                ex.Message,
-                ex.Message,
-                null,
-                ex,
-                ex.Number,
-                ex.LineNumber);
-        }
-    }
-
-    internal SqlCommand CreateCommand(SqlConnection connection, string sql, int? commandTimeoutSeconds = null)
-    {
-        return new SqlCommand(sql, connection)
-        {
-            CommandTimeout = commandTimeoutSeconds ?? _options.Limits.CommandTimeoutSeconds
-        };
-    }
-
-    private static SqlParameter CreateSqlParameter(UserSqlParameterSpec spec)
-    {
-        var parameter = new SqlParameter(spec.Name, spec.DbType)
-        {
-            Value = spec.Value ?? DBNull.Value
-        };
-
-        if (spec.Size is not null)
-        {
-            parameter.Size = spec.Size.Value;
-        }
-
-        if (spec.DbType == SqlDbType.Decimal)
-        {
-            parameter.Precision = 38;
-            parameter.Scale = 10;
-        }
-
-        return parameter;
-    }
-
     internal async Task<ModuleDefinitionInfo> GetModuleDefinitionCoreAsync(
         string schema,
         string name,
@@ -2053,11 +1957,11 @@ public sealed partial class SqlMetadataService
                                AND O.type IN (N'V', N'P', N'PC', N'FN', N'IF', N'TF', N'TR');
                            """;
 
-        var rows = await QueryAsync(
+        var rows = await Reader.QueryAsync(
             sql,
             [
-                new("@schema", SqlDbType.NVarChar, 128) { Value = schema },
-                new("@name", SqlDbType.NVarChar, 128) { Value = name }
+                new("@schema", SqlDbType.NVarChar, schema, 128),
+                new("@name", SqlDbType.NVarChar, name, 128)
             ],
             reader => new ModuleDefinitionInfo(
                 reader.GetString("schema_name"),
@@ -2136,7 +2040,7 @@ public sealed partial class SqlMetadataService
         new Core.ResponseBudget(_options.Limits.MaxResultMb).EnsureFits(measured, reserveBytes: 256, hint: hint);
     }
 
-    private static long? GetNullableInt64(SqlDataReader reader, string name)
+    private static long? GetNullableInt64(DbDataReader reader, string name)
     {
         var ordinal = reader.GetOrdinal(name);
         return reader.IsDBNull(ordinal)
@@ -2144,7 +2048,7 @@ public sealed partial class SqlMetadataService
             : Convert.ToInt64(reader.GetValue(ordinal), CultureInfo.InvariantCulture);
     }
 
-    private static decimal? GetNullableDecimal(SqlDataReader reader, string name)
+    private static decimal? GetNullableDecimal(DbDataReader reader, string name)
     {
         var ordinal = reader.GetOrdinal(name);
         return reader.IsDBNull(ordinal)
@@ -2161,7 +2065,7 @@ public sealed partial class SqlMetadataService
         string expression,
         string parameterPrefix,
         IReadOnlyList<string> values,
-        List<SqlParameter> parameters)
+        List<QueryArgument> parameters)
     {
         if (values.Count == 0)
         {
@@ -2173,7 +2077,7 @@ public sealed partial class SqlMetadataService
         {
             var parameterName = $"@{parameterPrefix}{i}";
             parameterNames.Add(parameterName);
-            parameters.Add(new SqlParameter(parameterName, SqlDbType.NVarChar, 2) { Value = values[i] });
+            parameters.Add(new QueryArgument(parameterName, SqlDbType.NVarChar, values[i], 2));
         }
 
         return $"{expression} IN ({string.Join(", ", parameterNames)})";
@@ -2232,60 +2136,4 @@ public sealed partial class SqlMetadataService
     internal LowCodeTarget LowCodeTarget => new(_options.ConnectionName, _connectionFactory.CurrentDatabase,
         Paging, _options.TextSearch, _options.Limits, _options.Policy);
     internal ILowCodeReader LowCodeReader { get; }
-}
-
-internal static class SqlDataReaderExtensions
-{
-    public static string GetString(this SqlDataReader reader, string name)
-    {
-        return reader.GetString(reader.GetOrdinal(name));
-    }
-
-    public static string? GetNullableString(this SqlDataReader reader, string name)
-        => GetNullableString((DbDataReader)reader, name);
-
-    internal static string? GetNullableString(this DbDataReader reader, string name)
-    {
-        var ordinal = reader.GetOrdinal(name);
-        return reader.IsDBNull(ordinal) ? null : Convert.ToString(reader.GetValue(ordinal));
-    }
-
-    public static int GetInt32(this SqlDataReader reader, string name)
-    {
-        return reader.GetInt32(reader.GetOrdinal(name));
-    }
-
-    public static int? GetNullableInt32(this SqlDataReader reader, string name)
-        => GetNullableInt32((DbDataReader)reader, name);
-
-    internal static int? GetNullableInt32(this DbDataReader reader, string name)
-    {
-        var ordinal = reader.GetOrdinal(name);
-        return reader.IsDBNull(ordinal) ? null : Convert.ToInt32(reader.GetValue(ordinal), System.Globalization.CultureInfo.InvariantCulture);
-    }
-
-    public static short GetInt16(this SqlDataReader reader, string name)
-    {
-        return reader.GetInt16(reader.GetOrdinal(name));
-    }
-
-    public static byte GetByte(this SqlDataReader reader, string name)
-    {
-        return reader.GetByte(reader.GetOrdinal(name));
-    }
-
-    public static bool GetBoolean(this SqlDataReader reader, string name)
-    {
-        return reader.GetBoolean(reader.GetOrdinal(name));
-    }
-
-    public static bool GetBooleanFromInt(this SqlDataReader reader, string name)
-    {
-        return Convert.ToInt32(reader.GetValue(reader.GetOrdinal(name)), System.Globalization.CultureInfo.InvariantCulture) == 1;
-    }
-
-    public static DateTime GetDateTime(this SqlDataReader reader, string name)
-    {
-        return reader.GetDateTime(reader.GetOrdinal(name));
-    }
 }

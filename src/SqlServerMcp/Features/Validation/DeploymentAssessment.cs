@@ -1,3 +1,4 @@
+using SqlServerMcp.DataAccess;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 
@@ -100,7 +101,7 @@ internal static class DeploymentAssessment
             return ClassifyTargetComparisonFailure(sql);
         }
 
-        if (!SqlMetadataService.IsMetadataPermissionError(exception))
+        if (!SqlQueryReader.IsMetadataPermissionError(exception))
         {
             return null;
         }

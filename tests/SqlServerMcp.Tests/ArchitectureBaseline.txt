@@ -7,17 +7,5 @@ SqlServerMcp.Infrastructure.RuntimeCatalog -> SqlServerMcp.Management.ConfigStor
 SqlServerMcp.Infrastructure.SqlBackend -> SqlServerMcp.Sql.ReadonlySqlGuard
 SqlServerMcp.Infrastructure.SqlBackend -> SqlServerMcp.Sql.SqlMetadataService
 SqlServerMcp.Infrastructure.SqlConnectionFactory -> Microsoft.Data.SqlClient.SqlConnection
-SqlServerMcp.Sql.SqlDataReaderExtensions -> Microsoft.Data.SqlClient.SqlDataReader
-SqlServerMcp.Sql.SqlMetadataService -> Microsoft.Data.SqlClient.SqlCommand
 SqlServerMcp.Sql.SqlMetadataService -> Microsoft.Data.SqlClient.SqlConnection
-SqlServerMcp.Sql.SqlMetadataService -> Microsoft.Data.SqlClient.SqlDataReader
-SqlServerMcp.Sql.SqlMetadataService -> Microsoft.Data.SqlClient.SqlException
-SqlServerMcp.Sql.SqlMetadataService -> Microsoft.Data.SqlClient.SqlParameter
-SqlServerMcp.Sql.SqlMetadataService -> Microsoft.Data.SqlClient.SqlParameterCollection
-SqlServerMcp.Sql.SqlMetadataService -> Microsoft.Data.SqlClient.SqlTransaction
 SqlServerMcp.Sql.SqlMetadataService -> SqlServerMcp.Infrastructure.SqlConnectionFactory
-SqlServerMcp.Sql.SqlMetadataService.ReadonlySession -> Microsoft.Data.SqlClient.SqlCommand
-SqlServerMcp.Sql.SqlMetadataService.ReadonlySession -> Microsoft.Data.SqlClient.SqlConnection
-SqlServerMcp.Sql.SqlMetadataService.ReadonlySession -> Microsoft.Data.SqlClient.SqlParameter
-SqlServerMcp.Sql.SqlMetadataService.ReadonlySession -> Microsoft.Data.SqlClient.SqlParameterCollection
-SqlServerMcp.Sql.SqlMetadataService.ReadonlySession -> Microsoft.Data.SqlClient.SqlTransaction

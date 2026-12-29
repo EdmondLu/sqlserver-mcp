@@ -1,3 +1,4 @@
+using SqlServerMcp.DataAccess;
 using System.Data;
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
@@ -133,7 +134,7 @@ public sealed class SessionContextTests
     }
 
     private sealed class FakeSession(SqlConnection connection, Dictionary<string, object> pool)
-        : SqlMetadataService.ReadonlySession(connection, 15)
+        : ReadonlySession(connection, 15)
     {
         internal List<string> Events { get; } = [];
         internal string? FailAt { get; init; }

@@ -10,7 +10,7 @@ internal static class QueryServices
 {
     extension(SqlMetadataService source)
     {
-        internal ReadonlyQueryService Queries => new(source, source);
-        internal QueryStoreService QueryStore => new(source, source);
+        internal ReadonlyQueryService Queries => new(source, source.Reader);
+        internal QueryStoreService QueryStore => new(source, source.Reader);
     }
 }

@@ -233,8 +233,8 @@ public sealed class CompactDescribeAndOutlineTests
         var filter = CatalogService.BuildFindObjectsFilter(keyword, ["trigger"], since, sort);
         var query = SqlMetadataService.BuildFindObjectsQuery(filter);
         Assert.Equal(expected, filter.SortBy);
-        Assert.Equal(dateType, query.Parameters.Single(p => p.ParameterName == "@modifiedSince").SqlDbType);
-        Assert.Equal("TR", query.Parameters.Single(p => p.ParameterName == "@type0").Value);
+        Assert.Equal(dateType, query.Parameters.Single(p => p.Name == "@modifiedSince").Type);
+        Assert.Equal("TR", query.Parameters.Single(p => p.Name == "@type0").Value);
         Assert.Equal("trigger", ObjectTypeMapper.ToPublicType("TR"));
         Assert.Contains("OBJECT_NAME(O.parent_object_id)", query.Sql);
         Assert.Contains("O.create_date, O.modify_date", query.Sql);
@@ -320,7 +320,7 @@ public sealed class CompactDescribeAndOutlineTests
         var filter = CatalogService.BuildFindObjectsFilter("item's", ["table"], "2026-12-21", null);
         var query = SqlMetadataService.BuildFindObjectsQuery(filter);
         Assert.DoesNotContain("item's", query.Sql);
-        Assert.Equal("%item's%", query.Parameters.Single(p => p.ParameterName == "@term0").Value);
+        Assert.Equal("%item's%", query.Parameters.Single(p => p.Name == "@term0").Value);
         Assert.Equal(filter.Fingerprint, CatalogService.BuildFindObjectsFilter("item's", ["TABLE"], "2026-12-21", "relevance").Fingerprint);
         Assert.NotEqual(filter.Fingerprint, CatalogService.BuildFindObjectsFilter("item", ["table"], "2026-12-21", null).Fingerprint);
         Assert.NotEqual(filter.Fingerprint, CatalogService.BuildFindObjectsFilter("item's", ["trigger"], "2026-12-21", null).Fingerprint);

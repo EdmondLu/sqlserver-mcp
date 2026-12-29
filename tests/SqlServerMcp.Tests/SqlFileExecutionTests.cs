@@ -290,9 +290,9 @@ public sealed class SqlFileExecutionTests : IDisposable
     public void Timeout_SetsCommandWithoutChangingDefault(int? seconds, int expected)
     {
         using var connection = new SqlConnection();
-        using var command = _metadata.CreateCommand(connection, "SELECT 1", _metadata.ResolveCommandTimeoutSeconds(seconds));
+        using var command = _metadata.Reader.CreateCommand(connection, "SELECT 1", _metadata.ResolveCommandTimeoutSeconds(seconds));
         Assert.Equal(expected, command.CommandTimeout);
-        using var other = _metadata.CreateCommand(connection, "SELECT 1");
+        using var other = _metadata.Reader.CreateCommand(connection, "SELECT 1");
         Assert.Equal(15, other.CommandTimeout);
     }
 

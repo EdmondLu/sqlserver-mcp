@@ -653,9 +653,9 @@ public sealed class AuditGapRegressionTests
         Assert.Contains("(O.name = @refObj1)", scopedSql, StringComparison.Ordinal);
         Assert.Contains("ORDER BY S.name, O.name, C.column_id;", scopedSql, StringComparison.Ordinal);
         Assert.Equal(3, parameters.Count);
-        Assert.Contains(parameters, p => p.ParameterName == "@refSchema0" && Equals(p.Value, "dbo"));
-        Assert.Contains(parameters, p => p.ParameterName == "@refObj0" && Equals(p.Value, "AppForm"));
-        Assert.Contains(parameters, p => p.ParameterName == "@refObj1" && Equals(p.Value, "Orders"));
+        Assert.Contains(parameters, p => p.Name == "@refSchema0" && Equals(p.Value, "dbo"));
+        Assert.Contains(parameters, p => p.Name == "@refObj0" && Equals(p.Value, "AppForm"));
+        Assert.Contains(parameters, p => p.Name == "@refObj1" && Equals(p.Value, "Orders"));
 
         // Even an exact-name column (score 1.0 >= 0.85) from an unrelated table must never leak when referenced scope exists.
         var refs = ErrorReferences.ExtractReferencedObjectNames("SELECT exact_col FROM dbo.TargetTable;");
