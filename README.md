@@ -123,6 +123,8 @@ Use `kind="table"` with an exact file for table definitions. A conflicting decla
 
 ### Inspect related objects in one call
 
+The serialized batch response must fit `limits.maxResultMb`. If individual results fit but the whole batch returns `RESULT_TOO_LARGE`, split the requests or narrow the selected fields and line ranges. Local file comparisons check declared targets before comparing. A conflicting file is reported on its own item.
+
 Use `batch_metadata` for independent lookups on one target. Both `get_object_overview` and `get_dependencies` use direct catalog dependencies in a batch. For text matches, call `get_dependencies` separately with `direction="both"` and `includeTextMatches=true`. Use the standalone tool for a graph or call sites.
 
 ```json

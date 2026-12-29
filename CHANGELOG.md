@@ -4,6 +4,8 @@ All notable changes to this project are documented here.
 
 ## 4.0.0 - Unreleased
 
+- Bind all 35 tools through a single catalog. Invalidate in-flight metadata refreshes when their target is cleared. A batch now checks the size of the complete response and suggests how to split it when the result exceeds the configured limit.
+- Check the local file target in batch comparisons and deployment reviews. Compare the same text used for validation. Preserve specific SQL errors when an identifier contains the word SHOWPLAN.
 - Require one explicit absolute path in `compare_local_to_db`. Use `filePath` to compare a module or table. Use `root` for module candidates only, then verify the path and call again. The server no longer searches its working directory, chooses the top-ranked file or advertises a global exclusion list in health diagnostics. Supply project filters per discovery request.
 - Route discovery, credential refresh, connection tests, offline report replacement and both comparison tools through request-scoped bindings. Keep the existing tool names and permissions.
 

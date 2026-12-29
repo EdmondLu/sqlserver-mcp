@@ -6,11 +6,13 @@
 
 | 任务 | 入口和边界 |
 | --- | --- |
-| 配置与策略 | `Configuration/V4Config.cs` 做严格校验并为每个目标创建独立选项。`Configuration/DatabasePolicy.cs` 定义 16 个操作。模板名称只做引用。 |
-| 调用 | `Tools/V4Tools.cs` 注册工具并声明必填目标。`Infrastructure/McpToolCallFilter.cs` 在调用前预检参数，`Infrastructure/ConnectionRegistry.cs` 检查权限并绑定当前快照。 |
-| 跨库与批处理 | `Sql/ReadonlySqlGuard.cs` 检查三段式目标。`Sql/SqlMetadataService.BatchPreflight.cs` 校验整批，参数或库名冲突时不发起查询。 |
-| 变更与测试 | `Sql/DdlDeploymentSqlGuard.cs` 逐项核查部署动作。`Sql/GuardedData*.cs` 及 `Sql/SqlMetadataService.DataOperations.cs` 分别处理数据脚本、命名参数、事务和影响行数。 |
-| 低代码 | `Extensions/LowCode/` 将可用列、页面、菜单、审批事件及引用证据合并。关注缺表、同名菜单、部分结果和字面命中误判。 |
+| 配置与策略 | `Configuration/V4Config.cs` 校验输入，`Core/ConfigCompiler.cs` 按连接和物理库编译目标及权限索引。`Configuration/DatabasePolicy.cs` 定义 16 个操作。 |
+| 调用 | `Mcp/ToolCatalog.cs` 注册委托，`Core/ToolPolicy.cs` 定义权限和失效条件。`Infrastructure/McpToolCallFilter.cs` 取得租约后校验参数并授权，最后清理绑定和缓存。 |
+| 诊断与报表 | `Features/Diagnostics/` 处理连接和健康检查。`Extensions/FastReport/` 离线验证、替换和生成脚本，不执行报表或脚本。 |
+| 查询与批处理 | `Features/Queries/`、`Features/QueryStore/` 复用目标执行器。`Features/Batch/MetadataBatchService.cs` 预检全部子项。`Runtime/TargetMetadataCache.cs` 拒绝失效前的刷新结果回填到新状态。 |
+| 比较和验证 | `Features/Validation/` 将候选发现、精确比较、静态验证及发布集核验分开。批量与发布集也要检查文件声明和目标范围。 |
+| 变更与测试 | `Features/Writes/` 编排受控写入与部署，`DataAccess/` 提供命令和快照读取。验证事务身份、提交前数据响应预算、单次执行、提交后核验失败与不确定态处理。 |
+| 低代码 | `Features/LowCode/` 通过 `ILowCodeReader` 读取，`Extensions/LowCode/` 解析页面、菜单和审批事件。关注缺表、同名菜单、部分结果和字面命中误判。 |
 | 本机管理 | `Management/ManagementService.cs`、`ConfigStore.cs` 和 `Credentials/` 不依赖页面。命令行与本地 Web 共用管理接口，MCP 工具不能修改管理配置或提取密码。 |
 
 路径均相对 `src/SqlServerMcp/`。详细启动方式和预设见[中文说明](../README.zh-CN.md)，安全边界见[安全说明](../SECURITY.md)。

@@ -123,6 +123,8 @@ V4 所有连接共用一套 `limits`。新配置默认每条 SQL 命令等待 60
 
 ### 一次核对多个对象
 
+整批响应序列化后须符合 `limits.maxResultMb`。若单项能返回，合并后却出现 `RESULT_TOO_LARGE`，请拆成较小的批次，或缩小字段和行号范围。文件比较会先核对声明目标，冲突记在对应子项中。
+
 同一连接、同一库的独立查询可放进 `batch_metadata`。批量概览和依赖查询只查系统目录，支持双向 `both` 或向外 `outgoing` 的直接依赖。需要查找文本引用时单独调用 `get_dependencies`，传入 `direction="both"` 和 `includeTextMatches=true`。追踪调用点或多层依赖图也用单独调用。
 
 ```json
