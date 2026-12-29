@@ -1,5 +1,8 @@
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Credentials;
+using SqlServerMcp.DataAccess;
+using SqlServerMcp.Features.Diagnostics;
 using SqlServerMcp.Infrastructure;
 
 namespace SqlServerMcp.Management;
@@ -90,18 +93,19 @@ public sealed class ManagementService
 
     private async Task TestAsync(V4Config config, string connection, string database, CancellationToken cancellationToken)
     {
-        var target = config.Targets(_store.FilePath).SingleOrDefault(o =>
-            o.ConnectionName == connection && o.Database == database);
+        var id = new TargetId(connection, database);
+        var target = ConfigCompiler.Compile(config).SingleOrDefault(t => t.Id == id);
         if (target is null) throw V4Config.Invalid("Select a saved connection and database.");
-        var service = new SqlBackend(target, _vault);
+        // This process owns the probe's resources, independent of any active stdio lease.
+        var executor = new TargetSqlExecutor(target.Endpoint, _vault);
         try
         {
-            await service.Metadata.TestConnectionAsync(cancellationToken);
+            await ConnectionProbeService.ProbeAsync(executor, cancellationToken);
         }
         catch (OperationCanceledException) { throw; }
         catch (SqlMcpException ex) when (ex.ErrorDetails is SqlConnectionFailure)
         {
-            // The connection factory supplies fixed diagnostics without provider text.
+            // The executor supplies fixed diagnostics without provider text.
             throw;
         }
         catch (SqlMcpException ex) when (ex.ErrorCode is ErrorCodes.CredentialNotFound or ErrorCodes.CredentialReadFailed)
@@ -115,6 +119,6 @@ public sealed class ManagementService
             throw new SqlMcpException(ErrorCodes.SqlConnectionFailed,
                 "连接测试失败。请核对目标配置和服务端诊断。");
         }
-        finally { service.Connections.Reload(); }
+        finally { executor.Reload(); }
     }
 }

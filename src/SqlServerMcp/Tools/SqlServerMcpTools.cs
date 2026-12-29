@@ -57,15 +57,6 @@ public static class SqlServerMcpTools
         CancellationToken cancellationToken = default)
         => service.GetQueryStorePlanAsync(schema, name, planId, includeXml, cancellationToken, database);
 
-    [McpServerTool(ReadOnly = true), Description("Test the SQL Server connection and return server, database, login, and database user.")]
-    public static Task<CallToolResult> TestConnection(
-        SqlServerToolService service,
-        [Description("Optional target database from allowedDatabases.")] string? database = null,
-        CancellationToken cancellationToken = default)
-    {
-        return service.TestConnectionAsync(cancellationToken, database);
-    }
-
     [McpServerTool(ReadOnly = true), Description("Return distinct mcpServerVersion and SQL Server product version/edition, config/runtime health, database permissions, server-level DMV SQL permissions, MCP policy, final blockers, and safely quoted administrator SQL suggestions that are never executed.")]
     public static Task<CallToolResult> HealthCheck(
         SqlServerToolService service,

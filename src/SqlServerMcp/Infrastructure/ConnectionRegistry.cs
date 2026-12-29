@@ -1,11 +1,11 @@
-using System.Collections.Concurrent;
 using System.Text.Json;
-using Serilog;
-using SqlServerMcp.Tools;
 using ModelContextProtocol.Protocol;
+using Serilog;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Credentials;
 using SqlServerMcp.Management;
+using SqlServerMcp.Tools;
 
 namespace SqlServerMcp.Infrastructure;
 
@@ -13,25 +13,9 @@ namespace SqlServerMcp.Infrastructure;
 // and each backend can resolve exactly one catalog, even for nested metadata calls.
 internal sealed class ConnectionRegistry
 {
-    private sealed class SharedReader(IWindowsCredentialReader source) : IWindowsCredentialReader
-    {
-        private readonly ConcurrentDictionary<string, Lazy<WindowsCredential>> _credentials = new(StringComparer.OrdinalIgnoreCase);
-        public void Invalidate(string id) => _credentials.TryRemove(id, out _);
-
-        public WindowsCredential ReadGenericCredential(string target)
-        {
-            var entry = _credentials.GetOrAdd(target, key => new(() => source.ReadGenericCredential(key)));
-            try { return entry.Value; }
-            catch
-            {
-                _credentials.TryRemove(new KeyValuePair<string, Lazy<WindowsCredential>>(target, entry));
-                throw;
-            }
-        }
-    }
-
-    private readonly SharedReader _sharedReader;
-    private readonly Dictionary<(string Connection, string Database), SqlBackend> _targets = new();
+    private readonly SharedCredentialCache _sharedReader;
+    internal int CachedCredentialCount => _sharedReader.Count;
+    private readonly Dictionary<TargetId, SqlBackend> _targets = new();
     public V4Config Config { get; }
     public string Revision { get; init; } = "";
     public SqlBackend Offline { get; }
@@ -41,9 +25,9 @@ internal sealed class ConnectionRegistry
     public ConnectionRegistry(V4Config config, string path, IWindowsCredentialReader credentials)
     {
         Config = config;
-        _sharedReader = new SharedReader(credentials);
-        foreach (var options in config.Targets(path))
-            _targets.Add((options.ConnectionName, options.Database), new SqlBackend(options, _sharedReader));
+        _sharedReader = new SharedCredentialCache(credentials);
+        foreach (var target in ConfigCompiler.Compile(config))
+            _targets.Add(target.Id, new SqlBackend(target, config, path, _sharedReader));
         Offline = new SqlBackend(new SqlServerMcpOptions
         {
             Database = "offline",
@@ -62,7 +46,7 @@ internal sealed class ConnectionRegistry
     }
 
     public SqlBackend Lookup(string name, string database) =>
-        _targets.TryGetValue((name, database), out var result)
+        _targets.TryGetValue(new TargetId(name, database), out var result)
             ? result : throw V4Config.Invalid("Unknown connection or database. Use list_connections for exact target names.");
 
     public CallToolResult OfflineResult(object result) =>
@@ -73,7 +57,7 @@ internal sealed class ConnectionRegistry
         if (arguments != null && arguments.TryGetValue("connection", out var connection) &&
             arguments.TryGetValue("database", out var database) &&
             connection.ValueKind == JsonValueKind.String && database.ValueKind == JsonValueKind.String &&
-            _targets.TryGetValue((connection.GetString()!, database.GetString()!), out var backend))
+            _targets.TryGetValue(new TargetId(connection.GetString()!, database.GetString()!), out var backend))
             return backend.Options;
         return Offline.Options;
     }
@@ -132,7 +116,7 @@ internal sealed class ConnectionRegistry
         foreach (var peer in Backends)
             if (peer.Options.Server.Equals(changed.Options.Server, StringComparison.OrdinalIgnoreCase)
                 && peer.Options.Database.Equals(changed.Options.Database, StringComparison.OrdinalIgnoreCase))
-                peer.Metadata.ClearMetadataCaches();
+                peer.ClearMetadataCaches();
     }
 
     public string[] RefreshCredential(string connection)
@@ -145,14 +129,18 @@ internal sealed class ConnectionRegistry
         foreach (var backend in targets)
         {
             backend.Connections.Reload();
-            backend.Metadata.ClearMetadataCaches();
+            backend.ClearMetadataCaches();
         }
         return targets.Select(b => b.Options.ConnectionName).Distinct().Order(StringComparer.Ordinal).ToArray();
     }
 
     public void Retire()
     {
-        foreach (var backend in Backends) backend.Connections.Reload();
+        try
+        {
+            foreach (var backend in Backends) backend.Connections.Reload();
+        }
+        finally { _sharedReader.Clear(); }
     }
 
     public (SqlBackend Target, SqlBackend? Other) Authorize(string tool, IDictionary<string, JsonElement>? args)
@@ -173,7 +161,8 @@ internal sealed class ConnectionRegistry
         var policy = selected.Options.Policy!;
         var required = tool switch
         {
-            "test_connection" or "health_check" => SqlPermission.None,
+            var name when name == DatabaseOperation.TestConnection.Name => DatabaseOperation.TestConnection.Required,
+            "health_check" => SqlPermission.None,
             "run_readonly_query" or "run_readonly_batch" or "read_lob" or "profile_column" or
                 "describe_query_result" => SqlPermission.Select,
             "get_query_store_plan" or "get_query_store_summary" or "explain_query_plan" =>

@@ -680,7 +680,7 @@ public sealed class LowCodeAnalysisTests
                     ("pbWebDyncCode", "id dync_ui_id name script"));
             if (command.Sql.Contains("=@key")) return [new() { ["pageId"] = "p" }];
             if (command.Sql.Contains("[pbWebDyncCode]")) return [Hit("p", "script", "return true")];
-            throw new SqlMcpException(Tools.SqlServerToolService.ClassifySqlError(number), "private", sqlErrorNumber: number);
+            throw new SqlMcpException(Core.SqlErrorCatalog.ClassifySqlError(number), "private", sqlErrorNumber: number);
         });
         Assert.True(result.Incomplete);
         Assert.Equal("script", Assert.Single(Assert.Single(result.Pages).Evidence).Column);

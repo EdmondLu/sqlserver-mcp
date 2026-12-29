@@ -67,9 +67,12 @@ public sealed class CredentialLeaseTests : IDisposable
         AssertPassword(await mirror.GetConnectionStringAsync(default), expected);
         Assert.Equal(2, reader.Reads);
         first.Dispose();
+        Assert.Equal(1, second.Registry.CachedCredentialCount);
         Assert.NotNull(dev.CachedUserName);
         Assert.NotNull(mirror.CachedUserName);
         second.Dispose();
+        Assert.Equal(0, second.Registry.CachedCredentialCount);
+        Assert.Equal(1, current.Registry.CachedCredentialCount);
         Assert.True(dev.CachedUserName is null && mirror.CachedUserName is null);
         Assert.NotNull(currentDev.CachedUserName);
         Assert.NotNull(currentMirror.CachedUserName);

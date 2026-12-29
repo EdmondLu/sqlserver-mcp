@@ -49,8 +49,11 @@ public sealed class ArchitectureTests
 
         // d3533fb is a ceiling. Delete obsolete pairs as their callers migrate.
         var baseline = Path.Combine(root.FullName, "tests", "SqlServerMcp.Tests", "ArchitectureBaseline.txt");
-        var extra = violations.Except(File.ReadLines(baseline)).Order(StringComparer.Ordinal).ToArray();
+        var approved = File.ReadAllLines(baseline);
+        var extra = violations.Except(approved).Order(StringComparer.Ordinal).ToArray();
         if (extra.Length > 0) Assert.Fail(string.Join(Environment.NewLine, extra));
+        var removed = approved.Except(violations).ToArray();
+        if (removed.Length > 0) Assert.Fail("Remove retired dependencies from the baseline:\n" + string.Join("\n", removed));
     }
 
     [Fact]
@@ -241,6 +244,9 @@ public sealed class ArchitectureTests
         // Freeze reverse references between the existing modules, including the low-code
         // implementation currently declared inside the configuration namespace.
         if (To("Management")) return !From("Management");
+        if (From("Management") && target is "SqlServerMcp.Infrastructure.SqlBackend" or
+            "SqlServerMcp.Infrastructure.RuntimeCatalog" or "SqlServerMcp.Infrastructure.ConnectionRegistry")
+            return true;
         if (To("Tools")) return !From("Tools");
         if (From("Configuration")) return !To("Configuration") || target == "SqlServerMcp.Configuration.LowCodeCatalog";
         if (From("Credentials")) return !To("Credentials") && !credential;

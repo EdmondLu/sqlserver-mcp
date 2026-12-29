@@ -24,7 +24,9 @@ public sealed class ToolRegistrationTests
             .Where(item => item.Attribute is not null)
             .ToArray();
 
-        Assert.Equal(47, toolMethods.Length);
+        // test_connection now has a single owner in the V4 catalog.
+        Assert.DoesNotContain(toolMethods, t => t.Method.Name == "TestConnection");
+        Assert.Equal(46, toolMethods.Length);
         Assert.Contains(toolMethods, tool => tool.Method.Name == nameof(SqlServerMcpTools.ReplaceReportPayloadFragment));
         foreach (var tool in toolMethods)
         {
@@ -48,7 +50,7 @@ public sealed class ToolRegistrationTests
         using var provider = BuildProvider(prodOptions);
         var tools = provider.GetServices<McpServerTool>().ToArray();
 
-        Assert.Equal(47, tools.Length);
+        Assert.Equal(46, tools.Length);
         Assert.DoesNotContain(tools, t => t.ProtocolTool.Name == "deploy_tsql_script");
         Assert.All(tools, t => Assert.Equal(true, t.ProtocolTool.Annotations?.ReadOnlyHint));
     }
@@ -73,7 +75,7 @@ public sealed class ToolRegistrationTests
         using var provider = BuildProvider(testOptions);
         var tools = provider.GetServices<McpServerTool>().ToArray();
 
-        Assert.Equal(48, tools.Length);
+        Assert.Equal(47, tools.Length);
         var deployTool = Assert.Single(tools, t => t.ProtocolTool.Name == "deploy_tsql_script");
         Assert.Equal(false, deployTool.ProtocolTool.Annotations?.ReadOnlyHint);
     }

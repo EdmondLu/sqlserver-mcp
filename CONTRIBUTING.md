@@ -53,6 +53,18 @@ This exercises startup, discovery and argument schemas without a database or OS 
 
 Add regression tests under `tests/SqlServerMcp.Tests/`. Use temporary directories, fake credential readers and in-memory key stores. Keep ordinary tests independent of installed credentials, real servers and network services.
 
+### Refactoring checks
+
+```sh
+dotnet test SqlServerMcp.sln --no-build --filter "FullyQualifiedName~StdioContractTests|FullyQualifiedName~ArchitectureTests|FullyQualifiedName~CompiledTargetTests|FullyQualifiedName~CredentialLeaseTests"
+```
+
+- `StdioContractTests` launches the built executable with an empty or two-connection fixture. The reference in `Contracts/StdioBaseline.cs` comes from the `d3533fb` process. Each digest covers a complete tool descriptor or an invalid-argument response. On a mismatch, inspect the reported JSON against the reference process. Only update a digest after reviewing the intended protocol change.
+- `ArchitectureTests` uses the SDK compiler to inspect source dependencies. Remove a pair from `ArchitectureBaseline.txt` when its last use disappears. Resolve new violations at the module boundary. The detector does not follow runtime reflection.
+- `CompiledTargetTests`, `CredentialLeaseTests` and `V4IntegrationTests` cover target identity, connection reuse, lazy credential rotation, response sizing and the connection probe. The probe consumes synthetic rows in the success test. A live database check remains separate.
+
+### Regression coverage
+
 | Change | Useful checks |
 | --- | --- |
 | Tool, target or profile | Exercise registration, the request filter and policy checks together. Prove missing, conflicting or unauthorized targets fail before credential lookup. Cover both sides of comparisons and whole-batch preflight. |

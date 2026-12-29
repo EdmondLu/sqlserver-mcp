@@ -64,7 +64,9 @@ public sealed class V4Config
         }
     }
 
-    public void Validate()
+    public void Validate() => ValidateAndResolveProfiles();
+
+    internal IReadOnlyDictionary<string, PermissionProfile> ValidateAndResolveProfiles()
     {
         if (ConfigVersion != 1) throw Invalid("Expected configVersion 1.");
         CheckSet(ToolGroups, ["core", "lowcode", "fastreport"], "toolGroups");
@@ -101,6 +103,7 @@ public sealed class V4Config
                 CheckSet(binding.Extensions, ["dep", "dyncui"], "database extensions");
             }
         }
+        return profiles;
     }
 
     private static void CheckSet(string[] items, string[] allowed, string field)
@@ -109,7 +112,7 @@ public sealed class V4Config
             throw Invalid($"Invalid or duplicate {field}.");
     }
 
-    internal IReadOnlyDictionary<string, PermissionProfile> ResolveProfiles()
+    private IReadOnlyDictionary<string, PermissionProfile> ResolveProfiles()
     {
         var profiles = new Dictionary<string, PermissionProfile>(PermissionProfile.Builtins(), StringComparer.Ordinal);
         var seen = new HashSet<string>(profiles.Keys, StringComparer.OrdinalIgnoreCase);
@@ -121,56 +124,5 @@ public sealed class V4Config
             profiles.Add(id, profile);
         }
         return profiles;
-    }
-
-    internal IEnumerable<SqlServerMcpOptions> Targets(string configPath)
-    {
-        Validate();
-        var profiles = ResolveProfiles();
-        var root = Path.GetDirectoryName(Path.GetFullPath(configPath))!;
-        foreach (var (id, connection) in Connections)
-        {
-            var policies = connection.Databases.ToDictionary(x => x.Key,
-                x => new DatabasePolicy(x.Value.Profile, profiles[x.Value.Profile],
-                    ToolGroups.Contains("lowcode") ? x.Value.Extensions : []), StringComparer.Ordinal);
-            foreach (var (db, policy) in policies)
-            {
-                var profile = profiles[policy.ProfileId];
-                var deployment = new DeploymentOptions
-                {
-                    AllowModuleDeployment = policy.HasAnyDeployment,
-                    AllowAdditiveTableDdl = (policy.Permissions & DatabasePolicy.TableMask) != 0,
-                    WritableDatabases = policy.HasAnyDeployment ? [db] : [],
-                    AllowedSchemas = policy.AllowedSchemas,
-                    BackupDirectory = Path.Combine("logs", "module-backups", id)
-                };
-                deployment.NormalizeAndValidate(root, [db], false);
-                yield return new SqlServerMcpOptions
-                {
-                    ConnectionName = id,
-                    Policy = policy,
-                    Server = connection.Server,
-                    Database = db,
-                    AllowedDatabases = [db],
-                    CredentialTarget = connection.CredentialId,
-                    Connection = connection.Driver,
-                    Limits = Limits,
-                    Logging = Logging,
-                    Response = Response,
-                    Deployment = deployment,
-                    ConfigPath = configPath,
-                    Runtime = new RuntimeOptions().Resolve(root),
-                    TextSearch = LowCodeCatalog.Build(policy.Extensions),
-                    Security = new SecurityOptions
-                    {
-                        AllowDmvQueries = profile.AllowDmvQueries,
-                        AllowServerLevelDmv = profile.AllowServerLevelDmv,
-                        AllowCrossDatabase = profile.AllowCrossDatabase,
-                        LinkedReadServers = profile.LinkedReadServers,
-                        CrossDatabasePolicies = policies
-                    }
-                };
-            }
-        }
     }
 }

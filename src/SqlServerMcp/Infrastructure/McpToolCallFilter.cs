@@ -8,6 +8,8 @@ using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 using Serilog;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
+using SqlServerMcp.Mcp;
 
 namespace SqlServerMcp.Infrastructure;
 
@@ -80,10 +82,17 @@ public static class McpToolCallFilter
                     options = target.Options;
                     connectionFactory = target.Connections;
                     var services = context.Services!;
+                    var targetLogger = services.GetRequiredService<ILogger>()
+                        .ForContext("connection", options.ConnectionName);
+                    if (tool.Metadata.OfType<DatabaseOperation>().SingleOrDefault() is { } operation)
+                    {
+                        if (operation.Name != toolName || !target.Options.Policy!.Has(operation.Required))
+                            throw V4Config.Invalid("The database operation does not match the request.");
+                        return await DatabaseTools.RunBoundAsync(context, operation, target, targetLogger, next, cancellationToken);
+                    }
                     var route = services.GetRequiredService<SqlRequestRoute>();
                     route.Lease = lease;
-                    route.Bind(target, comparison, services.GetRequiredService<ILogger>()
-                        .ForContext("connection", options.ConnectionName));
+                    route.Bind(target, comparison, targetLogger);
                     try
                     {
                         return await next(context, cancellationToken);

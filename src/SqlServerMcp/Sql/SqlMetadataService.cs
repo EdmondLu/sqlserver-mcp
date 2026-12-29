@@ -148,37 +148,6 @@ public sealed partial class SqlMetadataService
         _dependencyEdgeSnapshots.TryRemove(database, out _);
     }
 
-    public async Task<object> TestConnectionAsync(CancellationToken cancellationToken)
-    {
-        const string sql = """
-                           SELECT
-                               database_name=DB_NAME(),
-                               login_name=SUSER_SNAME(),
-                               user_name=USER_NAME(),
-                               server_name=@@SERVERNAME;
-                           """;
-
-        await using var connection = await _connectionFactory.OpenConnectionAsync(cancellationToken);
-        await using var command = CreateCommand(connection, sql);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-
-        if (!await reader.ReadAsync(cancellationToken))
-        {
-            throw new SqlMcpException(
-                ErrorCodes.SqlConnectionFailed,
-                "Connection test returned no rows.",
-                hint: SqlConnectionFailure.Stop + "连接已建立，但测试查询未返回结果。请核对目标库和会话状态。");
-        }
-
-        return new
-        {
-            databaseName = reader.GetString(0),
-            loginName = reader.GetString(1),
-            userName = reader.GetString(2),
-            serverName = reader.GetString(3)
-        };
-    }
-
     public async Task<object> HealthCheckAsync(CancellationToken cancellationToken)
     {
         var stopwatch = Stopwatch.StartNew();
@@ -301,7 +270,7 @@ public sealed partial class SqlMetadataService
                 errorDetails = ex.ErrorDetails as SqlConnectionFailure,
                 message = ex.Message,
                 detail = ex.Detail,
-                hint = ex.Hint ?? SqlServerToolService.BuildSqlErrorHint(ex.ErrorCode)
+                hint = ex.Hint ?? Core.SqlErrorCatalog.BuildSqlErrorHint(ex.ErrorCode)
             };
         }
         catch (Exception ex)
@@ -6765,7 +6734,7 @@ public sealed partial class SqlMetadataService
                     errorCode = ex.ErrorCode,
                     ex.Message,
                     ex.Detail,
-                    hint = ex.Hint ?? SqlServerToolService.BuildSqlErrorHint(ex.ErrorCode),
+                    hint = ex.Hint ?? Core.SqlErrorCatalog.BuildSqlErrorHint(ex.ErrorCode),
                     ex.SqlErrorNumber,
                     errorDetails = ex.ErrorDetails as SqlConnectionFailure,
                     ex.LineNumber,
@@ -8889,8 +8858,8 @@ public sealed partial class SqlMetadataService
         catch (SqlException ex) when (ex.Number == -2)
         {
             throw new SqlMcpException(ErrorCodes.SqlTimeout, "SQL command timed out.", ex.Message,
-                SqlServerToolService.BuildSqlErrorHint(ErrorCodes.SqlTimeout), ex, ex.Number, ex.LineNumber,
-                SqlServerToolService.BuildSqlErrorSuggestions(ErrorCodes.SqlTimeout, _options.Limits.MaxCommandTimeoutSeconds));
+                Core.SqlErrorCatalog.BuildSqlErrorHint(ErrorCodes.SqlTimeout), ex, ex.Number, ex.LineNumber,
+                Core.SqlErrorCatalog.BuildSqlErrorSuggestions(ErrorCodes.SqlTimeout, _options.Limits.MaxCommandTimeoutSeconds));
         }
         catch (SqlException ex) when (ex.Number == 1222)
         {
@@ -8898,7 +8867,7 @@ public sealed partial class SqlMetadataService
         }
         catch (SqlException ex)
         {
-            var errorCode = SqlServerToolService.ClassifySqlError(ex.Number);
+            var errorCode = Core.SqlErrorCatalog.ClassifySqlError(ex.Number);
             throw new SqlMcpException(
                 errorCode,
                 ex.Message,
@@ -9778,12 +9747,9 @@ public sealed partial class SqlMetadataService
     internal void EnsureQueryResultBudget(object result, string? hint = null)
     {
         // Reserve room for the final elapsed-time/timestamp context, which is added after this check.
-        if (JsonResponse.GetSuccessPayloadLengthBytes(result, _options, _connectionFactory.CachedUserName, database: _connectionFactory.CurrentDatabase) + 256
-            > _options.Limits.MaxResultMb * 1024L * 1024L)
-        {
-            throw new SqlMcpException(ErrorCodes.ResultTooLarge, "Serialized query response exceeded maxResultMb.",
-                hint: hint ?? "Reduce selected columns, shorten aliases, add filters, or lower maxRows; JSON structure and escaping count toward the limit.");
-        }
+        var measured = JsonResponse.GetSuccessPayloadLengthBytes(result, _options,
+            _connectionFactory.CachedUserName, database: _connectionFactory.CurrentDatabase);
+        new Core.ResponseBudget(_options.Limits.MaxResultMb).EnsureFits(measured, reserveBytes: 256, hint: hint);
     }
 
     private static long EstimateBytes(object? value)

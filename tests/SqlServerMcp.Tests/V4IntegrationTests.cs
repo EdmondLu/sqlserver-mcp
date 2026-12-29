@@ -5,8 +5,10 @@ using ModelContextProtocol.Server;
 using Serilog;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Credentials;
+using SqlServerMcp.Features.Diagnostics;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Management;
+using SqlServerMcp.Mcp;
 using SqlServerMcp.Tools;
 
 namespace SqlServerMcp.Tests;
@@ -25,10 +27,11 @@ public sealed class V4IntegrationTests : IDisposable
     private sealed class FailingReader : IWindowsCredentialReader
     {
         public int Count;
+        public SqlMcpException? Failure { get; set; }
         public WindowsCredential ReadGenericCredential(string target)
         {
             Interlocked.Increment(ref Count);
-            throw new SqlMcpException(ErrorCodes.CredentialNotFound, "Test connection attempted.");
+            throw Failure ?? new SqlMcpException(ErrorCodes.CredentialNotFound, "Test connection attempted.");
         }
     }
 
@@ -67,7 +70,8 @@ public sealed class V4IntegrationTests : IDisposable
         _directory.Delete(true);
     }
 
-    private async Task<CallToolResult> Invoke(string name, object arguments)
+    private async Task<CallToolResult> Invoke(string name, object arguments,
+        CancellationToken cancellationToken = default)
     {
         await using var scope = _provider.CreateAsyncScope();
         var tool = _tools[name];
@@ -78,7 +82,9 @@ public sealed class V4IntegrationTests : IDisposable
         var context = new RequestContext<CallToolRequestParams>(server,
             new JsonRpcRequest { Method = RequestMethods.ToolsCall }, new CallToolRequestParams { Name = name, Arguments = args })
         { Services = services, MatchedPrimitive = tool };
-        return await McpToolCallFilter.Apply((req, ct) => tool.InvokeAsync(req, ct))(context, default);
+        var result = await McpToolCallFilter.Apply((req, ct) => tool.InvokeAsync(req, ct))(context, cancellationToken);
+        Assert.DoesNotContain("SqlServerMcp.AuthorizedDatabase", context.Items.Keys);
+        return result;
     }
 
     private async Task<JsonElement> Call(string name, object arguments, bool failed = false)
@@ -116,6 +122,113 @@ public sealed class V4IntegrationTests : IDisposable
         Assert.Equal(4, _tools.Keys.Count(V4Tools.IsReport));
         Assert.Equal(4, _tools.Keys.Count(V4Tools.IsLowCode));
         Assert.Contains("get_object_overview", _tools.Keys);
+    }
+
+    [Fact]
+    public async Task RegisteredProbeKeepsTypedOpenFailuresWithoutBuildingLegacyServices()
+    {
+        _reader.Failure = SqlConnectionFailure.Create([18456, 4060], new Exception("synthetic-private-detail"));
+        var body = await Call("test_connection", new { connection = "mirror", database = "Test" }, true);
+        Assert.Equal(ErrorCodes.SqlConnectionFailed, body.GetProperty("errorCode").GetString());
+        Assert.Equal(4060, body.GetProperty("sqlErrorNumber").GetInt32());
+        Assert.Equal("database_unavailable", body.GetProperty("errorDetails").GetProperty("reason").GetString());
+        Assert.DoesNotContain("synthetic-private-detail", body.GetRawText());
+        Assert.DoesNotContain("VPN", body.GetRawText());
+        Assert.False(_runtime.Current.Lookup("mirror", "Test").HasMetadata);
+        Assert.Equal(1, _reader.Count);
+        Assert.Equal(0, _runtime.Current.CachedCredentialCount);
+    }
+
+    [Fact]
+    public async Task ProbeBindsOnceAndKeepsItsOwnGenerationThroughHotReload()
+    {
+        var first = _runtime.Current.Lookup("dev", "Test");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var definition = DatabaseTools.TestConnection with
+        {
+            Handler = async (executor, ct) =>
+            {
+                Assert.Same(first.Connections.Executor, executor);
+                entered.TrySetResult();
+                await resume.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+                return await ConnectionProbeService.ProbeAsync(new CompiledTargetTests.ProbeRows(), ct);
+            }
+        };
+        _tools["test_connection"] = definition.Create(_runtime.Current.Names);
+        var pending = Call("test_connection", new { connection = "dev", database = "Test" });
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var state = _management.GetState();
+            state.Config.Connections["dev"].Databases["Test"] = new DatabaseBinding();
+            _management.SaveConfig(state.Config, state.Revision);
+            using var lease = _runtime.Acquire();
+            var current = lease.Registry.Lookup("dev", "Test");
+            Assert.NotSame(first.Connections.Executor, current.Connections.Executor);
+            Assert.True(current.Options.Policy!.ReadOnly);
+        }
+        finally { resume.TrySetResult(); }
+
+        var body = await pending;
+        Assert.Equal("Test", body.GetProperty("databaseName").GetString());
+        Assert.Equal("login", body.GetProperty("loginName").GetString());
+        Assert.Equal("local", body.GetProperty("userName").GetString());
+        Assert.Equal("node", body.GetProperty("serverName").GetString());
+        Assert.Equal("guarded-deploy", body.GetProperty("connectionContext").GetProperty("profile").GetString());
+        Assert.False(first.HasMetadata);
+        Assert.Equal(0, _reader.Count);
+    }
+
+    [Fact]
+    public async Task CancelledProbeReturnsTheExistingTimeoutContractAndReleasesTheBinding()
+    {
+        using var stop = new CancellationTokenSource();
+        var definition = DatabaseTools.TestConnection with
+        {
+            Handler = (executor, ct) =>
+            {
+                stop.Cancel();
+                return ConnectionProbeService.ProbeAsync(executor, ct);
+            }
+        };
+        _tools["test_connection"] = definition.Create(_runtime.Current.Names);
+        var result = await Invoke("test_connection", new { connection = "dev", database = "Test" }, stop.Token);
+        Assert.True(result.IsError);
+        var body = JsonSerializer.Deserialize<JsonElement>(Assert.IsType<TextContentBlock>(Assert.Single(result.Content)).Text);
+        Assert.Equal(ErrorCodes.SqlTimeout, body.GetProperty("errorCode").GetString());
+        Assert.Equal(0, _reader.Count);
+    }
+
+    [Fact]
+    public async Task ManagementTestUsesOnlyTheSavedRevisionAndPropagatesCancellation()
+    {
+        var state = _management.GetState();
+        var stale = await Assert.ThrowsAsync<SqlMcpException>(() =>
+            _management.TestAsync("dev", "Test", "outdated", default));
+        Assert.Equal(ManagementConflict.Code, stale.ErrorCode);
+        var wrongCase = await Assert.ThrowsAsync<SqlMcpException>(() =>
+            _management.TestAsync("dev", "test", state.Revision, default));
+        Assert.Equal(ErrorCodes.ConfigInvalid, wrongCase.ErrorCode);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            _management.TestAsync("dev", "Test", state.Revision, new CancellationToken(true)));
+        Assert.False(File.Exists(_store.VaultPath));
+        Assert.Equal(0, _reader.Count);
+    }
+
+    [Fact]
+    public async Task SavedProbeRefusesAnUnreadableVaultAndLeavesItUntouched()
+    {
+        var state = _management.GetState();
+        byte[] invalid = [0x01, 0x02, 0x03];
+        await File.WriteAllBytesAsync(_store.VaultPath, invalid);
+        var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
+            _management.TestAsync("dev", "Test", state.Revision, default));
+        Assert.Equal(ErrorCodes.CredentialReadFailed, error.ErrorCode);
+        Assert.Equal("无法读取本地凭据，请检查凭据库是否可用。", error.Message);
+        Assert.Null(error.Hint);
+        Assert.Equal(invalid, await File.ReadAllBytesAsync(_store.VaultPath));
+        Assert.Equal(0, _reader.Count);
     }
 
     [Fact]

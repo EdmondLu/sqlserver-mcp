@@ -315,7 +315,8 @@ public sealed class DeploymentPermissionTests
             }
         };
 
-        return Assert.Single(config.Targets(Path.Combine(Path.GetTempPath(), "deployment-permissions.json")));
+        return Assert.Single(Core.ConfigCompiler.Compile(config))
+            .ToOptions(config, Path.Combine(Path.GetTempPath(), "deployment-permissions.json"));
     }
 
     private static SqlMcpException AssertRejected(SqlServerMcpOptions options, string sql)

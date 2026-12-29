@@ -58,7 +58,7 @@ public sealed class SqlGroupingAndCollationErrorTests
             Server = "offline.invalid", Database = "Sample", CredentialTarget = "unused"
         }, new OfflineReader());
         var service = new SqlServerToolService(backend.Options, backend.Connections, backend.Metadata, logger);
-        var failure = new SqlMcpException(SqlServerToolService.ClassifySqlError(number),
+        var failure = new SqlMcpException(Core.SqlErrorCatalog.ClassifySqlError(number),
             "Failure Pwd=synthetic-value", "Password=synthetic-value", sqlErrorNumber: number, lineNumber: 7);
         if (rollbackFailed)
             failure = TransactionOutcome.Unknown("rollback", failure, new InvalidOperationException("Pwd=synthetic-value"));

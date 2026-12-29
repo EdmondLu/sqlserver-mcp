@@ -43,10 +43,11 @@ try
     builder.Services.AddSingleton(runtime);
     builder.Services.AddScoped<SqlRequestRoute>();
     builder.Services.AddScoped(sp => sp.GetRequiredService<SqlRequestRoute>().Service);
+    var instructions = V4Tools.Instructions(catalog);
     var mcp = builder.Services.AddMcpServer(options =>
     {
         options.ScopeRequests = true;
-        options.ServerInstructions = V4Tools.Instructions(catalog);
+        options.ServerInstructions = instructions;
     }).WithStdioServerTransport().ConfigureToolCallFilter();
     V4Tools.Register(mcp, catalog);
     await builder.Build().RunAsync();

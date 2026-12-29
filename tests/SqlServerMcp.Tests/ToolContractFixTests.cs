@@ -222,7 +222,7 @@ public sealed class ToolContractFixTests : IDisposable
     [InlineData(ErrorCodes.SqlFunctionExecutionRestricted, "get_dependencies", "direction=callees")]
     public void RecoveryHintsUseCurrentToolAndArgument(string code, string tool, string argument)
     {
-        var hint = SqlServerToolService.BuildSqlErrorHint(code);
+        var hint = Core.SqlErrorCatalog.BuildSqlErrorHint(code);
         Assert.Contains(tool, hint);
         Assert.Contains(argument, hint);
     }

@@ -8,7 +8,7 @@ namespace SqlServerMcp.Tests;
 public sealed class ObjectOverviewPermissionTests
 {
     private static SqlMcpException Denied(int number) =>
-        new(SqlServerToolService.ClassifySqlError(number), "driver-message", "driver-detail", sqlErrorNumber: number);
+        new(Core.SqlErrorCatalog.ClassifySqlError(number), "driver-message", "driver-detail", sqlErrorNumber: number);
 
     private static Task<object[]> Rows(Exception? failure, string value) =>
         failure is null ? Task.FromResult<object[]>([value]) : Task.FromException<object[]>(failure);

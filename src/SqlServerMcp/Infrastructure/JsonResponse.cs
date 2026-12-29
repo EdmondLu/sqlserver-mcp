@@ -64,7 +64,11 @@ public static class JsonResponse
         string? database = null)
     {
         var payload = AddConnectionContext(result, options, login, elapsedMs, database);
-        var callToolResult = BuildCallToolResult(payload, options, isError: false);
+        return Measure(BuildCallToolResult(payload, options, isError: false));
+    }
+
+    internal static long Measure(CallToolResult callToolResult)
+    {
         using var countingStream = new CountingStream();
         JsonSerializer.Serialize(countingStream, callToolResult, McpJsonUtilities.DefaultOptions);
         return countingStream.BytesWritten;

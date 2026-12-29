@@ -954,13 +954,14 @@ public sealed class AuditGapRegressionTests
     [InlineData(0, "unknown", "不足")]
     public async Task ConnectionOpenErrorsRetainCauseAndNumberInToolResults(int number, string reason, string expected)
     {
-        var (provider, tools) = BuildServerServices();
+        var (provider, _) = BuildServerServices();
         using (provider)
         {
+            var probe = Mcp.DatabaseTools.TestConnection.Create(["lab"]);
             var connFailHandler = McpToolCallFilter.Apply((_, _) =>
                 throw SqlConnectionFailure.Create([number], new Exception("synthetic-private-detail")));
             var result = await connFailHandler(
-                CreateContext(provider, tools["test_connection"], "test_connection", "{}"),
+                CreateContext(provider, probe, "test_connection", """{"connection":"lab","database":"SampleDb"}"""),
                 CancellationToken.None);
 
             Assert.True(result.IsError);

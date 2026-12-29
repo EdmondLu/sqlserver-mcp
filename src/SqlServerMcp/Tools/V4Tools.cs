@@ -7,6 +7,7 @@ using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Mcp;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tools;
@@ -16,7 +17,7 @@ internal static class V4Tools
 {
     private static readonly string[] Existing =
     [
-        "TestConnection", "HealthCheck", "CompareModules", "GetQueryStoreSummary", "GetQueryStorePlan",
+        "HealthCheck", "CompareModules", "GetQueryStoreSummary", "GetQueryStorePlan",
         "DescribeTable", "GetObjectOverview", "ProfileColumn", "SearchSqlModules", "FindUsage",
         "VerifyDeploymentSet", "RunReadonlyQuery", "RunReadonlyBatch", "ReadLob",
         "DescribeQueryResult", "BatchMetadata"
@@ -46,6 +47,7 @@ internal static class V4Tools
     {
         var groups = registry.Config.ToolGroups;
         var names = registry.Names;
+        builder.Services.AddSingleton<McpServerTool>(DatabaseTools.TestConnection.Create(names));
         var methods = Existing.Concat(groups.Contains("lowcode") ? LowCode : [])
             .Concat(groups.Contains("fastreport") ? Reports : [])
             .Select(name => typeof(SqlServerMcpTools).GetMethod(name)!)
@@ -69,26 +71,8 @@ internal static class V4Tools
         if (IsReport(name) || name == "list_connections") return tool;
         var root = JsonNode.Parse(descriptor.InputSchema.GetRawText())!.AsObject();
         var properties = root["properties"]!.AsObject();
-        var required = root["required"] is JsonArray a ? a : new JsonArray();
-        void Target(string key, bool isConnection)
-        {
-            var field = new JsonObject
-            {
-                ["type"] = "string",
-                ["minLength"] = 1,
-                ["description"] = isConnection ? "ID from list_connections." : "Physical database name."
-            };
-            if (isConnection && names.Length > 0) field["enum"] = JsonSerializer.SerializeToNode(names);
-            properties[key] = field;
-            if (!required.Any(x => x?.GetValue<string>() == key)) required.Add(key);
-        }
-        Target("connection", true);
-        if (name != "reload_connection") Target("database", false);
-        if (name == "compare_modules")
-        {
-            Target("otherConnection", true);
-            Target("otherDatabase", false);
-        }
+        DatabaseTools.AddTargetParameters(root, names, connectionOnly: name == "reload_connection",
+            comparison: name == "compare_modules");
         if (name is "run_readonly_query" or "run_readonly_batch")
             properties["rowFormat"]!["enum"] = new JsonArray("objects", "compact", "array", null);
         if (name == "inspect_lowcode_page")
@@ -99,8 +83,6 @@ internal static class V4Tools
             fields["maxItems"] = 32;
             fields["items"] = new JsonObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = 256 };
         }
-        if (root["required"] is null) root["required"] = required;
-        root["additionalProperties"] = false;
         descriptor.InputSchema = JsonSerializer.SerializeToElement(root);
         if (name == "deploy_tsql_script")
             descriptor.Description = "Deploy a single-database module or controlled schema script. Requires explicit target and per-operation permissions, also for preview. Defaults to dryRun=true. Set false explicitly to apply changes.";

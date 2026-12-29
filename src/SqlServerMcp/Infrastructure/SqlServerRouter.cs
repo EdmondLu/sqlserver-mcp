@@ -1,5 +1,7 @@
 using Serilog;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
+using SqlServerMcp.DataAccess;
 using SqlServerMcp.Sql;
 using SqlServerMcp.Tools;
 
@@ -10,13 +12,29 @@ internal sealed class SqlBackend
 {
     public SqlServerMcpOptions Options { get; }
     public SqlConnectionFactory Connections { get; }
-    public SqlMetadataService Metadata { get; }
+    private readonly Lazy<SqlMetadataService> _metadata;
+    internal bool HasMetadata => _metadata.IsValueCreated;
+    public SqlMetadataService Metadata => _metadata.Value;
+
+    internal SqlBackend(CompiledTarget target, V4Config config, string path, IWindowsCredentialReader credentials)
+        : this(target.ToOptions(config, path), new TargetSqlExecutor(target.Endpoint, credentials)) { }
 
     public SqlBackend(SqlServerMcpOptions options, IWindowsCredentialReader credentials)
+        : this(options, new SqlConnectionFactory(options, credentials)) { }
+
+    private SqlBackend(SqlServerMcpOptions options, TargetSqlExecutor executor)
+        : this(options, new SqlConnectionFactory(options, executor)) { }
+
+    private SqlBackend(SqlServerMcpOptions options, SqlConnectionFactory connections)
     {
         Options = options;
-        Connections = new SqlConnectionFactory(options, credentials);
-        Metadata = new SqlMetadataService(options, Connections, new ReadonlySqlGuard(options));
+        Connections = connections;
+        _metadata = new(() => new SqlMetadataService(options, connections, new ReadonlySqlGuard(options)));
+    }
+
+    internal void ClearMetadataCaches()
+    {
+        if (HasMetadata) Metadata.ClearMetadataCaches();
     }
 }
 

@@ -1,7 +1,6 @@
 using System.Data.Common;
 using Microsoft.Data.SqlClient;
 using SqlServerMcp.Infrastructure;
-using SqlServerMcp.Tools;
 
 namespace SqlServerMcp.Sql;
 
@@ -63,7 +62,7 @@ internal static class TransactionOutcome
         SqlMcpException mcp => mcp.ErrorCode,
         SqlException { Number: -2 } or OperationCanceledException => ErrorCodes.SqlTimeout,
         SqlException { Number: 1222 } => ErrorCodes.SqlLockTimeout,
-        SqlException sql => SqlServerToolService.ClassifySqlError(sql.Number),
+        SqlException sql => Core.SqlErrorCatalog.ClassifySqlError(sql.Number),
         _ => ErrorCodes.UnknownError
     };
 

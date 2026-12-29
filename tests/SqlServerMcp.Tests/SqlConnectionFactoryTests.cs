@@ -37,6 +37,18 @@ public sealed class SqlConnectionFactoryTests
     }
 
     [Fact]
+    public async Task StandaloneSingleCatalogNormalizesBracketsBeforeBinding()
+    {
+        var options = new SqlServerMcpOptions
+        {
+            Server = "test.invalid", Database = "[SampleDb]", CredentialTarget = "sqlserver-mcp/SampleDb"
+        };
+        var factory = new SqlConnectionFactory(options, new FakeCredentialReader());
+        Assert.Equal("SampleDb", factory.CurrentDatabase);
+        Assert.Contains("Initial Catalog=SampleDb;", await factory.GetConnectionStringAsync(default));
+    }
+
+    [Fact]
     public async Task UseDatabase_SwitchesCatalogAndReusesSingleCredentialRead()
     {
         var credentialReader = new FakeCredentialReader();
@@ -61,6 +73,7 @@ public sealed class SqlConnectionFactoryTests
         Assert.Contains("Initial Catalog=AppDb_Dev;", defaultConn);
         Assert.Contains("Initial Catalog=AppDb_Archive;", archiveConn);
         Assert.Equal(1, credentialReader.ReadCount);
+        Assert.Equal(1, factory.CredentialReadCount);
         Assert.Throws<SqlMcpException>(() => factory.UseDatabase("OtherDb"));
     }
 

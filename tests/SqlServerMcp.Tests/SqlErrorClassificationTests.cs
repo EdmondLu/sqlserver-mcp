@@ -42,7 +42,7 @@ public sealed class SqlErrorClassificationTests
         Assert.Null(unknown.SqlErrorNumber);
         Assert.Equal("unknown", Assert.IsType<SqlConnectionFailure>(unknown.ErrorDetails).Reason);
         Assert.DoesNotContain("VPN", unknown.Hint);
-        Assert.DoesNotContain(SqlServerToolService.BuildSqlErrorSuggestions(ErrorCodes.SqlConnectionFailed),
+        Assert.DoesNotContain(Core.SqlErrorCatalog.BuildSqlErrorSuggestions(ErrorCodes.SqlConnectionFailed),
             s => s.Contains("VPN", StringComparison.OrdinalIgnoreCase));
     }
 
@@ -68,7 +68,7 @@ public sealed class SqlErrorClassificationTests
     [InlineData(50000, ErrorCodes.UnknownError)]
     public void ClassifySqlError_ReturnsActionableCode(int number, string expected)
     {
-        Assert.Equal(expected, SqlServerToolService.ClassifySqlError(number));
+        Assert.Equal(expected, Core.SqlErrorCatalog.ClassifySqlError(number));
     }
 
     [Theory]
@@ -84,22 +84,22 @@ public sealed class SqlErrorClassificationTests
     [InlineData(8189, "SQL_SERVER_PERMISSION_REQUIRED", "sys.traces", "health_check")]
     public void FrequentErrors_ProvideSpecificRecoverySteps(int number, string expected, string hint, string action)
     {
-        var code = SqlServerToolService.ClassifySqlError(number);
+        var code = Core.SqlErrorCatalog.ClassifySqlError(number);
         Assert.Equal(expected, code);
-        Assert.Contains(hint, SqlServerToolService.BuildSqlErrorHint(code), StringComparison.OrdinalIgnoreCase);
-        Assert.Contains(SqlServerToolService.BuildSqlErrorSuggestions(code),
+        Assert.Contains(hint, Core.SqlErrorCatalog.BuildSqlErrorHint(code), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(Core.SqlErrorCatalog.BuildSqlErrorSuggestions(code),
             suggestion => suggestion.Contains(action, StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]
     public void KnownFailures_ReturnHintsThatAvoidRepeatingTheSameQuery()
     {
-        Assert.Contains("CASE WHEN ISJSON", SqlServerToolService.BuildSqlErrorHint(ErrorCodes.SqlInvalidJson));
-        Assert.Contains("TRY_CONVERT", SqlServerToolService.BuildSqlErrorHint(ErrorCodes.SqlTypeConversionError));
-        Assert.Contains("COLLATE", SqlServerToolService.BuildSqlErrorHint(ErrorCodes.SqlCollationConflict));
-        Assert.Contains("OPENQUERY", SqlServerToolService.BuildSqlErrorHint(ErrorCodes.SqlLinkedServerError));
-        Assert.Contains("get_callees", SqlServerToolService.BuildSqlErrorHint(ErrorCodes.SqlFunctionExecutionRestricted));
-        var connHint = SqlServerToolService.BuildSqlErrorHint(ErrorCodes.SqlConnectionFailed);
+        Assert.Contains("CASE WHEN ISJSON", Core.SqlErrorCatalog.BuildSqlErrorHint(ErrorCodes.SqlInvalidJson));
+        Assert.Contains("TRY_CONVERT", Core.SqlErrorCatalog.BuildSqlErrorHint(ErrorCodes.SqlTypeConversionError));
+        Assert.Contains("COLLATE", Core.SqlErrorCatalog.BuildSqlErrorHint(ErrorCodes.SqlCollationConflict));
+        Assert.Contains("OPENQUERY", Core.SqlErrorCatalog.BuildSqlErrorHint(ErrorCodes.SqlLinkedServerError));
+        Assert.Contains("get_callees", Core.SqlErrorCatalog.BuildSqlErrorHint(ErrorCodes.SqlFunctionExecutionRestricted));
+        var connHint = Core.SqlErrorCatalog.BuildSqlErrorHint(ErrorCodes.SqlConnectionFailed);
         Assert.Contains("Stop retrying", connHint, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("VPN", connHint, StringComparison.Ordinal);
     }

@@ -1,57 +1,77 @@
-using System.Collections.Concurrent;
 using Microsoft.Data.SqlClient;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
+using SqlServerMcp.DataAccess;
 
 namespace SqlServerMcp.Infrastructure;
 
+// Compatibility for existing feature methods. Runtime targets and the new probe share
+// the exact same executor, credential state and pair of connection strings.
 public sealed class SqlConnectionFactory
 {
     internal const string ConnectionFailedHint = SqlConnectionFailure.Stop + SqlConnectionFailure.UnknownAdvice;
-
-    private readonly AsyncLocal<string?> _ambientDatabase = new();
     private readonly SqlServerMcpOptions _options;
-    private readonly IWindowsCredentialReader _credentialReader;
-    private readonly SemaphoreSlim _connectionStringLock = new(1, 1);
-    private readonly ConcurrentDictionary<string, string> _cachedConnectionStrings = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, string> _cachedReadWriteConnectionStrings = new(StringComparer.OrdinalIgnoreCase);
-    private WindowsCredential? _cachedCredential;
+    private readonly LegacyCatalogs? _legacy;
+    internal TargetSqlExecutor Executor { get; }
+
+    internal SqlConnectionFactory(SqlServerMcpOptions options, TargetSqlExecutor executor)
+    {
+        _options = options;
+        Executor = executor;
+    }
 
     public SqlConnectionFactory(SqlServerMcpOptions options, IWindowsCredentialReader credentialReader)
     {
         _options = options;
-        _credentialReader = credentialReader;
+        var databases = options.GetEffectiveAllowedDatabases();
+        if (options.Policy is null && databases.Length > 1)
+        {
+            // Only standalone, pre-V4 method bindings use more than one catalog.
+            var shared = new SharedCredentialCache(credentialReader);
+            _legacy = new LegacyCatalogs(shared, databases.ToDictionary(db => db,
+                db => Create(db, shared), StringComparer.OrdinalIgnoreCase));
+            Executor = _legacy.Targets[options.ResolveAllowedDatabase(null)];
+        }
+        else Executor = Create(SqlServerMcpOptions.NormalizeIdentifier(options.Database), credentialReader);
+
+        TargetSqlExecutor Create(string db, IWindowsCredentialReader reader) =>
+            new(SqlEndpoint.Create(new TargetId(options.Policy is null ? "" : options.ConnectionName, db),
+                options.Server, options.CredentialTarget, options.Connection, options.Limits), reader);
     }
 
-    public int CredentialReadCount { get; private set; }
+    private sealed record LegacyCatalogs(SharedCredentialCache Credentials, Dictionary<string, TargetSqlExecutor> Targets)
+    {
+        internal AsyncLocal<string?> Current { get; } = new();
+    }
 
-    public string? CachedUserName { get; private set; }
+    public int CredentialReadCount => _legacy?.Credentials.ReadCount ?? Executor.CredentialReadCount;
+    public string? CachedUserName => Executor.CachedUserName
+        ?? _legacy?.Targets.Values.FirstOrDefault(t => t.CachedUserName is not null)?.CachedUserName;
+    public string CurrentDatabase => _legacy?.Current.Value ?? Executor.Endpoint.Id.Database;
 
-    public string CurrentDatabase => _options.ResolveAllowedDatabase(_ambientDatabase.Value);
+    private TargetSqlExecutor Resolve(string? database)
+    {
+        var db = _options.ResolveAllowedDatabase(database, CurrentDatabase);
+        if (_legacy is not null) return _legacy.Targets[db];
+        if (db != Executor.Endpoint.Id.Database)
+            throw V4Config.Invalid("The database does not match the bound target.");
+        return Executor;
+    }
 
     public IDisposable UseDatabase(string? database)
     {
-        var resolved = _options.ResolveAllowedDatabase(database, _ambientDatabase.Value);
-        var prior = _ambientDatabase.Value;
-        _ambientDatabase.Value = resolved;
-        return new DatabaseScope(_ambientDatabase, prior);
+        var target = Resolve(database);
+        if (_legacy is null) return FixedScope.Instance;
+        var prior = _legacy.Current.Value;
+        _legacy.Current.Value = target.Endpoint.Id.Database;
+        return new DatabaseScope(_legacy.Current, prior);
     }
 
-    public async Task<SqlConnection> OpenConnectionAsync(CancellationToken cancellationToken)
-    {
-        return await OpenConnectionAsync(CurrentDatabase, cancellationToken);
-    }
+    public Task<SqlConnection> OpenConnectionAsync(CancellationToken cancellationToken) =>
+        OpenConnectionAsync(CurrentDatabase, cancellationToken);
 
-    public async Task<SqlConnection> OpenConnectionAsync(string? database, CancellationToken cancellationToken)
-    {
-        var connectionString = await GetConnectionStringAsync(database, cancellationToken);
-        return await OpenCoreAsync(connectionString, cancellationToken);
-    }
-
-    private string AppName(bool write)
-    {
-        var prefix = _options.Policy is null ? "Codex SqlServerMcp" : $"SqlServerMcp:{_options.ConnectionName}";
-        return write ? prefix + " Deploy" : prefix;
-    }
+    public async Task<SqlConnection> OpenConnectionAsync(string? database, CancellationToken cancellationToken) =>
+        await Resolve(database).OpenAsync(false, cancellationToken);
 
     internal async Task<SqlConnection> OpenDataConnectionAsync(SqlPermission required, CancellationToken cancellationToken)
     {
@@ -59,180 +79,43 @@ public sealed class SqlConnectionFactory
             (required & ~(DatabasePolicy.DataMask | SqlPermission.Select)) != 0 || !policy.Has(required) ||
             CurrentDatabase != _options.Database)
             throw new SqlMcpException(ErrorCodes.SqlGuardRejected, "Data operation is not allowed by this profile.");
-        var cs = await BuildWriteStringAsync(_options.Database, cancellationToken);
-        return await OpenCoreAsync(cs, cancellationToken);
+        return await Executor.OpenAsync(true, cancellationToken);
     }
 
-    public async Task<SqlConnection> OpenReadWriteConnectionAsync(string writableDatabase, CancellationToken cancellationToken)
-    {
-        var connectionString = await GetReadWriteConnectionStringAsync(writableDatabase, cancellationToken);
-        return await OpenCoreAsync(connectionString, cancellationToken);
-    }
+    public async Task<SqlConnection> OpenReadWriteConnectionAsync(string writableDatabase, CancellationToken cancellationToken) =>
+        await Resolve(_options.ResolveWritableDatabase(writableDatabase)).OpenAsync(true, cancellationToken);
 
-    private static async Task<SqlConnection> OpenCoreAsync(string connectionString, CancellationToken cancellationToken)
-    {
-        var connection = new SqlConnection(connectionString);
+    public Task<string> GetConnectionStringAsync(CancellationToken cancellationToken) =>
+        GetConnectionStringAsync(CurrentDatabase, cancellationToken);
 
-        try
-        {
-            await connection.OpenAsync(cancellationToken);
-            return connection;
-        }
-        catch (Exception ex)
-        {
-            await connection.DisposeAsync();
-            if (ex is SqlException sql)
-                throw SqlConnectionFailure.Create(sql.Errors.Cast<SqlError>().Select(error => error.Number), sql);
-            throw;
-        }
-    }
+    public async Task<string> GetConnectionStringAsync(string? database, CancellationToken cancellationToken) =>
+        await Resolve(database).ConnectionStringAsync(false, cancellationToken);
 
-    public async Task<string> GetConnectionStringAsync(CancellationToken cancellationToken)
-    {
-        return await GetConnectionStringAsync(CurrentDatabase, cancellationToken);
-    }
-
-    public async Task<string> GetConnectionStringAsync(string? database, CancellationToken cancellationToken)
-    {
-        var targetDatabase = _options.ResolveAllowedDatabase(database, _ambientDatabase.Value);
-        if (_cachedConnectionStrings.TryGetValue(targetDatabase, out var cachedConnectionString))
-        {
-            return cachedConnectionString;
-        }
-
-        await _connectionStringLock.WaitAsync(cancellationToken);
-        try
-        {
-            if (_cachedConnectionStrings.TryGetValue(targetDatabase, out cachedConnectionString))
-            {
-                return cachedConnectionString;
-            }
-
-            var credential = _cachedCredential;
-            if (credential is null)
-            {
-                credential = _credentialReader.ReadGenericCredential(_options.CredentialTarget);
-                _cachedCredential = credential;
-                CredentialReadCount++;
-            }
-
-            CachedUserName = credential.UserName;
-
-            var builder = new SqlConnectionStringBuilder
-            {
-                DataSource = _options.Server,
-                InitialCatalog = targetDatabase,
-                UserID = credential.UserName,
-                Password = credential.Password,
-                ConnectTimeout = _options.Limits.ConnectTimeoutSeconds,
-                Encrypt = _options.Connection.Encrypt,
-                TrustServerCertificate = _options.Connection.TrustServerCertificate,
-                Pooling = true,
-                ApplicationName = AppName(write: false)
-            };
-
-            if (string.Equals(_options.Connection.ApplicationIntent, "ReadOnly", StringComparison.OrdinalIgnoreCase))
-            {
-                builder.ApplicationIntent = ApplicationIntent.ReadOnly;
-            }
-
-            var built = builder.ConnectionString;
-            _cachedConnectionStrings[targetDatabase] = built;
-            return built;
-        }
-        finally
-        {
-            _connectionStringLock.Release();
-        }
-    }
-
-    public async Task<string> GetReadWriteConnectionStringAsync(string writableDatabase, CancellationToken cancellationToken)
-    {
-        return await BuildWriteStringAsync(_options.ResolveWritableDatabase(writableDatabase), cancellationToken);
-    }
-
-    private async Task<string> BuildWriteStringAsync(string targetDatabase, CancellationToken cancellationToken)
-    {
-        if (_cachedReadWriteConnectionStrings.TryGetValue(targetDatabase, out var cachedConnectionString))
-        {
-            return cachedConnectionString;
-        }
-
-        await _connectionStringLock.WaitAsync(cancellationToken);
-        try
-        {
-            if (_cachedReadWriteConnectionStrings.TryGetValue(targetDatabase, out cachedConnectionString))
-            {
-                return cachedConnectionString;
-            }
-
-            var credential = _cachedCredential;
-            if (credential is null)
-            {
-                credential = _credentialReader.ReadGenericCredential(_options.CredentialTarget);
-                _cachedCredential = credential;
-                CredentialReadCount++;
-            }
-
-            CachedUserName = credential.UserName;
-
-            var builder = new SqlConnectionStringBuilder
-            {
-                DataSource = _options.Server,
-                InitialCatalog = targetDatabase,
-                UserID = credential.UserName,
-                Password = credential.Password,
-                ConnectTimeout = _options.Limits.ConnectTimeoutSeconds,
-                Encrypt = _options.Connection.Encrypt,
-                TrustServerCertificate = _options.Connection.TrustServerCertificate,
-                ApplicationIntent = ApplicationIntent.ReadWrite,
-                Pooling = true,
-                ApplicationName = AppName(write: true)
-            };
-
-            var built = builder.ConnectionString;
-            _cachedReadWriteConnectionStrings[targetDatabase] = built;
-            return built;
-        }
-        finally
-        {
-            _connectionStringLock.Release();
-        }
-    }
+    public async Task<string> GetReadWriteConnectionStringAsync(string writableDatabase, CancellationToken cancellationToken) =>
+        await Resolve(_options.ResolveWritableDatabase(writableDatabase)).ConnectionStringAsync(true, cancellationToken);
 
     public void Reload()
     {
-        _connectionStringLock.Wait();
-        try
+        if (_legacy is null) Executor.Reload();
+        else
         {
-            foreach (var value in _cachedConnectionStrings.Values.Concat(_cachedReadWriteConnectionStrings.Values))
-            {
-                using var connection = new SqlConnection(value);
-                SqlConnection.ClearPool(connection);
-            }
+            _legacy.Credentials.Invalidate(_options.CredentialTarget);
+            foreach (var target in _legacy.Targets.Values) target.Reload();
+        }
+    }
 
-            _cachedConnectionStrings.Clear();
-            _cachedReadWriteConnectionStrings.Clear();
-            _cachedCredential = null;
-            CachedUserName = null;
-        }
-        finally
-        {
-            _connectionStringLock.Release();
-        }
+    private sealed class FixedScope : IDisposable
+    {
+        internal static readonly FixedScope Instance = new();
+        public void Dispose() { }
     }
 
     private sealed class DatabaseScope(AsyncLocal<string?> ambient, string? priorDatabase) : IDisposable
     {
         private bool _disposed;
-
         public void Dispose()
         {
-            if (_disposed)
-            {
-                return;
-            }
-
+            if (_disposed) return;
             _disposed = true;
             ambient.Value = priorDatabase;
         }
