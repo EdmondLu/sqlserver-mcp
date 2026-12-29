@@ -22,7 +22,16 @@ internal static class LocalCompareService
         if (kind != "table")
             throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Use kind=module or kind=table with filePath.");
 
-        var (file, script) = await ReadCheckedFileAsync(source.Database, schema, name, filePath, kind, cancellationToken);
+        return await CompareTableAsync(source, schema, name, filePath, includeDetails, includeDescriptions,
+            maxTotalTokens, fields, cancellationToken);
+    }
+
+    internal static async Task<object> CompareTableAsync(
+        ILocalComparisonSource source, string schema, string name, string filePath,
+        bool includeDetails, bool includeDescriptions, int? maxTotalTokens, string[]? fields,
+        CancellationToken cancellationToken)
+    {
+        var (file, script) = await ReadCheckedFileAsync(source.Database, schema, name, filePath, "table", cancellationToken);
         var analysis = TableScriptAnalyzer.Analyze(script, schema, name, (target, database) =>
         {
             if (target.ServerIdentifier is not null || (!string.IsNullOrEmpty(database)
@@ -47,10 +56,17 @@ internal static class LocalCompareService
         return SqlMetadataService.BuildModuleFileComparison(module, file, script, options);
     }
 
-    private static async Task<(FileInfo File, string Text)> ReadCheckedFileAsync(
+    internal static async Task<(FileInfo File, string Text)> ReadCheckedFileAsync(
         string database, string schema, string name, string filePath, string kind, CancellationToken cancellationToken)
     {
-        var (file, script) = await SqlMetadataService.ReadCompareFileAsync(filePath, cancellationToken);
+        var (file, script) = await SqlFileTextDecoder.ReadCompareFileAsync(filePath, cancellationToken);
+        ValidateDeclaration(script, database, schema, name, kind);
+        cancellationToken.ThrowIfCancellationRequested();
+        return (file, script);
+    }
+
+    internal static void ValidateDeclaration(string script, string database, string schema, string name, string kind)
+    {
         Declaration? otherTable = null;
         var found = false;
         foreach (var declaration in ReadDeclarations(script))
@@ -68,8 +84,6 @@ internal static class LocalCompareService
             found = true;
         }
         if (!found && otherTable is not null) throw Conflict(otherTable);
-        cancellationToken.ThrowIfCancellationRequested();
-        return (file, script);
 
         static bool Conflicts(string? declared, string expected) =>
             !string.IsNullOrEmpty(declared) && !expected.Equals(declared, StringComparison.OrdinalIgnoreCase);

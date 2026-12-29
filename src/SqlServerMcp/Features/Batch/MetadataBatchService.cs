@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Features.Catalog;
+using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 using static SqlServerMcp.Sql.SqlMetadataService;
@@ -117,19 +118,13 @@ internal sealed class MetadataBatchService(SqlMetadataService source, IConfigPat
                     request.CollapseOverlaps ?? true,
                     request.IncludeLineNumbers ?? false,
                     request.Outline),
-                "compare_module_to_file" => await source.CompareModuleToFileAsync(
-                    schema,
-                    request.Name!,
-                    request.FilePath!,
-                    request.ContextLines,
-                    request.DiffMode ?? "summary",
-                    request.MaxHunks,
-                    request.MaxDiffLinesPerSide,
-                    cancellationToken),
-                "compare_table_to_file" => await source.CompareTableToFileAsync(
-                    schema,
-                    request.Name!,
-                    request.FilePath!,
+                "compare_module_to_file" => await LocalCompareService.CompareModuleAsync(
+                    itemDatabase, schema, request.Name!, request.FilePath!,
+                    BuildDiffOutputOptions(request.ContextLines, request.DiffMode ?? "summary",
+                        request.MaxHunks, request.MaxDiffLinesPerSide),
+                    (s, n, _) => readModule(s, n), cancellationToken),
+                "compare_table_to_file" => await LocalCompareService.CompareTableAsync(
+                    source.LocalComparison, schema, request.Name!, request.FilePath!,
                     request.IncludeDetails ?? false,
                     request.IncludeDescriptions ?? false,
                     request.MaxTotalTokens,

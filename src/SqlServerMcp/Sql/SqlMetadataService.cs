@@ -2017,23 +2017,6 @@ public sealed partial class SqlMetadataService
                 .ToArray());
     }
 
-    public async Task<object> CompareTableToFileAsync(
-        string schema,
-        string name,
-        string filePath,
-        bool includeDetails,
-        bool includeDescriptions,
-        int? maxTotalTokens,
-        string[]? fields,
-        CancellationToken cancellationToken)
-    {
-        var (file, script) = await ReadCompareFileAsync(filePath, cancellationToken);
-        var analysis = TableScriptAnalyzer.Analyze(script, schema, name);
-        var actual = analysis.Table is null ? null : await TryLoadTableSchemaModelAsync(schema, name, cancellationToken);
-        return BuildTableComparisonResult(schema, name, file, analysis, actual,
-            includeDetails, includeDescriptions, maxTotalTokens, fields);
-    }
-
     internal string ComparisonDatabase => _connectionFactory.CurrentDatabase;
 
     internal (string Database, string Schema, string Name) ResolveComparisonTarget(string? schema, string name)
@@ -2041,10 +2024,6 @@ public sealed partial class SqlMetadataService
 
     internal static bool IsMetadataPermissionError(Exception error)
         => error is SqlException { Number: 229 or 230 or 297 or 300 };
-
-    internal static Task<(FileInfo File, string Text)> ReadCompareFileAsync(
-        string filePath, CancellationToken cancellationToken) =>
-        SqlFileTextDecoder.ReadCompareFileAsync(filePath, cancellationToken);
 
     internal static object BuildTableComparisonResult(
         string schema, string name, FileInfo file, TableScriptAnalysis analysis, TableSchemaModel? actual,
@@ -2140,22 +2119,6 @@ public sealed partial class SqlMetadataService
 
             return FinalizeTableComparisonResult(missing, includeDetails, fields, maxTotalTokens);
         }
-    }
-
-    public async Task<object> CompareModuleToFileAsync(
-        string schema,
-        string name,
-        string filePath,
-        int? contextLines,
-        string? diffMode,
-        int? maxHunks,
-        int? maxDiffLinesPerSide,
-        CancellationToken cancellationToken)
-    {
-        var module = await GetModuleDefinitionCoreAsync(schema, name, cancellationToken);
-        var file = GetReadableCompareFile(filePath);
-        var diffOptions = BuildDiffOutputOptions(contextLines, diffMode, maxHunks, maxDiffLinesPerSide);
-        return await BuildModuleFileComparisonAsync(module, file, diffOptions, cancellationToken);
     }
 
     internal sealed record SqlSourceFile(string Path, string Encoding, long ByteLength);
@@ -4442,16 +4405,6 @@ public sealed partial class SqlMetadataService
     }
 
     internal static FileInfo GetReadableCompareFile(string filePath) => SqlFileTextDecoder.GetReadableCompareFile(filePath);
-
-    internal async Task<ModuleFileComparisonResult> BuildModuleFileComparisonAsync(
-        ModuleDefinitionInfo module,
-        FileInfo file,
-        DiffOutputOptions diffOptions,
-        CancellationToken cancellationToken)
-    {
-        var fileText = (await SqlFileTextDecoder.ReadSqlFileAsync(file.FullName, cancellationToken, MaxCompareFileBytes)).Text;
-        return BuildModuleFileComparison(module, file, fileText, diffOptions);
-    }
 
     internal static ModuleFileComparisonResult BuildModuleFileComparison(
         ModuleDefinitionInfo module, FileInfo file, string fileText, DiffOutputOptions diffOptions)

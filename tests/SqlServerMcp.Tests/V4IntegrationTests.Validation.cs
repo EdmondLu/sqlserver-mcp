@@ -5,6 +5,40 @@ namespace SqlServerMcp.Tests;
 public sealed partial class V4IntegrationTests
 {
     [Fact]
+    public async Task BatchAndDeploymentSetDoNotCompareOtherCatalogsAsTheSelectedDatabase()
+    {
+        var module = Path.Combine(_directory.FullName, "module.sql");
+        var table = Path.Combine(_directory.FullName, "table.sql");
+        File.WriteAllText(module, "USE OtherDb;\nGO\nCREATE PROC dbo.P AS SELECT 1;");
+        File.WriteAllText(table, "CREATE TABLE dbo.T(id int); USE OtherDb; CREATE INDEX IX ON dbo.T(id);");
+        var batch = await Call("batch_metadata", new
+        {
+            connection = "dev", database = "Test",
+            requests = new[]
+            {
+                new { operation = "compare_module_to_file", name = "P", filePath = module },
+                new { operation = "compare_table_to_file", name = "T", filePath = table }
+            }
+        });
+        Assert.Equal(2, batch.GetProperty("failed").GetInt32());
+        Assert.All(batch.GetProperty("items").EnumerateArray(), item =>
+            Assert.Contains("target_conflict", item.GetProperty("error").GetProperty("message").GetString()));
+        var set = await Call("verify_deployment_set", new
+        {
+            connection = "dev", database = "Test", onlyMismatches = false,
+            tables = new[] { new { name = "T", filePath = table } },
+            modules = new[] { new { name = "P", filePath = module } }
+        });
+        Assert.Equal(2, set.GetProperty("items").GetArrayLength());
+        Assert.All(set.GetProperty("items").EnumerateArray(), item =>
+        {
+            Assert.Equal("inconclusive", item.GetProperty("deploymentState").GetString());
+            Assert.Contains("target_conflict", item.GetRawText());
+        });
+        Assert.Equal(0, _reader.Count);
+    }
+
+    [Fact]
     public async Task DeploymentPatchAuthorizationPrecedesAnyItemReadAndEmptyPatchesNeedOnlyMetadata()
     {
         var file = Path.Combine(_directory.FullName, "P.sql");

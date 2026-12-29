@@ -221,11 +221,12 @@ public sealed class LocalCompareServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task LegacyTableEntryKeepsMissingCreateDiagnosticsForOtherDeclarations()
+    public void TableAnalysisKeepsMissingCreateDiagnosticsForOtherDeclarations()
     {
         File.WriteAllText(_path, "CREATE TABLE dbo.Other (id int)");
-        var result = Assert.IsType<Dictionary<string, object?>>(await _source.CompareTableToFileAsync(
-            "dbo", "Audit", _path, true, false, null, null, default));
+        var parsed = TableScriptAnalyzer.Analyze(File.ReadAllText(_path), "dbo", "Audit");
+        var result = Assert.IsType<Dictionary<string, object?>>(SqlMetadataService.BuildTableComparisonResult(
+            "dbo", "Audit", new FileInfo(_path), parsed, null, true, false, null, null));
         Assert.Equal("local_invalid", result["status"]);
         var analysis = Assert.IsType<TableScriptAnalysis>(result["analysis"]);
         Assert.Equal("create_table_missing", Assert.Single(analysis.Diagnostics).Category);

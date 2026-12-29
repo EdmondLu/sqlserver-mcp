@@ -27,6 +27,29 @@ public sealed class BatchModuleReadTests
             .GetProperty("items");
 
     [Fact]
+    public async Task FileItemsCheckDeclarationsBeforeSharingOneReadWithOtherSelections()
+    {
+        var dir = Directory.CreateTempSubdirectory("batch-compare-");
+        try
+        {
+            var good = Path.Combine(dir.FullName, "good.sql");
+            var wrong = Path.Combine(dir.FullName, "wrong.sql");
+            File.WriteAllText(good, "CREATE PROC dbo.P AS SELECT 1 AS Revision;");
+            File.WriteAllText(wrong, "USE OtherDb;\nGO\nCREATE PROC dbo.P AS SELECT 1 AS Revision;");
+            var items = await Batch(
+                new("compare_module_to_file", Name: "P", FilePath: wrong),
+                new("compare_module_to_file", Name: "P", FilePath: good),
+                new(Op, Name: "dbo.P", Outline: true));
+            Assert.False(items[0].GetProperty("ok").GetBoolean());
+            Assert.Contains("target_conflict", items[0].GetProperty("error").GetProperty("message").GetString());
+            Assert.True(items[1].GetProperty("ok").GetBoolean());
+            Assert.True(items[2].GetProperty("ok").GetBoolean());
+            Assert.Equal(1, _reads);
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
     public async Task QualifiedNamesShareOneInFlightReadButNotSelectionsOrLaterBatches()
     {
         var outline = new MetadataBatchRequest(Op, Name: "P", Outline: true);

@@ -61,6 +61,8 @@ internal sealed class ValidationService(
         var decoded = await SqlFileTextDecoder.ReadSqlFileAsync(file.FullName, cancellationToken, SqlMetadataService.MaxCompareFileBytes);
         var script = decoded.Text;
         var analysis = TsqlScriptAnalyzer.Analyze(script);
+        if (analysis.Module is { } module)
+            LocalCompareService.ValidateDeclaration(script, source.ComparisonDatabase, module.Schema, module.Name, "module");
         var validation = await ValidateTsqlScriptCoreAsync(
             script,
             file.FullName,
@@ -107,11 +109,7 @@ internal sealed class ValidationService(
                 analysis.Module.Schema,
                 analysis.Module.Name,
                 cancellationToken);
-            var comparison = await source.BuildModuleFileComparisonAsync(
-                databaseModule,
-                file,
-                diffOptions,
-                cancellationToken);
+            var comparison = SqlMetadataService.BuildModuleFileComparison(databaseModule, file, script, diffOptions);
             var matched = comparison.DifferenceKind is "exact_match" or "wrapper_only" or "format_only" or "comment_only";
             var state = matched ? "equivalent" : "definition_mismatch";
             var deploymentAssessment = EvaluateDeploymentReadiness(staticValidationPassed, state);
@@ -436,12 +434,14 @@ internal sealed class ValidationService(
             string moduleSchema = moduleInput.Schema;
             string moduleName = moduleInput.Name;
             FileInfo file;
+            string script;
             try
             {
                 (moduleDatabase, moduleSchema, moduleName) = source.ResolveComparisonTarget(
                     moduleInput.Schema,
                     moduleInput.Name);
-                file = SqlMetadataService.GetReadableCompareFile(moduleInput.FilePath);
+                (file, script) = await LocalCompareService.ReadCheckedFileAsync(
+                    moduleDatabase, moduleSchema, moduleName, moduleInput.FilePath, "module", cancellationToken);
             }
             catch (SqlMcpException ex)
             {
@@ -464,7 +464,6 @@ internal sealed class ValidationService(
                 continue;
             }
 
-            var script = (await SqlFileTextDecoder.ReadSqlFileAsync(file.FullName, cancellationToken, SqlMetadataService.MaxCompareFileBytes)).Text;
             var validationObject = await ValidateTsqlScriptCoreAsync(
                 script,
                 file.FullName,
@@ -486,11 +485,7 @@ internal sealed class ValidationService(
                     moduleSchema,
                     moduleName,
                     cancellationToken);
-                var comparison = await source.BuildModuleFileComparisonAsync(
-                    databaseModule,
-                    file,
-                    diffOptions,
-                    cancellationToken);
+                var comparison = SqlMetadataService.BuildModuleFileComparison(databaseModule, file, script, diffOptions);
                 var matched = comparison.DifferenceKind is "exact_match" or "wrapper_only" or "format_only" or "comment_only";
                 var deploymentAssessment = EvaluateDeploymentReadiness(
                     staticValidationPassed,
@@ -682,7 +677,7 @@ internal sealed class ValidationService(
                 (tableDatabase, tableSchema, tableName) = source.ResolveComparisonTarget(
                     table.Schema,
                     table.Name);
-                result = await source.CompareTableToFileAsync(
+                result = await LocalCompareService.CompareTableAsync(source.LocalComparison,
                     tableSchema,
                     tableName,
                     table.FilePath,
