@@ -8,10 +8,8 @@ using Serilog.Events;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Core.Validation;
-using SqlServerMcp.Features;
 using SqlServerMcp.Features.Batch;
 using SqlServerMcp.Features.Catalog;
-using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
 using SqlServerMcp.Runtime;
@@ -40,7 +38,7 @@ public sealed class ToolContractFixTests : IDisposable
     private readonly Events _events = new();
     private readonly Logger _logger;
     private readonly OfflineReader _reader = new();
-    private readonly SqlBackend _backend;
+    private readonly TargetRuntime _backend;
     private readonly BoundTool _service;
 
     public ToolContractFixTests()
@@ -92,7 +90,7 @@ public sealed class ToolContractFixTests : IDisposable
     [InlineData(208, "Invalid object name 'dbo.T'.")]
     public async Task NoDefinitionPermissionSkipsAutomaticLookups(int number, string message)
     {
-        Assert.Empty(await _backend.Metadata.GetSqlErrorSuggestionsAsync(number, message, "SELECT X FROM dbo.T", default));
+        Assert.Empty(await _backend.Services.Suggestions.GetSqlErrorSuggestionsAsync(number, message, "SELECT X FROM dbo.T", default));
         Assert.Equal(0, _reader.Reads);
     }
 
@@ -102,11 +100,11 @@ public sealed class ToolContractFixTests : IDisposable
         var config = SqlServerRouterTests.Parse(SqlServerRouterTests.Fixture);
         var registry = new ConnectionRegistry(config, "test.json", _reader, ToolResponse.GetSuccessPayloadLengthBytes);
         var backend = registry.Lookup("dev", "Main");
-        var metadata = backend.Metadata;
+        var metadata = backend.Services;
         Assert.True(backend.Options.Policy.AllowCrossDatabase);
         Assert.True(backend.Options.ConnectionPolicies["Test"].Has(SqlPermission.Select | SqlPermission.ViewDefinition));
 
-        var columns = await metadata.GetSqlErrorSuggestionsAsync(207, "Invalid column name 'Bad'.",
+        var columns = await metadata.Suggestions.GetSqlErrorSuggestionsAsync(207, "Invalid column name 'Bad'.",
             "SELECT Bad FROM Test.dbo.Items", default);
         Assert.Contains("Skipped column lookup for Test.dbo.Items", Assert.Single(columns));
 
@@ -118,10 +116,10 @@ public sealed class ToolContractFixTests : IDisposable
         Assert.Equal(ErrorCodes.SqlInvalidObject, json.GetProperty("errorCode").GetString());
         Assert.Contains("find_objects", json.GetProperty("suggestions")[0].GetString());
         Assert.Equal(0, _reader.Reads);
-        Assert.False(registry.Lookup("dev", "Test").HasMetadata);
+        Assert.False(registry.Lookup("dev", "Test").HasServices);
 
         var local = await Assert.ThrowsAsync<SqlMcpException>(() =>
-            metadata.GetSqlErrorSuggestionsAsync(208, "Invalid object name '[Main].[dbo].[Missing]'.", null, default));
+            metadata.Suggestions.GetSqlErrorSuggestionsAsync(208, "Invalid object name '[Main].[dbo].[Missing]'.", null, default));
         Assert.Equal(ErrorCodes.CredentialNotFound, local.ErrorCode);
         Assert.Equal(1, _reader.Reads);
     }
@@ -129,7 +127,7 @@ public sealed class ToolContractFixTests : IDisposable
     [Fact]
     public async Task NoDefinitionPermissionAlsoSuppressesUnscopedFallback()
     {
-        var suggestions = await _backend.Metadata.GetSqlErrorSuggestionsAsync(207, "Invalid column name 'X'.", null, default);
+        var suggestions = await _backend.Services.Suggestions.GetSqlErrorSuggestionsAsync(207, "Invalid column name 'X'.", null, default);
         Assert.Empty(suggestions);
         Assert.Equal(0, _reader.Reads);
     }
@@ -137,13 +135,13 @@ public sealed class ToolContractFixTests : IDisposable
     [Fact]
     public async Task HealthSkipsColumnValidationWithoutDefinitionPermission()
     {
-        var validation = await _backend.Metadata.ValidateTextSearchTargetsAsync(true, default);
+        var validation = await _backend.Services.TextSearchHealth.ValidateTextSearchTargetsAsync(true, default);
         var json = JsonSerializer.SerializeToElement(validation);
         Assert.True(json.GetProperty("skipped").GetBoolean());
         Assert.Equal(0, json.GetProperty("checkedTargetCount").GetInt32());
         Assert.Equal(0, _reader.Reads);
-        var authorized = SqlServerRouterTests.Router().Lookup("dev", "Test").Metadata;
-        var deniedByServer = await authorized.ValidateTextSearchTargetsAsync(false, default);
+        var authorized = SqlServerRouterTests.Router().Lookup("dev", "Test").Services;
+        var deniedByServer = await authorized.TextSearchHealth.ValidateTextSearchTargetsAsync(false, default);
         Assert.True(JsonSerializer.SerializeToElement(deniedByServer).GetProperty("skipped").GetBoolean());
     }
 
@@ -164,7 +162,7 @@ public sealed class ToolContractFixTests : IDisposable
         ];
         foreach (var last in invalid)
         {
-            var ex = await Assert.ThrowsAsync<SqlMcpException>(() => _backend.Metadata.Batch.BatchMetadataAsync(
+            var ex = await Assert.ThrowsAsync<SqlMcpException>(() => _backend.Services.Batch.BatchMetadataAsync(
                 [new("describe_table", Name: "SampleDb.dbo.T"), last], default));
             Assert.Contains("requests[1]", ex.Message);
             Assert.Equal(0, _reader.Reads);
@@ -174,7 +172,7 @@ public sealed class ToolContractFixTests : IDisposable
     [Fact]
     public async Task ValidBatchPreservesColumnAliasAndSameDatabaseQualifiers()
     {
-        var result = await _backend.Metadata.Batch.BatchMetadataAsync([
+        var result = await _backend.Services.Batch.BatchMetadataAsync([
             new("find_column", Name: "ItemId"),
             new("get_indexes", Name: "[SampleDb].[dbo].[Item]"),
             new("describe_table", Schema: "SampleDb.dbo", Name: "Item", Mode: "full", IncludeTriggers: true),
@@ -216,7 +214,7 @@ public sealed class ToolContractFixTests : IDisposable
     [Fact]
     public async Task DeploymentSetRejectsItemTargetsButKeepsMissingFilesLocal()
     {
-        var api = _backend.Metadata;
+        var api = _backend.Services;
         Task<object> Verify(DeploymentTableInput[]? tables, DeploymentModuleInput[]? modules)
             => api.Validation.VerifyDeploymentSetAsync(tables, modules, null, false, false, null, null, default);
         var path = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.sql");
@@ -234,7 +232,7 @@ public sealed class ToolContractFixTests : IDisposable
         var query = CatalogService.BuildFindObjectsFilter("Item", null, null, null);
         var first = new ObjectMatchRow(1, "dbo", "ItemA", "U", "USER_TABLE",
             null, null, default, default, null, true, false, false, false, false);
-        var page = _backend.Metadata.Catalog.BuildFindObjectsPage([first, first with { ObjectId = 2, ObjectName = "ItemB" }], query, 1, null, 0);
+        var page = _backend.Services.Catalog.BuildFindObjectsPage([first, first with { ObjectId = 2, ObjectName = "ItemB" }], query, 1, null, 0);
         var next = JsonSerializer.SerializeToElement(page, JsonResponse.Options).GetProperty("nextRequest");
         Assert.Equal("lab", next.GetProperty("connection").GetString());
         Assert.Equal("SampleDb", next.GetProperty("database").GetString());

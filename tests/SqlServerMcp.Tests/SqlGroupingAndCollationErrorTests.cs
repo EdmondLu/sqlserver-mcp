@@ -53,7 +53,7 @@ public sealed class SqlGroupingAndCollationErrorTests
     private static async Task<JsonElement> ReportAsync(int number, bool rollbackFailed = false)
     {
         using var logger = new LoggerConfiguration().CreateLogger();
-        var backend = new SqlBackend(TestTarget.Create(database: "Sample"), new OfflineReader(), ToolResponse.GetSuccessPayloadLengthBytes);
+        var backend = new TargetRuntime(TestTarget.Create(database: "Sample"), new OfflineReader(), ToolResponse.GetSuccessPayloadLengthBytes);
         var service = new BoundTool(backend, logger);
         var failure = new SqlMcpException(Core.SqlErrorCatalog.ClassifySqlError(number),
             "Failure Pwd=synthetic-value", "Password=synthetic-value", sqlErrorNumber: number, lineNumber: 7);

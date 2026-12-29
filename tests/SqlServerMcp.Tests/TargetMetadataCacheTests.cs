@@ -1,3 +1,4 @@
+using SqlServerMcp.Core;
 using SqlServerMcp.Runtime;
 
 namespace SqlServerMcp.Tests;

@@ -1,10 +1,9 @@
 using System.ComponentModel;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
-using SqlServerMcp.Core;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Core.Validation;
-using SqlServerMcp.Features.Validation;
 
 namespace SqlServerMcp.Mcp;
 
@@ -28,7 +27,7 @@ internal static class ValidationTools
         if (string.IsNullOrWhiteSpace(script) == string.IsNullOrWhiteSpace(filePath) ||
             (targetCheck && string.IsNullOrWhiteSpace(filePath)))
             throw V4Config.Invalid("Provide script or filePath; targetCheck requires filePath.");
-        var validation = call.Target.Metadata.Validation;
+        var validation = call.Target.Services.Validation;
         if (targetCheck)
             return call.RunAsync(() => validation.ValidateDeploymentAsync(filePath!, detailLevel, diffMode,
                 includeDiff, cancellationToken), auditName: "validate_deployment");
@@ -52,7 +51,7 @@ internal static class ValidationTools
         CancellationToken cancellationToken = default)
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("verify_deployment_set"));
-        return call.RunAsync(() => call.Target.Metadata.Validation.VerifyDeploymentSetAsync(
+        return call.RunAsync(() => call.Target.Services.Validation.VerifyDeploymentSetAsync(
             tables, modules, configPatches, onlyMismatches, includeDiff, maxTotalTokens, fields, cancellationToken));
     }
 }

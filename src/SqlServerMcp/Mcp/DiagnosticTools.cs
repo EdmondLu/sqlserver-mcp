@@ -25,7 +25,7 @@ internal static class DiagnosticTools
         var call = ToolInvocation.Get(context, ToolPolicy.For("health_check"));
         var target = call.Target;
         return call.RunAsync(() => HealthCheckService.CheckAsync(target.Options, target.TextSearch, target.Executor,
-            (canView, ct) => target.Metadata.ValidateTextSearchTargetsAsync(canView, ct), cancellationToken));
+            (canView, ct) => target.Services.TextSearchHealth.ValidateTextSearchTargetsAsync(canView, ct), cancellationToken));
     }
 
     [McpServerTool(ReadOnly = true), Description("Inspect a FastReport-style ReportString offline as Base64 + GZip + UTF-8 XML. Reports hashes, BOM, XML declaration, exact CRLF/LF/CR counts, Base64 canonical/whitespace properties, root, and optional target-node uniqueness; it does not run FastReport or claim rendering validation.")]

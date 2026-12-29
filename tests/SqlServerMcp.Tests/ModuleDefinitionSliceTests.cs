@@ -220,10 +220,10 @@ public sealed class ModuleDefinitionSliceTests
     public void EnsureQueryResultBudget_AppliesMaxResultMbToLargeModulePayloads()
     {
         var options = TestTarget.Create(limits: new() { MaxResultMb = 1 });
-        var service = new SqlBackend(options, new StubCredentialReader(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
+        var service = new TargetRuntime(options, new StubCredentialReader(), ToolResponse.GetSuccessPayloadLengthBytes).Services;
 
         var largePayload = new { definition = new string('A', 1_100_000) };
-        var ex = Assert.Throws<SqlMcpException>(() => service.EnsureQueryResultBudget(
+        var ex = Assert.Throws<SqlMcpException>(() => service.Query.EnsureQueryResultBudget(
             largePayload,
             "Use keyword/keywords or startLine/endLine to slice large module definitions within maxResultMb."));
 

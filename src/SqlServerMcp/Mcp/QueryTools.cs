@@ -3,7 +3,6 @@ using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
-using SqlServerMcp.Features;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Mcp;
@@ -55,7 +54,7 @@ internal static class QueryTools
         {
             var target = call.Target;
             var resolved = ResolveScope(target.Options, schema, name);
-            return target.Metadata.QueryStore.GetQueryStoreSummaryAsync(resolved.Schema, resolved.Name, since, until, limit, sortBy,
+            return target.Services.QueryStore.GetQueryStoreSummaryAsync(resolved.Schema, resolved.Name, since, until, limit, sortBy,
                 cancellationToken, includeAdhoc, executionType, snippetLength, includeWaitStats);
         }, schema, name);
     }
@@ -74,7 +73,7 @@ internal static class QueryTools
         {
             var target = call.Target;
             var resolved = ResolveScope(target.Options, schema, name);
-            return target.Metadata.QueryStore.GetQueryStorePlanAsync(resolved.Schema, resolved.Name, planId, includeXml, cancellationToken);
+            return target.Services.QueryStore.GetQueryStorePlanAsync(resolved.Schema, resolved.Name, planId, includeXml, cancellationToken);
         }, schema, name);
     }
 
@@ -95,7 +94,7 @@ internal static class QueryTools
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("run_readonly_query"));
         var input = new SqlInput(sql, sqlFile);
-        return call.RunAsync(() => call.Target.Metadata.Queries.RunReadonlyQueryCoreAsync(input,
+        return call.RunAsync(() => call.Target.Services.Queries.RunReadonlyQueryCoreAsync(input,
             parameters, maxRows, cursor, cancellationToken, timeoutSeconds, includeColumnTypes, rowFormat,
             templateValues, sessionContext), sql: sql, resolvedSql: () => input.Text);
     }
@@ -116,7 +115,7 @@ internal static class QueryTools
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("run_readonly_batch"));
         var input = new SqlInput(sql, sqlFile);
-        return call.RunAsync(() => call.Target.Metadata.Queries.RunReadonlyBatchCoreAsync(input,
+        return call.RunAsync(() => call.Target.Services.Queries.RunReadonlyBatchCoreAsync(input,
             parameters, maxRows, cancellationToken, timeoutSeconds, includeColumnTypes, rowFormat,
             templateValues, sessionContext), sql: sql, resolvedSql: () => input.Text);
     }
@@ -133,7 +132,7 @@ internal static class QueryTools
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("describe_query_result"));
         var input = new SqlInput(sql, sqlFile);
-        return call.RunAsync(() => call.Target.Metadata.Queries.DescribeQueryResultCoreAsync(input,
+        return call.RunAsync(() => call.Target.Services.Queries.DescribeQueryResultCoreAsync(input,
             parameters, templateValues, cancellationToken, sessionContext), sql: sql, resolvedSql: () => input.Text);
     }
 
@@ -145,7 +144,7 @@ internal static class QueryTools
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("explain_query_plan"));
         var input = new SqlInput(sql, sqlFile);
-        return call.RunAsync(() => call.Target.Metadata.Queries.ExplainQueryPlanCoreAsync(input,
+        return call.RunAsync(() => call.Target.Services.Queries.ExplainQueryPlanCoreAsync(input,
             includeXml, cancellationToken, timeoutSeconds, templateValues, sessionContext), sql: sql, resolvedSql: () => input.Text);
     }
 
@@ -167,7 +166,7 @@ internal static class QueryTools
         CancellationToken cancellationToken = default)
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("read_lob"));
-        return call.RunAsync(() => call.Target.Metadata.Queries.ReadLobAsync(sql, parameters,
+        return call.RunAsync(() => call.Target.Services.Queries.ReadLobAsync(sql, parameters,
             chunkSize, cursor, inspectBase64GzipXml, targetElementName, targetAttributeName, targetAttributeValue,
             searchTerms, searchContextCharacters, maxMatchesPerTerm, cancellationToken, offset), sql: sql);
     }

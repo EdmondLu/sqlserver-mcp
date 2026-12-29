@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
+using SqlServerMcp.Core;
+using SqlServerMcp.Features.Metadata;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 using static SqlServerMcp.Core.SearchPaging;
@@ -11,7 +13,10 @@ using static SqlServerMcp.Sql.UsageSearch;
 
 namespace SqlServerMcp.Features.Catalog;
 
-internal sealed class CatalogService(SqlMetadataService source)
+internal sealed class CatalogService(
+    CompiledTarget options, SearchPaging paging, ObjectCatalogReader objectReader,
+    ColumnProfileReader columnReader, TableStructureReader structureReader,
+    ModuleReader moduleReader, DependencyService dependencyService)
 {
     private static readonly string[] ModuleSearchNextActions =
     [
@@ -74,9 +79,9 @@ internal sealed class CatalogService(SqlMetadataService source)
         string? sortBy = null)
     {
         var query = BuildFindObjectsFilter(keyword, objectTypes, modifiedSince, sortBy);
-        var effectiveLimit = source.Options.Limits.ClampRows(limit);
-        var offset = source.DecodeCursor(cursor, query.Fingerprint);
-        var rows = await source.ReadObjectMatchesAsync(query, offset, effectiveLimit, cancellationToken);
+        var effectiveLimit = options.Limits.ClampRows(limit);
+        var offset = paging.DecodeCursor(cursor, query.Fingerprint);
+        var rows = await objectReader.ReadObjectMatchesAsync(query, offset, effectiveLimit, cancellationToken);
 
         return BuildFindObjectsPage(rows, query, effectiveLimit, cursor, offset);
     }
@@ -127,7 +132,7 @@ internal sealed class CatalogService(SqlMetadataService source)
         var items = groupedItems.Take(Math.Min(effectiveLimit, completeGroups)).ToArray();
         var nextOffset = offset + items.Length;
         var hasMore = scanTruncated || items.Length < groupedItems.Length;
-        var nextCursor = hasMore ? source.EncodeCursor(nextOffset, query.Fingerprint) : null;
+        var nextCursor = hasMore ? paging.EncodeCursor(nextOffset, query.Fingerprint) : null;
 
         var hint = scanTruncated && groupedItems.Length == 1
             ? "Column matches exceeded the scan limit. Narrow keyword or use nextRequest.cursor for subsequent objects."
@@ -145,7 +150,7 @@ internal sealed class CatalogService(SqlMetadataService source)
             truncated = hasMore,
             resultInfo = BuildResultInfo(items.Length, effectiveLimit, hasMore, hint, hasMore ? "page" : null),
             nextRequest = hasMore
-                ? new { connection = source.Options.ConnectionName, database = source.CurrentDatabase,
+                ? new { connection = options.ConnectionName, database = options.Database,
                     query.Keyword, query.ObjectTypes, query.ModifiedSince, query.SortBy, limit = effectiveLimit, cursor = nextCursor }
                 : null,
             hint
@@ -160,7 +165,7 @@ internal sealed class CatalogService(SqlMetadataService source)
         CancellationToken cancellationToken)
     {
         var (requestedSchema, requestedName, candidates, scannedObjectCount, scanTruncated) =
-            await source.ReadObjectCandidatesAsync(name, schema, objectTypes, limit, cancellationToken);
+            await objectReader.ReadObjectCandidatesAsync(name, schema, objectTypes, limit, cancellationToken);
         var exact = candidates.FirstOrDefault(candidate =>
             candidate.Name.Equals(requestedName, StringComparison.OrdinalIgnoreCase)
             && candidate.Schema.Equals(requestedSchema, StringComparison.OrdinalIgnoreCase));
@@ -200,10 +205,10 @@ internal sealed class CatalogService(SqlMetadataService source)
             throw new SqlMcpException(ErrorCodes.ColumnNotFound, "column is required.");
         }
 
-        var effectiveLimit = source.Options.Limits.ClampRows(limit);
+        var effectiveLimit = options.Limits.ClampRows(limit);
         var fingerprint = FindColumnFingerprint(column, exact);
-        var offset = source.DecodeCursor(cursor, fingerprint);
-        var rows = await source.ReadColumnMatchesAsync(column, exact, offset, effectiveLimit + 1, cancellationToken);
+        var offset = paging.DecodeCursor(cursor, fingerprint);
+        var rows = await columnReader.ReadColumnMatchesAsync(column, exact, offset, effectiveLimit + 1, cancellationToken);
         var items = rows.Take(effectiveLimit).Select(row => new
         {
             row.Schema,
@@ -221,7 +226,7 @@ internal sealed class CatalogService(SqlMetadataService source)
             row.Description
         }).ToArray();
         var hasMore = rows.Count > effectiveLimit;
-        var nextCursor = hasMore ? source.EncodeCursor(offset + items.Length, fingerprint) : null;
+        var nextCursor = hasMore ? paging.EncodeCursor(offset + items.Length, fingerprint) : null;
         var hint = hasMore
             ? "Use nextRequest.cursor for the next page, or narrow the column search."
             : null;
@@ -237,7 +242,7 @@ internal sealed class CatalogService(SqlMetadataService source)
             truncated = hasMore,
             resultInfo = BuildResultInfo(items.Length, effectiveLimit, hasMore, hint, hasMore ? "page" : null),
             nextRequest = hasMore
-                ? new { connection = source.Options.ConnectionName, database = source.CurrentDatabase,
+                ? new { connection = options.ConnectionName, database = options.Database,
                     column, exact, limit = effectiveLimit, cursor = nextCursor }
                 : null,
             hint
@@ -254,10 +259,10 @@ internal sealed class CatalogService(SqlMetadataService source)
         bool includeTextMatches = true)
     {
         var structureResolution = MapStructureObjectName(name) is not null
-            ? await source.GetStructureObjectAsync(schema, name, cancellationToken)
+            ? await objectReader.GetStructureObjectAsync(schema, name, cancellationToken)
             : null;
         var dbObject = structureResolution?.Object
-            ?? await source.GetObjectAsync(
+            ?? await objectReader.GetObjectAsync(
                 schema,
                 name,
                 ["U", "V", "P", "PC", "FN", "IF", "TF", "FS", "FT", "TR"],
@@ -266,15 +271,15 @@ internal sealed class CatalogService(SqlMetadataService source)
         var id = dbObject.ObjectId;
         return await BuildObjectOverviewAsync(
             dbObject, structureResolution is null ? null : BuildResolutionInfo(structureResolution),
-            () => source.GetStorageSummaryAsync(id, cancellationToken),
+            () => objectReader.GetStorageSummaryAsync(id, cancellationToken),
             async () => new OverviewStructure(
-                includeColumns ? await source.GetColumnsAsync(id, cancellationToken) : null,
-                includeIndexes ? await source.GetIndexesCoreAsync(id, cancellationToken) : null,
-                await source.GetConstraintsCoreAsync(id, cancellationToken),
-                await source.GetForeignKeysCoreAsync(id, cancellationToken),
-                await source.GetTriggersCoreAsync(id, cancellationToken)),
+                includeColumns ? await structureReader.GetColumnsAsync(id, cancellationToken) : null,
+                includeIndexes ? await structureReader.GetIndexesCoreAsync(id, cancellationToken) : null,
+                await structureReader.GetConstraintsCoreAsync(id, cancellationToken),
+                await structureReader.GetForeignKeysCoreAsync(id, cancellationToken),
+                await structureReader.GetTriggersCoreAsync(id, cancellationToken)),
             includeDependencies
-                ? () => source.Dependencies.StartDependencyReads(dbObject, "both", includeTextMatches, cancellationToken)
+                ? () => dependencyService.StartDependencyReads(dbObject, "both", includeTextMatches, cancellationToken)
                 : null,
             cancellationToken);
     }
@@ -372,20 +377,20 @@ internal sealed class CatalogService(SqlMetadataService source)
         }
 
         var effectiveSampleLimit = Math.Clamp(sampleLimit, 0, 20);
-        var resolution = await source.GetStructureObjectAsync(schema, name, cancellationToken);
+        var resolution = await objectReader.GetStructureObjectAsync(schema, name, cancellationToken);
         var dbObject = resolution.Object;
-        var metadata = await source.ReadProfileColumnMetadataAsync(dbObject.ObjectId, column, cancellationToken)
+        var metadata = await columnReader.ReadProfileColumnMetadataAsync(dbObject.ObjectId, column, cancellationToken)
             ?? throw new SqlMcpException(
                 ErrorCodes.ColumnNotFound,
                 $"Column '{dbObject.Schema}.{dbObject.Name}.{column}' was not found.");
 
         var declaredMaxCharacters = NormalizeMaxLengthCharacters(metadata.MaxLength, metadata.DataType);
-        var aggregate = await source.ReadColumnStatisticsAsync(
+        var aggregate = await columnReader.ReadColumnStatisticsAsync(
             dbObject, column, declaredMaxCharacters, normalizedFormat, cancellationToken);
-        var distribution = await source.ReadColumnLengthsAsync(dbObject, column, cancellationToken);
+        var distribution = await columnReader.ReadColumnLengthsAsync(dbObject, column, cancellationToken);
         var samples = effectiveSampleLimit == 0
             ? []
-            : await source.ReadColumnSamplesAsync(dbObject, column, effectiveSampleLimit, cancellationToken);
+            : await columnReader.ReadColumnSamplesAsync(dbObject, column, effectiveSampleLimit, cancellationToken);
 
         return new
         {
@@ -425,11 +430,11 @@ internal sealed class CatalogService(SqlMetadataService source)
         }
 
         var objectTypeCodes = ObjectTypeMapper.MapModuleTypes(objectTypes);
-        var effectiveLimit = source.Options.Limits.ClampRows(limit);
+        var effectiveLimit = options.Limits.ClampRows(limit);
         var fingerprint = ComputeSha256Hex($"search_sql_modules\n{keyword}\n{string.Join(",", objectTypeCodes)}");
-        var offset = source.DecodeCursor(cursor, fingerprint);
+        var offset = paging.DecodeCursor(cursor, fingerprint);
         // Project while reading so a page does not retain all of its module definitions.
-        var rows = await source.ReadModuleMatchesAsync(
+        var rows = await moduleReader.ReadModuleMatchesAsync(
             terms, objectTypeCodes, offset, effectiveLimit + 1,
             module => new
             {
@@ -444,7 +449,7 @@ internal sealed class CatalogService(SqlMetadataService source)
 
         var items = rows.Take(effectiveLimit).ToArray();
         var hasMore = rows.Count > effectiveLimit;
-        var nextCursor = hasMore ? source.EncodeCursor(offset + items.Length, fingerprint) : null;
+        var nextCursor = hasMore ? paging.EncodeCursor(offset + items.Length, fingerprint) : null;
 
         var hint = hasMore
             ? "Use nextRequest.cursor, objectTypes, or get_module_definition keyword slices."
@@ -461,7 +466,7 @@ internal sealed class CatalogService(SqlMetadataService source)
             truncated = hasMore,
             resultInfo = BuildResultInfo(items.Length, effectiveLimit, hasMore, hint, hasMore ? "page" : null),
             nextRequest = hasMore
-                ? new { connection = source.Options.ConnectionName, database = source.CurrentDatabase,
+                ? new { connection = options.ConnectionName, database = options.Database,
                     keyword, objectTypes, limit = effectiveLimit, cursor = nextCursor }
                 : null,
             hint,

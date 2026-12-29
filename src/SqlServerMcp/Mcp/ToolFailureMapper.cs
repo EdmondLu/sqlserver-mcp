@@ -51,7 +51,7 @@ internal static class ToolFailureMapper
         });
     }
 
-    internal static async Task<CallToolResult> FromInvocationAsync(ToolPolicy policy, SqlBackend? target, IResponseContext options,
+    internal static async Task<CallToolResult> FromInvocationAsync(ToolPolicy policy, TargetRuntime? target, IResponseContext options,
         SqlMcpException failure, ILogger logger, string? sql, long elapsedMs, bool? readOnlyOverride)
     {
         var suggestions = await SuggestionsAsync(policy, target, logger, failure, sql);
@@ -64,19 +64,19 @@ internal static class ToolFailureMapper
             failure.ErrorDetails, readOnlyOverride);
     }
 
-    private static async Task<IReadOnlyList<string>> SuggestionsAsync(ToolPolicy policy, SqlBackend? target,
+    private static async Task<IReadOnlyList<string>> SuggestionsAsync(ToolPolicy policy, TargetRuntime? target,
         ILogger logger, SqlMcpException error, string? sql)
     {
         // Reuse only this authorized target for column and object suggestions.
         if (error.Suggestions.Count != 0 || error.SqlErrorNumber is not (207 or 208) ||
-            !policy.HasDatabase || target is null || !target.HasMetadata ||
+            !policy.HasDatabase || target is null || !target.HasServices ||
             !target.Options.Policy.Has(SqlPermission.ViewDefinition))
             return error.Suggestions;
         try
         {
             var line = policy.Name is "run_readonly_query" or "run_readonly_batch"
                 ? error.LineNumber - 1 : error.LineNumber;
-            return await target.Metadata.GetSqlErrorSuggestionsAsync(error.SqlErrorNumber.Value,
+            return await target.Services.Suggestions.GetSqlErrorSuggestionsAsync(error.SqlErrorNumber.Value,
                 error.Message, sql, CancellationToken.None, line);
         }
         catch (Exception lookup)

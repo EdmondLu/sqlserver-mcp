@@ -35,7 +35,7 @@ public sealed class TargetSqlExecutorTests
     {
         var reader = new SqlServerRouterTests.Credentials();
         var registry = Registry(reader);
-        Assert.All(registry.Backends, backend => Assert.False(backend.HasMetadata));
+        Assert.All(registry.Backends, backend => Assert.False(backend.HasServices));
         Assert.Equal(0, reader.Reads);
     }
 

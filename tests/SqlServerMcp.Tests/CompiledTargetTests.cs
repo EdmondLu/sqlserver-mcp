@@ -105,7 +105,7 @@ public sealed class CompiledTargetTests
         Assert.False(target.Options.Policy.AllowsProcedure("other", "New"));
         Assert.Equal("LocalLink", Assert.Single(target.Options.Policy.LinkedReadServers));
         Assert.Equal(["lab"], registry.RefreshCredential("lab"));
-        Assert.False(target.HasMetadata);
+        Assert.False(target.HasServices);
     }
 
     [Fact]
@@ -134,16 +134,16 @@ public sealed class CompiledTargetTests
         var executor = backend.Executor;
         Assert.Same(backend.Options.Policy, backend.Options.ConnectionPolicies["Test"]);
         Assert.Equal(new TargetId("dev", "Test"), executor.Endpoint.Id);
-        Assert.False(backend.HasMetadata);
+        Assert.False(backend.HasServices);
         await Assert.ThrowsAsync<SqlMcpException>(() => executor.DeploymentConnectionStringAsync("History", default));
         Assert.Equal(0, reader.Reads);
         var read = await executor.ReadConnectionStringAsync(default);
         var write = await executor.DeploymentConnectionStringAsync("Test", default);
-        Assert.False(backend.HasMetadata);
-        Assert.Same(executor, backend.Metadata.Executor);
-        Assert.Same(executor.Target, backend.Metadata.Options);
-        Assert.Same(read, await backend.Metadata.Executor.ReadConnectionStringAsync(default));
-        Assert.Same(write, await backend.Metadata.Executor.DeploymentConnectionStringAsync("Test", default));
+        Assert.False(backend.HasServices);
+        Assert.True(backend.Services.Reader.UsesExecutor(executor));
+        Assert.Same(executor.Target, backend.Services.Query.Options);
+        Assert.Same(read, await backend.Executor.ReadConnectionStringAsync(default));
+        Assert.Same(write, await backend.Executor.DeploymentConnectionStringAsync("Test", default));
         Assert.Equal(ApplicationIntent.ReadOnly, new SqlConnectionStringBuilder(read).ApplicationIntent);
         Assert.Equal(ApplicationIntent.ReadWrite, new SqlConnectionStringBuilder(write).ApplicationIntent);
         Assert.Equal(1, reader.Reads);

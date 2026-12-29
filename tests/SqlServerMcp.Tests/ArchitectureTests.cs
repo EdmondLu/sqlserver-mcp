@@ -36,6 +36,7 @@ public sealed class ArchitectureTests
             .Select(file => CSharpSyntaxTree.ParseText(File.ReadAllText(file), parseOptions, file))
             .ToArray();
         Assert.NotEmpty(trees);
+        Assert.Empty(RetiredIdentifiers(trees));
         // Match the console SDK's implicit imports without reading stale obj files from other builds.
         var violations = Violations(trees.Append(CSharpSyntaxTree.ParseText("""
             global using System;
@@ -48,6 +49,57 @@ public sealed class ArchitectureTests
             """)), OutputKind.ConsoleApplication);
 
         Assert.Empty(violations);
+    }
+
+    // Even an unreferenced type or an ambient switch may have no forbidden type edges.
+    private static string[] RetiredIdentifiers(IEnumerable<SyntaxTree> trees) => trees
+        .SelectMany(tree => tree.GetRoot().DescendantTokens())
+        .Where(token => token.IsKind(SyntaxKind.IdentifierToken))
+        .Select(token => token.ValueText)
+        .Where(name => name is "SqlMetadataService" or "SqlServerMcpOptions" or "SqlConnectionFactory"
+            or "LegacyTargetOptions" or "SqlBackend" or "SqlServerRouter" or "SqlServerToolService"
+            or "SqlServerMcpTools" or "V4Tools" or "AllowedDatabases" or "UseDatabase"
+            or "ResolveAllowedDatabase" or "GetEffectiveAllowedDatabases" or "ChangeDatabase" or "ChangeDatabaseAsync")
+        .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+
+    [Fact]
+    public void RetiredEntryPointsCannotReturnEvenIfUnused()
+    {
+        var tree = CSharpSyntaxTree.ParseText("""
+            // AllowedDatabases
+            class @SqlMetadataService
+            {
+                string Label = "SqlConnectionFactory";
+                void UseDatabase() { connection.ChangeDatabase("other"); }
+            }
+            """);
+        Assert.Equal(["ChangeDatabase", "SqlMetadataService", "UseDatabase"], RetiredIdentifiers([tree]));
+    }
+
+    [Fact]
+    public void FeaturesDoNotConstructRuntimeOrReachBackIntoTheHost()
+    {
+        var sample = CSharpSyntaxTree.ParseText("""
+            using Ambient = System.Threading.AsyncLocal<string>;
+            namespace SqlServerMcp.Runtime { record TargetServices; }
+            namespace SqlServerMcp.Mcp { record ToolResponse; }
+            namespace SqlServerMcp.Features.Metadata { record Leak(Runtime.TargetServices Graph, Mcp.ToolResponse Wire); }
+            namespace SqlServerMcp.Management { record Leak(Runtime.TargetServices Graph); }
+            namespace SqlServerMcp.Infrastructure { record JsonResponse(Mcp.ToolResponse Wire); }
+            namespace SqlServerMcp.Sql { record Leak(Runtime.TargetServices Graph, Ambient Database); }
+            namespace SqlServerMcp.DataAccess { record Leak(Runtime.TargetServices Graph); }
+            """);
+
+        var violations = Violations([sample], OutputKind.DynamicallyLinkedLibrary);
+        Assert.Equal([
+            "SqlServerMcp.DataAccess.Leak -> SqlServerMcp.Runtime.TargetServices",
+            "SqlServerMcp.Features.Metadata.Leak -> SqlServerMcp.Mcp.ToolResponse",
+            "SqlServerMcp.Features.Metadata.Leak -> SqlServerMcp.Runtime.TargetServices",
+            "SqlServerMcp.Infrastructure.JsonResponse -> SqlServerMcp.Mcp.ToolResponse",
+            "SqlServerMcp.Management.Leak -> SqlServerMcp.Runtime.TargetServices",
+            "SqlServerMcp.Sql.Leak -> SqlServerMcp.Runtime.TargetServices",
+            "SqlServerMcp.Sql.Leak -> System.Threading.AsyncLocal<T>"
+        ], violations.Order(StringComparer.Ordinal));
     }
 
     [Fact]
@@ -209,6 +261,8 @@ public sealed class ArchitectureTests
             return !From("DataAccess");
         if (FromAssembly("Microsoft.AspNetCore") || FromAssembly("System.Web") || FromAssembly("Serilog"))
             return From("Core") || From("DataAccess") || From("Features.Diagnostics");
+        if (target.StartsWith("System.Threading.AsyncLocal<", StringComparison.Ordinal))
+            return From("Runtime") || From("Core") || From("Sql") || From("Features") || From("DataAccess");
         if (assembly != Product)
             return From("Features.Diagnostics") && !FromAssembly("System") && assembly is not ("mscorlib" or "netstandard");
         if (target == owner) return false;
@@ -229,14 +283,16 @@ public sealed class ArchitectureTests
         // Only the composition root binds the protocol, and only Runtime assembles target services.
         if (owner == "Program" || From("Mcp") || error) return false;
         if (To("Mcp")) return true;
+        if (To("Runtime")) return !From("Runtime");
+        if (From("Features") && (To("Infrastructure") || To("Credentials"))) return true;
         if (To("Management")) return !From("Management");
         // Local administration shares the stateless probe, never the live catalog or query features.
-        if (From("Management")) return To("Runtime") || To("Sql") || To("Extensions") ||
+        if (From("Management")) return To("Sql") || To("Extensions") ||
             (To("Features") && !To("Features.Diagnostics"));
         if (To("Tools")) return !From("Tools");
-        if (From("Configuration")) return !To("Configuration") || target == "SqlServerMcp.Configuration.LowCodeCatalog";
+        if (From("Configuration")) return !To("Configuration");
         if (From("Credentials")) return !To("Credentials") && !credential;
-        if (From("Infrastructure")) return To("Sql") || To("Extensions") || To("Features") || To("Runtime");
+        if (From("Infrastructure")) return To("Sql") || To("Extensions") || To("Features");
         if (From("Sql")) return To("Features") || To("Infrastructure") || To("Extensions");
         return From("Extensions") && (To("Features") || To("Infrastructure") || To("Sql"));
     }

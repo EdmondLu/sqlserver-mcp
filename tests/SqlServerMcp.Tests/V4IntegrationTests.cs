@@ -142,7 +142,7 @@ public sealed partial class V4IntegrationTests : IDisposable
         Assert.Equal("database_unavailable", body.GetProperty("errorDetails").GetProperty("reason").GetString());
         Assert.DoesNotContain("synthetic-private-detail", body.GetRawText());
         Assert.DoesNotContain("VPN", body.GetRawText());
-        Assert.False(_runtime.Current.Lookup("mirror", "Test").HasMetadata);
+        Assert.False(_runtime.Current.Lookup("mirror", "Test").HasServices);
         Assert.Equal(1, _reader.Count);
         Assert.Equal(0, _runtime.Current.CachedCredentialCount);
     }
@@ -181,7 +181,7 @@ public sealed partial class V4IntegrationTests : IDisposable
         Assert.Equal("local", body.GetProperty("userName").GetString());
         Assert.Equal("node", body.GetProperty("serverName").GetString());
         Assert.Equal("guarded-deploy", body.GetProperty("connectionContext").GetProperty("profile").GetString());
-        Assert.False(first.HasMetadata);
+        Assert.False(first.HasServices);
         Assert.Equal(0, _reader.Count);
     }
 
@@ -201,10 +201,10 @@ public sealed partial class V4IntegrationTests : IDisposable
 
         var body = new { value = new string('x', 600_000) };
         var original = prior.Registry.Lookup("dev", "Test");
-        Assert.False(original.HasMetadata);
-        original.Metadata.EnsureQueryResultBudget(body);
+        Assert.False(original.HasServices);
+        original.Services.Query.EnsureQueryResultBudget(body);
         var updated = current.Registry.Lookup("dev", "Test");
-        var error = Assert.Throws<SqlMcpException>(() => updated.Metadata.EnsureQueryResultBudget(body));
+        var error = Assert.Throws<SqlMcpException>(() => updated.Services.Query.EnsureQueryResultBudget(body));
         Assert.Equal(ErrorCodes.ResultTooLarge, error.ErrorCode);
         Assert.Equal(0, _reader.Count);
     }

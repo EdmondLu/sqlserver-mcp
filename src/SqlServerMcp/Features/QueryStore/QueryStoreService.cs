@@ -4,12 +4,13 @@ using System.Globalization;
 using System.Text.RegularExpressions;
 using SqlServerMcp.Core;
 using SqlServerMcp.DataAccess;
+using SqlServerMcp.Features.Queries;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Features.QueryStore;
 
-internal sealed class QueryStoreService(SqlMetadataService source, IReadonlyQueryReader reader)
+internal sealed class QueryStoreService(QueryContext source, IReadonlyQueryReader reader)
 {
     private CompiledTarget Options => source.Options;
 
@@ -46,7 +47,7 @@ internal sealed class QueryStoreService(SqlMetadataService source, IReadonlyQuer
             };
         }
 
-        var database = source.CurrentDatabase;
+        var database = source.Options.Database;
         var rows = await QueryStoreQueryAsync(sql,
             [.. QueryStoreWindowParameters(request, state.ObjectId),
              new("@snippetLen", SqlDbType.Int, request.SnippetLength),

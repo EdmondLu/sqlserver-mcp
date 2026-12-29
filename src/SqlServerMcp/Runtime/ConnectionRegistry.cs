@@ -11,22 +11,22 @@ internal sealed class ConnectionRegistry
 {
     private readonly SharedCredentialCache _sharedReader;
     internal int CachedCredentialCount => _sharedReader.Count;
-    private readonly Dictionary<TargetId, SqlBackend> _targets = new();
+    private readonly Dictionary<TargetId, TargetRuntime> _targets = new();
     public CompiledCatalog Config { get; }
     public string Revision { get; init; } = "";
     public OfflineResponse Offline => Config.Offline;
     public string[] Names => Config.Connections.Keys.Order(StringComparer.Ordinal).ToArray();
-    public IEnumerable<SqlBackend> Backends => _targets.Values;
+    public IEnumerable<TargetRuntime> Backends => _targets.Values;
 
     public ConnectionRegistry(V4Config config, string path, IWindowsCredentialReader credentials, MeasureResponse measureResponse)
     {
         Config = ConfigCompiler.Compile(config, path);
         _sharedReader = new SharedCredentialCache(credentials);
         foreach (var target in Config.Targets)
-            _targets.Add(target.Id, new SqlBackend(target, _sharedReader, measureResponse));
+            _targets.Add(target.Id, new TargetRuntime(target, _sharedReader, measureResponse));
     }
 
-    public SqlBackend Lookup(string name, string database) =>
+    public TargetRuntime Lookup(string name, string database) =>
         _targets.TryGetValue(new TargetId(name, database), out var result)
             ? result : throw V4Config.Invalid("Unknown connection or database. Use list_connections for exact target names.");
 
@@ -89,7 +89,7 @@ internal sealed class ConnectionRegistry
             t.Policy.IndirectWriteRisk
         }).ToArray();
 
-    public void InvalidateMetadata(SqlBackend changed)
+    public void InvalidateMetadata(TargetRuntime changed)
     {
         foreach (var peer in Backends)
             if (peer.Options.Server.Equals(changed.Options.Server, StringComparison.OrdinalIgnoreCase)
@@ -121,10 +121,10 @@ internal sealed class ConnectionRegistry
         finally { _sharedReader.Clear(); }
     }
 
-    public (SqlBackend? Target, SqlBackend? Other) Authorize(string tool, IDictionary<string, JsonElement>? args) =>
+    public (TargetRuntime? Target, TargetRuntime? Other) Authorize(string tool, IDictionary<string, JsonElement>? args) =>
         Authorize(ToolPolicy.For(tool), args);
 
-    internal (SqlBackend? Target, SqlBackend? Other) Authorize(ToolPolicy operation, IDictionary<string, JsonElement>? args)
+    internal (TargetRuntime? Target, TargetRuntime? Other) Authorize(ToolPolicy operation, IDictionary<string, JsonElement>? args)
     {
         string Required(string field) => args != null && args.TryGetValue(field, out var value) &&
             value.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(value.GetString())

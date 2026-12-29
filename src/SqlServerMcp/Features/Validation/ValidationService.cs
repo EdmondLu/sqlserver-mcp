@@ -4,7 +4,6 @@ using System.Text.Json;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Core.Validation;
-using SqlServerMcp.Features.LowCode;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 using static SqlServerMcp.Features.Validation.DeploymentAssessment;
@@ -13,17 +12,8 @@ using static SqlServerMcp.Features.Validation.TsqlValidation;
 
 namespace SqlServerMcp.Features.Validation;
 
-internal static class ValidationExtensions
-{
-    // Reuse the request's bound metadata source without making Sql depend on Features.
-    extension(SqlMetadataService source)
-    {
-        internal ValidationService Validation => new(source, source.LowCode, source.GetValidationTargetAsync, source.GetModuleDefinitionCoreAsync);
-    }
-}
-
 internal sealed class ValidationService(
-    SqlMetadataService source,
+    ValidationReader source, ILocalComparisonSource localComparison,
     IConfigPatchVerifier patches,
     Func<TsqlModuleTarget, CancellationToken, Task<ValidationTarget>> loadTarget,
     Func<string, string, CancellationToken, Task<ModuleDefinitionInfo>> readModule)
@@ -678,7 +668,7 @@ internal sealed class ValidationService(
                 (tableDatabase, tableSchema, tableName) = source.ResolveComparisonTarget(
                     table.Schema,
                     table.Name);
-                result = await LocalCompareService.CompareTableAsync(source.LocalComparison,
+                result = await LocalCompareService.CompareTableAsync(localComparison,
                     tableSchema,
                     tableName,
                     table.FilePath,

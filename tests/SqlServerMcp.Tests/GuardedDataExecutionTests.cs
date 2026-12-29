@@ -129,14 +129,14 @@ public sealed class GuardedDataExecutionTests
     {
         var options = TestTarget.Create("Sample", profile: Profile, limits: new() { MaxResultMb = 1 },
             format: ResponseOptions.Dual);
-        var service = new SqlBackend(options, new OfflineReader(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
+        var service = new TargetRuntime(options, new OfflineReader(), ToolResponse.GetSuccessPayloadLengthBytes).Services;
         var result = new { value = new string('"', 240_000) };
         Assert.True(JsonSerializer.SerializeToUtf8Bytes(result, JsonResponse.Options).Length < 1024 * 1024);
         var transaction = new RecordingTransaction();
         var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
             GuardedDataTransaction.RunAsync(transaction, false, () =>
             {
-                service.EnsureQueryResultBudget(result);
+                service.Query.EnsureQueryResultBudget(result);
                 return Task.FromResult<object>(result);
             }, default));
         Assert.Equal(ErrorCodes.ResultTooLarge, error.ErrorCode);
@@ -346,7 +346,7 @@ public sealed class GuardedDataExecutionTests
         var transaction = new RecordingTransaction();
         var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
             GuardedDataTransaction.RunAsync(transaction, false,
-                async () => await Service(Profile).ReadProcedureResultsAsync(reader, default), default));
+                async () => await Service(Profile).Procedures.ReadProcedureResultsAsync(reader, default), default));
         Assert.Equal(ErrorCodes.ResultTooLarge, error.ErrorCode);
         Assert.Equal(["rollback"], transaction.Events);
     }
@@ -359,7 +359,7 @@ public sealed class GuardedDataExecutionTests
         table.Rows.Add(1);
         table.Rows.Add(2);
         using var reader = new DataTableReader([table, table, table]);
-        var sets = JsonSerializer.SerializeToElement(await Service(Profile).ReadProcedureResultsAsync(reader, default));
+        var sets = JsonSerializer.SerializeToElement(await Service(Profile).Procedures.ReadProcedureResultsAsync(reader, default));
         Assert.Equal(3, sets.GetArrayLength());
         Assert.Equal(2, sets[0].GetProperty("rowCount").GetInt32());
         Assert.False(sets[0].GetProperty("truncated").GetBoolean());
@@ -369,10 +369,10 @@ public sealed class GuardedDataExecutionTests
         Assert.True(sets[2].GetProperty("truncated").GetBoolean());
     }
 
-    private static SqlMetadataService Service(PermissionProfile profile)
+    private static TargetServices Service(PermissionProfile profile)
     {
         var options = TestTarget.Create("Sample", profile: profile, limits: new() { MaxRows = 3 });
-        return new SqlBackend(options, new OfflineReader(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
+        return new TargetRuntime(options, new OfflineReader(), ToolResponse.GetSuccessPayloadLengthBytes).Services;
     }
 
     private sealed class OfflineStop : Exception;

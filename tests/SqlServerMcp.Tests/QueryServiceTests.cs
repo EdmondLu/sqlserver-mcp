@@ -4,7 +4,6 @@ using System.Text;
 using System.Text.Json;
 using SqlServerMcp.Core;
 using SqlServerMcp.DataAccess;
-using SqlServerMcp.Features;
 using SqlServerMcp.Features.Queries;
 using SqlServerMcp.Features.QueryStore;
 using SqlServerMcp.Infrastructure;
@@ -16,16 +15,18 @@ namespace SqlServerMcp.Tests;
 
 public sealed class QueryServiceTests
 {
-    private static SqlMetadataService Target(string connection = "dev")
+    private static QueryContext Target(string connection = "dev") => Services(connection).Query;
+
+    private static TargetServices Services(string connection = "dev")
     {
         var options = TestTarget.Create(connection: connection, limits: new() { MaxRows = 5, MaxTextLength = 100, MaxResultMb = 1, LockTimeoutMs = 1234, CommandTimeoutSeconds = 23 });
-        return new SqlBackend(options, new RejectCredentials(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
+        return new TargetRuntime(options, new RejectCredentials(), ToolResponse.GetSuccessPayloadLengthBytes).Services;
     }
 
     [Fact]
     public async Task AllBoundReadersHonorCancellationBeforeCredentialAccess()
     {
-        var source = Target();
+        var source = Services();
         var token = new CancellationToken(true);
         Func<Task<object>>[] calls =
         [
@@ -177,7 +178,7 @@ public sealed class QueryServiceTests
         Assert.Equal(QueryReadMode.Lob, request.Mode);
         Assert.Equal(23, request.TimeoutSeconds);
         Assert.Equal("SET LOCK_TIMEOUT 1234;\n" + sql, request.Sql);
-        var fingerprint = LobValueCodec.ComputeSha256Hex(Encoding.UTF8.GetBytes($"read_lob\n{source.CursorDatabase}\n{sql}\nnull"));
+        var fingerprint = LobValueCodec.ComputeSha256Hex(Encoding.UTF8.GetBytes($"read_lob\n{source.Paging.CursorDatabase}\n{sql}\nnull"));
         var cursor = LobValueCodec.EncodeCursor(new(1, fingerprint, "prior", "raw-bytes", "binary", 2, 2));
         var stale = await Assert.ThrowsAsync<SqlMcpException>(() => Read(cursor));
         Assert.Equal(ErrorCodes.LobCursorExpired, stale.ErrorCode);

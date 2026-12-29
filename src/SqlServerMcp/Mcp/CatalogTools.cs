@@ -1,9 +1,8 @@
 using System.ComponentModel;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
-using SqlServerMcp.Core;
 using SqlServerMcp.Configuration;
-using SqlServerMcp.Features;
+using SqlServerMcp.Core;
 using SqlServerMcp.Features.Batch;
 
 namespace SqlServerMcp.Mcp;
@@ -34,7 +33,7 @@ internal static class CatalogTools
         if ((column is not null ? 1 : 0) + (resolve is not null ? 1 : 0) +
             (keyword is not null || modifiedSince is not null ? 1 : 0) != 1)
             throw V4Config.Invalid("Choose one of keyword/modifiedSince, column, or resolve.");
-        var catalog = call.Target.Metadata.Catalog;
+        var catalog = call.Target.Services.Catalog;
         if (column is not null)
             return call.RunAsync(() => catalog.FindColumnAsync(column, exact, limit, cursor, cancellationToken),
                 auditName: "find_column");
@@ -62,7 +61,7 @@ internal static class CatalogTools
         [Description("Include trigger metadata and events. Defaults to true only in full mode.")] bool? includeTriggers = null)
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("describe_table"));
-        return call.RunObjectAsync(schema, name, (s, n) => call.Target.Metadata.Tables.DescribeTableAsync(
+        return call.RunObjectAsync(schema, name, (s, n) => call.Target.Services.Tables.DescribeTableAsync(
             s, n, mode, columns, includeIndexes, includeConstraints, includeForeignKeys, includeDefaults,
             includeDescriptions, cancellationToken, columnPattern, includeTriggers));
     }
@@ -78,7 +77,7 @@ internal static class CatalogTools
         CancellationToken cancellationToken = default)
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("get_object_overview"));
-        return call.RunObjectAsync(schema, name, (s, n) => call.Target.Metadata.Catalog.GetObjectOverviewAsync(
+        return call.RunObjectAsync(schema, name, (s, n) => call.Target.Services.Catalog.GetObjectOverviewAsync(
             s, n, includeColumns, includeIndexes, includeDependencies, cancellationToken));
     }
 
@@ -93,7 +92,7 @@ internal static class CatalogTools
         CancellationToken cancellationToken = default)
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("profile_column"));
-        return call.RunObjectAsync(schema, name, (s, n) => call.Target.Metadata.Catalog.ProfileColumnAsync(
+        return call.RunObjectAsync(schema, name, (s, n) => call.Target.Services.Catalog.ProfileColumnAsync(
             s, n, column, expectedFormat, sampleLimit, cancellationToken));
     }
 
@@ -107,7 +106,7 @@ internal static class CatalogTools
         CancellationToken cancellationToken = default)
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("search_sql_modules"));
-        return call.RunAsync(() => call.Target.Metadata.Catalog.SearchSqlModulesAsync(keyword, objectTypes,
+        return call.RunAsync(() => call.Target.Services.Catalog.SearchSqlModulesAsync(keyword, objectTypes,
             limit, cursor, cancellationToken));
     }
 
@@ -121,7 +120,7 @@ internal static class CatalogTools
         CancellationToken cancellationToken = default)
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("get_module_definition"));
-        return call.RunObjectAsync(schema, name, (s, n) => call.Target.Metadata.Modules.GetModuleDefinitionAsync(
+        return call.RunObjectAsync(schema, name, (s, n) => call.Target.Services.Modules.GetModuleDefinitionAsync(
             s, n, keyword, keywords, startLine, endLine, contextLines, beforeLines, afterLines, maxMatches, occurrence,
             collapseOverlaps, includeLineNumbers, cancellationToken, outline, analyzeTempTables),
             analyzeTempTables ? "analyze_module_temp_tables" : null);
@@ -138,7 +137,7 @@ internal static class CatalogTools
         if (mode == "incoming") mode = "callers";
         if (mode is not ("outgoing" or "both" or "callers" or "callees"))
             throw V4Config.Invalid("direction must be incoming, outgoing, both, callers or callees.");
-        var dependencies = call.Target.Metadata.Dependencies;
+        var dependencies = call.Target.Services.Dependencies;
         if (maxDepth is not null)
             return call.RunObjectAsync(schema, name, (s, n) => dependencies.GetDependencyGraphAsync(
                 s, n, mode == "outgoing" ? "callees" : mode, maxDepth.Value, limit, cancellationToken), "get_dependency_graph");
@@ -167,7 +166,7 @@ internal static class CatalogTools
         var call = ToolInvocation.Get(context, ToolPolicy.For("find_usage"));
         return call.RunAsync(() =>
         {
-            var source = call.Target.Metadata.Dependencies;
+            var source = call.Target.Services.Dependencies;
             if (matchMode?.Trim().ToLowerInvariant() is "regex" or "contains" or "exact_text")
                 return source.FindUsageAsync(name, schema, objectTypes, matchMode, limit, cursor, cancellationToken);
             var options = call.Target.Options;
@@ -187,6 +186,6 @@ internal static class CatalogTools
         CancellationToken cancellationToken = default)
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("batch_metadata"));
-        return call.RunAsync(() => call.Target.Metadata.Batch.BatchMetadataAsync(requests, cancellationToken));
+        return call.RunAsync(() => call.Target.Services.Batch.BatchMetadataAsync(requests, cancellationToken));
     }
 }

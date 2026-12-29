@@ -1,6 +1,5 @@
 using System.Text.Json;
 using SqlServerMcp.Core;
-using SqlServerMcp.Features;
 using SqlServerMcp.Features.Catalog;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
@@ -51,8 +50,8 @@ public sealed class DependencyServiceTests
     public void UsagePagesRankDistinctSitesAndKeepTheCursorBoundToTheTarget()
     {
         var registry = SqlServerRouterTests.Router();
-        var source = registry.Lookup("dev", "Test").Metadata;
-        var other = registry.Lookup("mirror", "Test").Metadata;
+        var source = registry.Lookup("dev", "Test").Services;
+        var other = registry.Lookup("mirror", "Test").Services;
         var module = new UsageMatch("module", "dbo", "P", "procedure", "SQL_STORED_PROCEDURE",
             "exact_identifier", "X", 1, 4, "SELECT X", 0.7, null);
         UsageMatch[] hits =
@@ -79,8 +78,8 @@ public sealed class DependencyServiceTests
         Assert.Equal("Test", next.GetProperty("database").GetString());
         Assert.Equal(JsonValueKind.Null, next.GetProperty("matchMode").ValueKind);
         var cursor = next.GetProperty("cursor").GetString();
-        Assert.Equal(3, source.DecodeCursor(cursor, "query"));
-        Assert.Throws<SqlMcpException>(() => other.DecodeCursor(cursor, "query"));
+        Assert.Equal(3, source.Query.Paging.DecodeCursor(cursor, "query"));
+        Assert.Throws<SqlMcpException>(() => other.Query.Paging.DecodeCursor(cursor, "query"));
 
         var last = Page(3, cursor);
         Assert.False(last.GetProperty("hasMore").GetBoolean());

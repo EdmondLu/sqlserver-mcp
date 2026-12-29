@@ -2,7 +2,6 @@ using System.ComponentModel;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 using SqlServerMcp.Core;
-using SqlServerMcp.Features.LowCode;
 
 namespace SqlServerMcp.Mcp;
 
@@ -28,7 +27,7 @@ internal static class LowCodeTools
         CancellationToken cancellationToken = default)
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("search_config_text"));
-        return call.RunAsync(() => call.Target.Metadata.LowCode.SearchConfigTextAsync(
+        return call.RunAsync(() => call.Target.Services.LowCode.SearchConfigTextAsync(
             keyword, profile, limit, includeTargets, usableOnly, cursor, cancellationToken));
     }
 
@@ -41,7 +40,7 @@ internal static class LowCodeTools
         CancellationToken cancellationToken = default)
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("verify_config_patch_file"));
-        return call.RunAsync(() => call.Target.Metadata.LowCode.VerifyConfigPatchFileAsync(
+        return call.RunAsync(() => call.Target.Services.LowCode.VerifyConfigPatchFileAsync(
             filePath, profile, includeValues, cancellationToken));
     }
 
@@ -59,7 +58,7 @@ internal static class LowCodeTools
         string? detailLevel = null)
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("inspect_lowcode_page"));
-        return call.RunAsync(() => call.Target.Metadata.LowCode.InspectLowcodePageAsync(
+        return call.RunAsync(() => call.Target.Services.LowCode.InspectLowcodePageAsync(
             pageRef, framework, cancellationToken, fields, detailLevel));
     }
 
@@ -70,7 +69,7 @@ internal static class LowCodeTools
         int limit = 20, CancellationToken cancellationToken = default)
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("trace_lowcode_references"));
-        return call.RunAsync(() => call.Target.Metadata.LowCode.TraceLowcodeReferencesAsync(
+        return call.RunAsync(() => call.Target.Services.LowCode.TraceLowcodeReferencesAsync(
             keyword, framework, limit, cancellationToken));
     }
 }

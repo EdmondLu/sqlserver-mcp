@@ -1,4 +1,4 @@
-using SqlServerMcp.Runtime;
+using SqlServerMcp.Core;
 
 namespace SqlServerMcp.Sql;
 

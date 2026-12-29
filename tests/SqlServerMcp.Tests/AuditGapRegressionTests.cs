@@ -3,7 +3,7 @@ using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Core.Validation;
 using SqlServerMcp.Features.Diagnostics;
-using SqlServerMcp.Features.Validation;
+using SqlServerMcp.Features.Metadata;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
 using SqlServerMcp.Runtime;
@@ -244,15 +244,15 @@ public sealed class AuditGapRegressionTests
         Assert.True(contentJsonBytes > 1024L * 1024L, $"Expected content_json > 1MB, got {contentJsonBytes}");
         Assert.True(dualBytes > contentJsonBytes, $"Expected dual ({dualBytes}) > content_json ({contentJsonBytes})");
 
-        var structuredService = new SqlBackend(structuredOptions, new V4ToolTestHost.MissingCredentialReader(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
-        structuredService.EnsureQueryResultBudget(heavyEscapePayload);
+        var structuredService = new TargetRuntime(structuredOptions, new V4ToolTestHost.MissingCredentialReader(), ToolResponse.GetSuccessPayloadLengthBytes).Services;
+        structuredService.Query.EnsureQueryResultBudget(heavyEscapePayload);
 
-        var contentJsonService = new SqlBackend(contentJsonOptions, new V4ToolTestHost.MissingCredentialReader(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
-        var contentEx = Assert.Throws<SqlMcpException>(() => contentJsonService.EnsureQueryResultBudget(heavyEscapePayload));
+        var contentJsonService = new TargetRuntime(contentJsonOptions, new V4ToolTestHost.MissingCredentialReader(), ToolResponse.GetSuccessPayloadLengthBytes).Services;
+        var contentEx = Assert.Throws<SqlMcpException>(() => contentJsonService.Query.EnsureQueryResultBudget(heavyEscapePayload));
         Assert.Equal(ErrorCodes.ResultTooLarge, contentEx.ErrorCode);
 
-        var dualService = new SqlBackend(dualOptions, new V4ToolTestHost.MissingCredentialReader(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
-        var dualEx = Assert.Throws<SqlMcpException>(() => dualService.EnsureQueryResultBudget(heavyEscapePayload));
+        var dualService = new TargetRuntime(dualOptions, new V4ToolTestHost.MissingCredentialReader(), ToolResponse.GetSuccessPayloadLengthBytes).Services;
+        var dualEx = Assert.Throws<SqlMcpException>(() => dualService.Query.EnsureQueryResultBudget(heavyEscapePayload));
         Assert.Equal(ErrorCodes.ResultTooLarge, dualEx.ErrorCode);
     }
 
@@ -640,7 +640,7 @@ public sealed class AuditGapRegressionTests
     [Fact]
     public void Sql207_ScopedSuggestions_FilterQueryByReferencedTables_AndNeverMixUnrelatedTables()
     {
-        var (scopedSql, parameters) = SqlMetadataService.BuildReferencedObjectColumnsQuery(
+        var (scopedSql, parameters) = SqlErrorSuggestions.BuildReferencedObjectColumnsQuery(
             [
                 ("dbo", "AppForm"),
                 (null, "Orders")
@@ -968,7 +968,7 @@ public sealed class AuditGapRegressionTests
         using var host = new V4ToolTestHost();
         var missingFile = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.sql");
         // VerifyDeploymentSet preflights all targets. Its comparison service still isolates item errors.
-        var metadata = host.Runtime.Current.Lookup("lab", "MainDb").Metadata;
+        var metadata = host.Runtime.Current.Lookup("lab", "MainDb").Services;
         var result = await metadata.Validation.CompareModulesToFilesAsync(
             [new("sales.P_Missing", missingFile), new("sales.P_Conflict", missingFile, "hr")],
             diffMode: null, onlyMismatches: false, includeDiff: null, maxTotalTokens: null, fields: null, cancellationToken: default);

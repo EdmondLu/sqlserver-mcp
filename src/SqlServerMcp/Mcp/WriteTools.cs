@@ -4,7 +4,6 @@ using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
-using SqlServerMcp.Features.Writes;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Mcp;
@@ -28,7 +27,7 @@ internal static class WriteTools
         CancellationToken cancellationToken = default)
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("deploy_tsql_script"));
-        return call.RunAsync(() => call.Target.Metadata.Deployment.DeployTsqlScriptAsync(
+        return call.RunAsync(() => call.Target.Services.Deployment.DeployTsqlScriptAsync(
             call.Target.Options.Database, filePath, script, dryRun, cancellationToken),
             sql: script, deploymentPreview: dryRun);
     }
@@ -48,7 +47,7 @@ internal static class WriteTools
                     throw V4Config.Invalid("sqlFile must be a .sql file.");
                 sql = (await SqlFileTextDecoder.ReadSqlFileAsync(sqlFile, cancellationToken)).Text;
             }
-            return await call.Target.Metadata.GuardedData.ExecuteDmlAsync(sql!, dryRun, cancellationToken);
+            return await call.Target.Services.GuardedData.ExecuteDmlAsync(sql!, dryRun, cancellationToken);
         });
     }
 
@@ -57,7 +56,7 @@ internal static class WriteTools
         JsonElement? parameters = null, bool rollbackOnly = true, CancellationToken cancellationToken = default)
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("execute_procedure"));
-        return call.RunAsync(() => call.Target.Metadata.GuardedData.ExecuteProcedureAsync(
+        return call.RunAsync(() => call.Target.Services.GuardedData.ExecuteProcedureAsync(
             procedure, parameters, rollbackOnly, cancellationToken), procedure: procedure);
     }
 }

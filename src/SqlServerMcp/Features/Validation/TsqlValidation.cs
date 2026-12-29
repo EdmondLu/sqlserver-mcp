@@ -55,7 +55,7 @@ internal static class TsqlValidation
     }
 
     internal static async Task<TsqlReferenceValidation> ValidateTsqlReferencesAsync(
-        SqlMetadataService source,
+        ValidationReader source,
         TsqlScriptAnalysis analysis,
         List<TsqlValidationDiagnostic> diagnostics,
         IReadOnlySet<string>? plannedModules,
@@ -189,7 +189,7 @@ internal static class TsqlValidation
     }
 
     private static async Task<TsqlTypeValidation[]> ValidateUserTypesAsync(
-        SqlMetadataService source,
+        ValidationReader source,
         IReadOnlyList<TsqlUserTypeReference> userTypes,
         List<TsqlValidationDiagnostic> diagnostics,
         CancellationToken cancellationToken)

@@ -12,13 +12,13 @@ public sealed class LocalCompareServiceTests : IDisposable
 {
     private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("local-compare-");
     private readonly OfflineReader _reader = new();
-    private readonly SqlMetadataService _source;
+    private readonly TargetServices _source;
     private readonly string _path;
 
     public LocalCompareServiceTests()
     {
         var options = TestTarget.Create();
-        _source = new SqlBackend(options, _reader, ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
+        _source = new TargetRuntime(options, _reader, ToolResponse.GetSuccessPayloadLengthBytes).Services;
         _path = Path.Combine(_directory.CreateSubdirectory("嵌套目录").FullName, "指定文件.sql");
     }
 

@@ -1,6 +1,5 @@
 using System.Text.Json;
 using SqlServerMcp.Configuration;
-using SqlServerMcp.Features.Writes;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
 using SqlServerMcp.Runtime;
@@ -10,8 +9,8 @@ namespace SqlServerMcp.Tests;
 
 public sealed class GuardedDataPreflightTests
 {
-    private static SqlMetadataService Service(PermissionProfile profile) =>
-        new SqlBackend(TestTarget.Create(profile: profile), new NoCredentials(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
+    private static TargetServices Service(PermissionProfile profile) =>
+        new TargetRuntime(TestTarget.Create(profile: profile), new NoCredentials(), ToolResponse.GetSuccessPayloadLengthBytes).Services;
 
     private sealed class NoCredentials : IWindowsCredentialReader
     {

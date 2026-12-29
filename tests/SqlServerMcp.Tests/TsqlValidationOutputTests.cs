@@ -1,6 +1,5 @@
 using System.Text.Json;
 using SqlServerMcp.Core;
-using SqlServerMcp.Features.LowCode;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
@@ -86,8 +85,8 @@ public sealed class TsqlValidationOutputTests
         Func<TsqlModuleTarget, CancellationToken, Task<ValidationTarget>> loadTarget)
     {
         var options = TestTarget.Create();
-        var source = new SqlBackend(options, new RejectCredentials(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
-        return new ValidationService(source, source.LowCode, loadTarget, source.GetModuleDefinitionCoreAsync);
+        var source = new TargetRuntime(options, new RejectCredentials(), ToolResponse.GetSuccessPayloadLengthBytes).Services;
+        return new ValidationService(source.ValidationReader, source.LocalComparison, source.LowCode, loadTarget, source.LocalComparison.ReadModuleAsync);
     }
 
     private sealed class RejectCredentials : IWindowsCredentialReader

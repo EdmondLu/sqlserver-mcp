@@ -4,8 +4,8 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 using SqlServerMcp.Core;
-using SqlServerMcp.Features;
 using SqlServerMcp.Features.Catalog;
+using SqlServerMcp.Features.Metadata;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
 using SqlServerMcp.Runtime;
@@ -231,7 +231,7 @@ public sealed class CompactDescribeAndOutlineTests
         string? keyword, string since, string? sort, string expected, SqlDbType dateType)
     {
         var filter = CatalogService.BuildFindObjectsFilter(keyword, ["trigger"], since, sort);
-        var query = SqlMetadataService.BuildFindObjectsQuery(filter);
+        var query = ObjectCatalogReader.BuildFindObjectsQuery(filter);
         Assert.Equal(expected, filter.SortBy);
         Assert.Equal(dateType, query.Parameters.Single(p => p.Name == "@modifiedSince").Type);
         Assert.Equal("TR", query.Parameters.Single(p => p.Name == "@type0").Value);
@@ -272,7 +272,7 @@ public sealed class CompactDescribeAndOutlineTests
     public async Task FindObjects_PagesByObjectAndRejectsCursorWithChangedFilters()
     {
         var options = TestTarget.Create();
-        var service = new SqlBackend(options, new MissingCredentialReader(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
+        var service = new TargetRuntime(options, new MissingCredentialReader(), ToolResponse.GetSuccessPayloadLengthBytes).Services;
         var query = CatalogService.BuildFindObjectsFilter("order", ["trigger", "table"], "2026-12-21", "name");
         var trigger = new ObjectMatchRow(1, "dbo", "OrderAudit", "TR", "SQL_TRIGGER",
             null, "Orders", new DateTime(2026, 1, 1), new DateTime(2026, 12, 21), null,
@@ -316,7 +316,7 @@ public sealed class CompactDescribeAndOutlineTests
     public void FindObjects_CursorFingerprintBindsEveryFilterAndEffectiveSort()
     {
         var filter = CatalogService.BuildFindObjectsFilter("item's", ["table"], "2026-12-21", null);
-        var query = SqlMetadataService.BuildFindObjectsQuery(filter);
+        var query = ObjectCatalogReader.BuildFindObjectsQuery(filter);
         Assert.DoesNotContain("item's", query.Sql);
         Assert.Equal("%item's%", query.Parameters.Single(p => p.Name == "@term0").Value);
         Assert.Equal(filter.Fingerprint, CatalogService.BuildFindObjectsFilter("item's", ["TABLE"], "2026-12-21", "relevance").Fingerprint);

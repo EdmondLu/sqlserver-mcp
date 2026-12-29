@@ -1,5 +1,7 @@
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using SqlServerMcp.Core;
+using SqlServerMcp.Features.Metadata;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 using static SqlServerMcp.Core.SearchPaging;
@@ -9,7 +11,9 @@ using static SqlServerMcp.Sql.UsageSearch;
 
 namespace SqlServerMcp.Features.Catalog;
 
-internal sealed class DependencyService(SqlMetadataService source)
+internal sealed class DependencyService(
+    CompiledTarget options, SearchPaging paging, ObjectCatalogReader objectReader,
+    DependencyReader dependencyReader, IModuleReader moduleReader)
 {
     internal async Task<object> GetDependenciesAsync(
         string schema,
@@ -18,7 +22,7 @@ internal sealed class DependencyService(SqlMetadataService source)
         CancellationToken cancellationToken,
         bool includeTextMatches = true)
     {
-        var dbObject = await source.GetObjectAsync(
+        var dbObject = await objectReader.GetObjectAsync(
             schema,
             name,
             ["U", "V", "P", "PC", "FN", "IF", "TF", "FS", "FT", "TR"],
@@ -44,9 +48,9 @@ internal sealed class DependencyService(SqlMetadataService source)
     {
         // Defer the potentially expensive text search for catalog-only calls.
         var outgoing = normalizedDirection is "outgoing" or "both"
-            ? source.GetOutgoingDependenciesAsync(dbObject.ObjectId, cancellationToken) : null;
+            ? dependencyReader.GetOutgoingDependenciesAsync(dbObject.ObjectId, cancellationToken) : null;
         var incoming = normalizedDirection is "incoming" or "both"
-            ? source.GetIncomingDependenciesAsync(dbObject.ObjectId, cancellationToken) : null;
+            ? dependencyReader.GetIncomingDependenciesAsync(dbObject.ObjectId, cancellationToken) : null;
         var matches = incoming != null && includeTextMatches
             ? GetIncomingTextMatchesAsync(dbObject.Name, dbObject.ObjectId, 30, cancellationToken) : null;
         return new(outgoing, incoming, matches);
@@ -91,14 +95,14 @@ internal sealed class DependencyService(SqlMetadataService source)
         int? limit,
         CancellationToken cancellationToken)
     {
-        var target = await source.GetObjectAsync(
+        var target = await objectReader.GetObjectAsync(
             schema,
             name,
             ["U", "V", "P", "PC", "FN", "IF", "TF", "FS", "FT", "TR"],
             cancellationToken);
-        var effectiveLimit = source.Options.Limits.ClampRows(limit);
+        var effectiveLimit = options.Limits.ClampRows(limit);
         var allowedTypes = ObjectTypeMapper.MapModuleTypes(objectTypes).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var dependencyTask = source.LoadDependencyEdgesForObjectAsync(target.ObjectId, incoming: true, cancellationToken);
+        var dependencyTask = dependencyReader.LoadDependencyEdgesForObjectAsync(target.ObjectId, incoming: true, cancellationToken);
         var staticMatchesTask = FindUsageModuleMatchesAsync(
             target.Name,
             target.Schema,
@@ -165,14 +169,14 @@ internal sealed class DependencyService(SqlMetadataService source)
         int? limit,
         CancellationToken cancellationToken)
     {
-        var caller = await source.GetObjectAsync(
+        var caller = await objectReader.GetObjectAsync(
             schema,
             name,
             ["V", "P", "PC", "FN", "IF", "TF", "FS", "FT", "TR"],
             cancellationToken);
-        var effectiveLimit = source.Options.Limits.ClampRows(limit);
-        var dependencyTask = source.LoadDependencyEdgesForObjectAsync(caller.ObjectId, incoming: false, cancellationToken);
-        var moduleTask = source.GetModuleDefinitionCoreAsync(caller.Schema, caller.Name, cancellationToken);
+        var effectiveLimit = options.Limits.ClampRows(limit);
+        var dependencyTask = dependencyReader.LoadDependencyEdgesForObjectAsync(caller.ObjectId, incoming: false, cancellationToken);
+        var moduleTask = moduleReader.ReadModuleAsync(caller.Schema, caller.Name, cancellationToken);
         await Task.WhenAll(dependencyTask, moduleTask);
         var dependencyEdges = dependencyTask.Result;
         var confirmed = dependencyEdges
@@ -232,13 +236,13 @@ internal sealed class DependencyService(SqlMetadataService source)
         }
 
         var effectiveDepth = Math.Clamp(maxDepth, 1, 8);
-        var effectiveLimit = source.Options.Limits.ClampRows(limit);
-        var root = await source.GetObjectAsync(
+        var effectiveLimit = options.Limits.ClampRows(limit);
+        var root = await objectReader.GetObjectAsync(
             schema,
             name,
             ["U", "V", "P", "PC", "FN", "IF", "TF", "FS", "FT", "TR"],
             cancellationToken);
-        var allEdges = await source.LoadDependencyEdgesAsync(cancellationToken);
+        var allEdges = await dependencyReader.LoadDependencyEdgesAsync(cancellationToken);
         return DependencyGraph.Build(root, allEdges, normalizedDirection, effectiveDepth, effectiveLimit);
     }
 
@@ -257,17 +261,17 @@ internal sealed class DependencyService(SqlMetadataService source)
         }
 
         var effectiveMatchMode = NormalizeUsageMatchMode(matchMode);
-        var effectiveLimit = source.Options.Limits.ClampRows(limit);
+        var effectiveLimit = options.Limits.ClampRows(limit);
         var fingerprint = ComputeSha256Hex(string.Join(
             "\n",
             name.Trim(),
             schema?.Trim() ?? string.Empty,
             effectiveMatchMode,
             string.Join(",", ObjectTypeMapper.MapModuleTypes(objectTypes))));
-        var offset = source.DecodeCursor(cursor, fingerprint);
+        var offset = paging.DecodeCursor(cursor, fingerprint);
 
         var dependencyTask = FindUsageDependencyMatchesAsync(name.Trim(), schema, objectTypes, cancellationToken);
-        var columnTask = source.FindUsageColumnMatchesAsync(name.Trim(), schema, cancellationToken);
+        var columnTask = dependencyReader.FindUsageColumnMatchesAsync(name.Trim(), schema, cancellationToken);
         var moduleTask = FindUsageModuleMatchesAsync(
             name.Trim(),
             schema,
@@ -319,7 +323,7 @@ internal sealed class DependencyService(SqlMetadataService source)
         var page = allMatches.Skip(offset).Take(effectiveLimit).ToArray();
         var nextOffset = offset + page.Length;
         var hasMore = nextOffset < allMatches.Length;
-        var nextCursor = hasMore ? source.EncodeCursor(nextOffset, fingerprint) : null;
+        var nextCursor = hasMore ? paging.EncodeCursor(nextOffset, fingerprint) : null;
         var columnMatches = page.Where(match => match.SourceKind == "column").ToArray();
         var moduleMatches = page.Where(match => match.SourceKind is "module" or "dependency").ToArray();
         var sections = new
@@ -366,8 +370,8 @@ internal sealed class DependencyService(SqlMetadataService source)
             nextRequest = hasMore
                 ? new
                 {
-                    connection = source.Options.ConnectionName,
-                    database = source.CurrentDatabase,
+                    connection = options.ConnectionName,
+                    database = options.Database,
                     name,
                     schema,
                     objectTypes,
@@ -385,7 +389,7 @@ internal sealed class DependencyService(SqlMetadataService source)
     {
         // Reuse the per-catalog snapshot shared with find_usage and caller analysis.
         // Literal matching avoids treating brackets and underscores as LIKE patterns.
-        var modules = await source.LoadModuleCatalogAsync(cancellationToken);
+        var modules = await dependencyReader.LoadModuleCatalogAsync(cancellationToken);
         return modules
             .Where(m => m.ObjectId != objectId && m.Definition.Contains(name, StringComparison.OrdinalIgnoreCase))
             .OrderByDescending(m => m.ModifyDate).ThenBy(m => m.Schema).ThenBy(m => m.Name)
@@ -404,7 +408,7 @@ internal sealed class DependencyService(SqlMetadataService source)
         CancellationToken cancellationToken)
     {
         var typeCodes = ObjectTypeMapper.MapModuleTypes(objectTypes);
-        var edges = await source.LoadDependencyEdgesAsync(cancellationToken);
+        var edges = await dependencyReader.LoadDependencyEdgesAsync(cancellationToken);
         return edges
             .Where(edge => typeCodes.Contains(edge.FromType, StringComparer.OrdinalIgnoreCase))
             .Where(edge => edge.ToName.Equals(name, StringComparison.OrdinalIgnoreCase))
@@ -437,7 +441,7 @@ internal sealed class DependencyService(SqlMetadataService source)
         CancellationToken cancellationToken)
     {
         var typeCodes = ObjectTypeMapper.MapModuleTypes(objectTypes);
-        var catalog = await source.LoadModuleCatalogAsync(cancellationToken);
+        var catalog = await dependencyReader.LoadModuleCatalogAsync(cancellationToken);
         var candidates = catalog
             .Where(module => typeCodes.Contains(module.TypeCode, StringComparer.OrdinalIgnoreCase))
             .Where(module => matchMode == "regex"
@@ -457,7 +461,7 @@ internal sealed class DependencyService(SqlMetadataService source)
         }
 
         var requestedObjectIds = objectIds.ToHashSet();
-        var rows = (await source.LoadModuleCatalogAsync(cancellationToken))
+        var rows = (await dependencyReader.LoadModuleCatalogAsync(cancellationToken))
             .Where(module => requestedObjectIds.Contains(module.ObjectId))
             .Select(module => new
             {

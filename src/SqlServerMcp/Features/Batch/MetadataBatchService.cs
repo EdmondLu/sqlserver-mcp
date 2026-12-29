@@ -3,6 +3,7 @@ using System.Diagnostics;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Features.Catalog;
+using SqlServerMcp.Features.Metadata;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
@@ -13,19 +14,22 @@ using static SqlServerMcp.Sql.TableDescription;
 
 namespace SqlServerMcp.Features.Batch;
 
-internal sealed class MetadataBatchService(SqlMetadataService source, IConfigPatchVerifier patches)
+internal sealed class MetadataBatchService(
+    CompiledTarget options, SearchPaging paging, CatalogService catalog, DependencyService dependencyService,
+    TableSchemaService tables, TableStructureReader structureReader, ModuleDefinitionService definitions,
+    ILocalComparisonSource localComparison, IConfigPatchVerifier patches)
 {
     internal Task<object> BatchMetadataAsync(
         MetadataBatchRequest[] requests,
         CancellationToken cancellationToken)
-        => BatchMetadataCoreAsync(requests, cancellationToken, source.GetModuleDefinitionCoreAsync);
+        => BatchMetadataCoreAsync(requests, cancellationToken, localComparison.ReadModuleAsync);
 
     internal async Task<object> BatchMetadataCoreAsync(
         MetadataBatchRequest[] requests,
         CancellationToken cancellationToken,
         Func<string, string, CancellationToken, Task<ModuleDefinitionInfo>> loadModule)
     {
-        var database = source.CurrentDatabase;
+        var database = options.Database;
         var prepared = PreflightBatch(requests, database);
         cancellationToken.ThrowIfCancellationRequested();
         // Only share source text inside this preflighted batch. Use ordinal keys even on
@@ -65,13 +69,13 @@ internal sealed class MetadataBatchService(SqlMetadataService source, IConfigPat
         {
             object result = operation switch
             {
-                "resolve_object" => await source.Catalog.ResolveObjectAsync(
+                "resolve_object" => await catalog.ResolveObjectAsync(
                     request.Name!,
                     request.Schema,
                     request.ObjectTypes,
                     request.Limit,
                     cancellationToken),
-                "describe_table" => await source.Tables.DescribeTableAsync(
+                "describe_table" => await tables.DescribeTableAsync(
                     schema,
                     request.Name!,
                     request.Mode,
@@ -84,11 +88,11 @@ internal sealed class MetadataBatchService(SqlMetadataService source, IConfigPat
                     cancellationToken,
                     request.ColumnPattern,
                     request.IncludeTriggers),
-                "get_indexes" => await source.GetIndexesAsync(
+                "get_indexes" => await structureReader.GetIndexesAsync(
                     schema,
                     request.Name!,
                     cancellationToken),
-                "get_object_overview" => await source.Catalog.GetObjectOverviewAsync(
+                "get_object_overview" => await catalog.GetObjectOverviewAsync(
                     schema,
                     request.Name!,
                     request.IncludeColumns ?? true,
@@ -96,19 +100,19 @@ internal sealed class MetadataBatchService(SqlMetadataService source, IConfigPat
                     request.IncludeDependencies ?? true,
                     cancellationToken,
                     includeTextMatches: false),
-                "get_dependencies" => await source.Dependencies.GetDependenciesAsync(
+                "get_dependencies" => await dependencyService.GetDependenciesAsync(
                     schema,
                     request.Name!,
                     request.Direction ?? "both",
                     cancellationToken,
                     includeTextMatches: false),
-                "find_column" => await source.Catalog.FindColumnAsync(
+                "find_column" => await catalog.FindColumnAsync(
                     request.Column!,
                     request.Exact ?? true,
                     request.Limit,
                     request.Cursor,
                     cancellationToken),
-                "get_module_definition" => source.Modules.ProjectModuleDefinition(
+                "get_module_definition" => definitions.ProjectModuleDefinition(
                     await readModule(schema, request.Name!),
                     request.Keyword,
                     request.Keywords,
@@ -128,7 +132,7 @@ internal sealed class MetadataBatchService(SqlMetadataService source, IConfigPat
                         request.MaxHunks, request.MaxDiffLinesPerSide),
                     (s, n, _) => readModule(s, n), cancellationToken),
                 "compare_table_to_file" => await LocalCompareService.CompareTableAsync(
-                    source.LocalComparison, schema, request.Name!, request.FilePath!,
+                    localComparison, schema, request.Name!, request.FilePath!,
                     request.IncludeDetails ?? false,
                     request.IncludeDescriptions ?? false,
                     request.MaxTotalTokens,
@@ -232,7 +236,7 @@ internal sealed class MetadataBatchService(SqlMetadataService source, IConfigPat
 
         if (op == "verify_config_patch_file")
         {
-            source.Options.Policy.RequireLowCode();
+            options.Policy.RequireLowCode();
             return new(op, item);
         }
         if (op == "find_column")
@@ -240,12 +244,12 @@ internal sealed class MetadataBatchService(SqlMetadataService source, IConfigPat
             var column = RequireBatchValue(item.Column ?? item.Name, "column", op);
             if (item.Name != null && item.Name != column)
                 throw V4Config.Invalid("Specify column or its name alias, not conflicting values.");
-            source.DecodeCursor(item.Cursor, CatalogService.FindColumnFingerprint(column, item.Exact ?? true));
+            paging.DecodeCursor(item.Cursor, CatalogService.FindColumnFingerprint(column, item.Exact ?? true));
             return new(op, item with { Column = column });
         }
 
         var name = RequireBatchValue(item.Name, "name", op);
-        var target = source.Options.ResolveOptionalQualifiedObject(database, item.Schema, name);
+        var target = options.ResolveOptionalQualifiedObject(database, item.Schema, name);
         RequireBatchValue(target.Name, "name", op);
         switch (op)
         {

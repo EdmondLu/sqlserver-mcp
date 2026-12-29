@@ -9,7 +9,7 @@ namespace SqlServerMcp.Tests;
 
 // For handler-level tests that inject a fixed backend or log sink. The process tests
 // separately exercise real SDK binding, credential scope and authorization.
-internal sealed class BoundTool(SqlBackend target, ILogger logger, ConnectionRegistry? registry = null)
+internal sealed class BoundTool(TargetRuntime target, ILogger logger, ConnectionRegistry? registry = null)
 {
     internal Task<CallToolResult> SimulateAsync(string name, Func<Task<object>> action) =>
         InvokeAsync(name, context => ToolInvocation.Get(context, ToolPolicy.For(name)).RunAsync(action));

@@ -1,6 +1,5 @@
 using System.Text.Json;
 using SqlServerMcp.Core;
-using SqlServerMcp.Features;
 using SqlServerMcp.Features.Catalog;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
@@ -25,7 +24,7 @@ public sealed class CatalogServiceTests
     public async Task InvalidProfilesAndSearchOptionsFailBeforeReads()
     {
         var reader = new OfflineReader();
-        var source = new SqlBackend(TestTarget.Create(database: "Test", server: "catalog.invalid"), reader, ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
+        var source = new TargetRuntime(TestTarget.Create(database: "Test", server: "catalog.invalid"), reader, ToolResponse.GetSuccessPayloadLengthBytes).Services;
         await Assert.ThrowsAsync<SqlMcpException>(() =>
             source.Catalog.ProfileColumnAsync("dbo", "T", "A.B", "json", 2, default));
         await Assert.ThrowsAsync<SqlMcpException>(() =>
@@ -35,7 +34,7 @@ public sealed class CatalogServiceTests
         await Assert.ThrowsAsync<SqlMcpException>(() =>
             source.Catalog.SearchSqlModulesAsync("value", null, 1, "bad", default));
 
-        var exact = source.EncodeCursor(1, CatalogService.FindColumnFingerprint("ID", true));
+        var exact = source.Query.Paging.EncodeCursor(1, CatalogService.FindColumnFingerprint("ID", true));
         await Assert.ThrowsAsync<SqlMcpException>(() => source.Catalog.FindColumnAsync("ID", false, 1, exact, default));
         Assert.Equal(0, reader.Reads);
         var error = await Assert.ThrowsAsync<SqlMcpException>(() => source.Catalog.FindColumnAsync("ID", true, 1, exact, default));
@@ -46,7 +45,7 @@ public sealed class CatalogServiceTests
     [Fact]
     public void ObjectScanDefersPartialLastGroupAndAdvancesByCompleteObjects()
     {
-        var source = SqlServerRouterTests.Router().Lookup("dev", "Test").Metadata;
+        var source = SqlServerRouterTests.Router().Lookup("dev", "Test").Services;
         var filter = CatalogService.BuildFindObjectsFilter(" x ", ["table"], null, null);
         var first = new ObjectMatchRow(1, "dbo", "T", "U", "USER_TABLE",
             null, null, default, default, "X", true, false, false, true, false);
@@ -59,7 +58,7 @@ public sealed class CatalogServiceTests
         var item = Assert.Single(page.GetProperty("items").EnumerateArray());
         Assert.Equal("T", item.GetProperty("name").GetString());
         Assert.Equal("X", Assert.Single(item.GetProperty("matchedColumns").EnumerateArray()).GetString());
-        Assert.Equal(1, source.DecodeCursor(page.GetProperty("nextCursor").GetString(), filter.Fingerprint));
+        Assert.Equal(1, source.Query.Paging.DecodeCursor(page.GetProperty("nextCursor").GetString(), filter.Fingerprint));
         Assert.Equal("x", page.GetProperty("nextRequest").GetProperty("keyword").GetString());
     }
 }

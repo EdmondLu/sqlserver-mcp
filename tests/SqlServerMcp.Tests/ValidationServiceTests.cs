@@ -2,7 +2,6 @@ using System.Text;
 using System.Text.Json;
 using SqlServerMcp.Core;
 using SqlServerMcp.Core.Validation;
-using SqlServerMcp.Features.LowCode;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
@@ -15,13 +14,13 @@ public sealed class ValidationServiceTests : IDisposable
 {
     private const string Script = "CREATE OR ALTER PROCEDURE dbo.P AS SELECT 1;";
     private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("validation-");
-    private readonly SqlMetadataService _source;
+    private readonly TargetServices _source;
     private string FilePath => Path.Combine(_directory.FullName, "部署.sql");
 
     public ValidationServiceTests()
     {
         var options = TestTarget.Create();
-        _source = new SqlBackend(options, new RejectCredentials(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
+        _source = new TargetRuntime(options, new RejectCredentials(), ToolResponse.GetSuccessPayloadLengthBytes).Services;
     }
 
     public void Dispose() => _directory.Delete(recursive: true);
@@ -63,7 +62,7 @@ public sealed class ValidationServiceTests : IDisposable
         File.WriteAllText(FilePath, Script);
         var calls = new List<string>();
         using var token = new CancellationTokenSource();
-        var service = new ValidationService(_source, _source.LowCode, (target, ct) =>
+        var service = new ValidationService(_source.ValidationReader, _source.LocalComparison, _source.LowCode, (target, ct) =>
         {
             Assert.Equal(token.Token, ct);
             calls.Add($"target:{target.Schema}.{target.Name}");
@@ -107,7 +106,7 @@ public sealed class ValidationServiceTests : IDisposable
         Assert.Equal(ErrorCodes.ConfigInvalid, error.ErrorCode);
         Assert.StartsWith("modules[1]", error.Message);
 
-        var service = new ValidationService(_source, _source.LowCode, (target, _) => Task.FromResult(
+        var service = new ValidationService(_source.ValidationReader, _source.LocalComparison, _source.LowCode, (target, _) => Task.FromResult(
             new ValidationTarget(target.Schema, target.Name, target.Type, true, [])),
             (schema, name, _) => Task.FromResult(new ModuleDefinitionInfo(schema, name, "procedure",
                 "SQL_STORED_PROCEDURE", DateTime.UnixEpoch, DateTime.UnixEpoch, true, false, Script)));

@@ -3,7 +3,6 @@ using System.Text.Json;
 using ModelContextProtocol.Protocol;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
-using SqlServerMcp.Features;
 using SqlServerMcp.Features.QueryStore;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
@@ -54,13 +53,14 @@ public sealed class QueryStoreTests
     public void QueryBudget_CountsEscapingAndJsonStructure()
     {
         var options = Options();
-        var service = new SqlBackend(options, new RejectCredentials(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
-        service.EnsureQueryResultBudget(new { rows = new[] { new { value = "small" } } });
+        var runtime = new TargetRuntime(options, new RejectCredentials(), ToolResponse.GetSuccessPayloadLengthBytes);
+        var service = runtime.Services;
+        service.Query.EnsureQueryResultBudget(new { rows = new[] { new { value = "small" } } });
         // Raw UTF-8 is below 1 MiB, but JSON must escape each newline.
-        var error = Assert.Throws<SqlMcpException>(() => service.EnsureQueryResultBudget(
+        var error = Assert.Throws<SqlMcpException>(() => service.Query.EnsureQueryResultBudget(
             new { rows = new[] { new { value = new string('\n', 600_000) } } }));
         Assert.Equal(ErrorCodes.ResultTooLarge, error.ErrorCode);
-        Assert.Equal(0, service.Executor.CredentialReadCount);
+        Assert.Equal(0, runtime.Executor.CredentialReadCount);
     }
 
     [Fact]
@@ -68,14 +68,14 @@ public sealed class QueryStoreTests
     {
         var mediumPayload = new { rows = new[] { new { value = new string('x', 600_000) } } };
 
-        var contentService = new SqlBackend(Options(ResponseOptions.ContentJson), new RejectCredentials(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
-        contentService.EnsureQueryResultBudget(mediumPayload);
+        var contentService = new TargetRuntime(Options(ResponseOptions.ContentJson), new RejectCredentials(), ToolResponse.GetSuccessPayloadLengthBytes).Services;
+        contentService.Query.EnsureQueryResultBudget(mediumPayload);
 
-        var structuredService = new SqlBackend(Options(ResponseOptions.StructuredOnly), new RejectCredentials(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
-        structuredService.EnsureQueryResultBudget(mediumPayload);
+        var structuredService = new TargetRuntime(Options(ResponseOptions.StructuredOnly), new RejectCredentials(), ToolResponse.GetSuccessPayloadLengthBytes).Services;
+        structuredService.Query.EnsureQueryResultBudget(mediumPayload);
 
-        var dualService = new SqlBackend(Options(ResponseOptions.Dual), new RejectCredentials(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
-        var dualError = Assert.Throws<SqlMcpException>(() => dualService.EnsureQueryResultBudget(mediumPayload));
+        var dualService = new TargetRuntime(Options(ResponseOptions.Dual), new RejectCredentials(), ToolResponse.GetSuccessPayloadLengthBytes).Services;
+        var dualError = Assert.Throws<SqlMcpException>(() => dualService.Query.EnsureQueryResultBudget(mediumPayload));
         Assert.Equal(ErrorCodes.ResultTooLarge, dualError.ErrorCode);
     }
 
@@ -325,7 +325,8 @@ public sealed class QueryStoreTests
     public async Task InvalidRequests_NeverReadCredentials()
     {
         var options = Options();
-        var service = new SqlBackend(options, new RejectCredentials(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
+        var runtime = new TargetRuntime(options, new RejectCredentials(), ToolResponse.GetSuccessPayloadLengthBytes);
+        var service = runtime.Services;
         foreach (var planId in new[] { "0", "-1", "1; SELECT 1", "9223372036854775808", "1e2" })
         {
             var error = await Assert.ThrowsAsync<SqlMcpException>(() => service.QueryStore.GetQueryStorePlanAsync(
@@ -339,7 +340,7 @@ public sealed class QueryStoreTests
         var badType = await Assert.ThrowsAsync<SqlMcpException>(() => service.QueryStore.GetQueryStoreSummaryAsync(
             "dbo", null, null, null, null, null, CancellationToken.None, executionType: "aborted; SELECT 1"));
         Assert.Equal(ErrorCodes.ConfigInvalid, badType.ErrorCode);
-        Assert.Equal(0, service.Executor.CredentialReadCount);
+        Assert.Equal(0, runtime.Executor.CredentialReadCount);
     }
 
     [Theory]

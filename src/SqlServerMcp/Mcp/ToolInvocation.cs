@@ -12,19 +12,19 @@ using SqlServerMcp.Sql;
 namespace SqlServerMcp.Mcp;
 
 // This is a request-local view of the existing lease. It never owns a second catalog or pool.
-internal sealed class ToolInvocation(ToolPolicy policy, RuntimeCatalog.RequestLease lease, SqlBackend? target,
-    SqlBackend? other, string? connection, ILogger logger)
+internal sealed class ToolInvocation(ToolPolicy policy, RuntimeCatalog.RequestLease lease, TargetRuntime? target,
+    TargetRuntime? other, string? connection, ILogger logger)
 {
     private const string Key = "SqlServerMcp.AuthorizedDatabase";
     internal ToolPolicy Policy => policy;
     internal RuntimeCatalog.RequestLease Lease => lease;
-    internal SqlBackend Target => target ?? throw V4Config.Invalid("Missing database target.");
+    internal TargetRuntime Target => target ?? throw V4Config.Invalid("Missing database target.");
     internal IResponseContext Response => target is null ? lease.Registry.Offline : target.Options;
-    internal SqlBackend Other => other ?? throw V4Config.Invalid("Missing comparison target.");
+    internal TargetRuntime Other => other ?? throw V4Config.Invalid("Missing comparison target.");
     internal string Connection => connection ?? throw V4Config.Invalid("Missing connection.");
 
     internal static void Bind(RequestContext<CallToolRequestParams> context, ToolPolicy policy,
-        RuntimeCatalog.RequestLease lease, SqlBackend? target, SqlBackend? other, ILogger logger)
+        RuntimeCatalog.RequestLease lease, TargetRuntime? target, TargetRuntime? other, ILogger logger)
     {
         var connection = policy.Target == TargetKind.Connection
             ? context.Params!.Arguments!["connection"].GetString() : null;

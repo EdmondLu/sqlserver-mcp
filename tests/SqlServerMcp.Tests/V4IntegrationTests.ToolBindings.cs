@@ -56,7 +56,7 @@ public sealed partial class V4IntegrationTests
     {
         // Keep versions stable so even an expired snapshot reuses the original definition
         // unless the cleanup path really invalidated this target.
-        static async Task<string> Read(SqlMetadataService metadata, string definition)
+        static async Task<string> Read(TargetServices metadata, string definition)
         {
             var modules = await metadata.MetadataCache.GetModulesAsync(
                 _ => Task.FromResult<UsageModuleSource[]>(
@@ -65,9 +65,9 @@ public sealed partial class V4IntegrationTests
             return Assert.Single(modules).Definition;
         }
 
-        static async Task<SqlMetadataService> Prime(ConnectionRegistry registry, string name)
+        static async Task<TargetServices> Prime(ConnectionRegistry registry, string name)
         {
-            var metadata = registry.Lookup(name, "Test").Metadata;
+            var metadata = registry.Lookup(name, "Test").Services;
             Assert.Equal("before", await Read(metadata, "before"));
             return metadata;
         }
@@ -85,7 +85,7 @@ public sealed partial class V4IntegrationTests
             using var updated = _runtime.Acquire();
         }
         var prior = _runtime.Current;
-        var targets = new List<SqlMetadataService> { await Prime(prior, "dev"), await Prime(prior, "mirror") };
+        var targets = new List<TargetServices> { await Prime(prior, "dev"), await Prime(prior, "mirror") };
         var unaffected = await Prime(prior, "live");
         object args = procedure
             ? new { connection = "dev", database = "Test", procedure = "dbo.Fixture", rollbackOnly = true }
@@ -165,7 +165,7 @@ public sealed partial class V4IntegrationTests
         Assert.Null(catalog.Authorize("list_connections", null).Target);
         Assert.Null(catalog.Authorize("reload_connection",
             new Dictionary<string, JsonElement> { ["connection"] = JsonSerializer.SerializeToElement("dev") }).Target);
-        Assert.All(catalog.Backends, backend => Assert.False(backend.HasMetadata));
+        Assert.All(catalog.Backends, backend => Assert.False(backend.HasServices));
         Assert.Equal(0, _reader.Count);
     }
 
@@ -177,7 +177,7 @@ public sealed partial class V4IntegrationTests
         Assert.Equal(ErrorCodes.CredentialNotFound, result.GetProperty("error").GetProperty("errorCode").GetString());
         Assert.Equal("dev", result.GetProperty("config").GetProperty("connection").GetString());
         Assert.Equal(1, _reader.Count);
-        Assert.False(_runtime.Current.Lookup("dev", "Test").HasMetadata);
+        Assert.False(_runtime.Current.Lookup("dev", "Test").HasServices);
     }
 
     [Fact]
@@ -203,7 +203,7 @@ public sealed partial class V4IntegrationTests
             var failure = await Call("compare_local_to_db", args, true);
             Assert.Equal(ErrorCodes.ConfigInvalid, failure.GetProperty("errorCode").GetString());
         }
-        Assert.False(_runtime.Current.Lookup("dev", "Test").HasMetadata);
+        Assert.False(_runtime.Current.Lookup("dev", "Test").HasServices);
         Assert.Equal(0, _reader.Count);
     }
 
@@ -245,7 +245,7 @@ public sealed partial class V4IntegrationTests
             }, true);
             Assert.Equal(ErrorCodes.SqlGuardRejected, error.GetProperty("errorCode").GetString());
         }
-        Assert.All(_runtime.Current.Backends, backend => Assert.False(backend.HasMetadata));
+        Assert.All(_runtime.Current.Backends, backend => Assert.False(backend.HasServices));
         Assert.Equal(0, _reader.Count);
     }
 }

@@ -26,6 +26,8 @@ internal interface IReadonlyQueryReader
 
 internal sealed class SqlQueryReader(TargetSqlExecutor executor, int maxCommandTimeoutSeconds) : IReadonlyQueryReader
 {
+    internal bool UsesExecutor(TargetSqlExecutor candidate) => ReferenceEquals(executor, candidate);
+
     async Task<T> IReadonlyQueryReader.ReadAsync<T>(ReadonlyQueryCommand request, Func<DbDataReader, Task<T>> consume,
         CancellationToken cancellationToken)
     {

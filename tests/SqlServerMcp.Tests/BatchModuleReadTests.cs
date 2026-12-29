@@ -1,6 +1,5 @@
 using System.Text.Json;
 using SqlServerMcp.Core;
-using SqlServerMcp.Features;
 using SqlServerMcp.Features.Batch;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
@@ -9,7 +8,7 @@ namespace SqlServerMcp.Tests;
 
 public sealed class BatchModuleReadTests
 {
-    private readonly MetadataBatchService _api = SqlServerRouterTests.Router().Lookup("dev", "Test").Metadata.Batch;
+    private readonly MetadataBatchService _api = SqlServerRouterTests.Router().Lookup("dev", "Test").Services.Batch;
     private const string Op = "get_module_definition";
     private int _reads;
 

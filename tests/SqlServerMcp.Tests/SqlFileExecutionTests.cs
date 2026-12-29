@@ -5,7 +5,6 @@ using Microsoft.Data.SqlClient;
 using ModelContextProtocol.Protocol;
 using Serilog;
 using SqlServerMcp.Core;
-using SqlServerMcp.Features;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
@@ -18,14 +17,14 @@ public sealed class SqlFileExecutionTests : IDisposable
 {
     private readonly string _path = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.sql");
     private readonly Serilog.Core.Logger _logger = new LoggerConfiguration().CreateLogger();
-    private readonly SqlMetadataService _metadata;
+    private readonly TargetServices _metadata;
     private readonly BoundTool _service;
 
     public SqlFileExecutionTests()
     {
         var options = TestTarget.Create(limits: new() { CommandTimeoutSeconds = 15, MaxCommandTimeoutSeconds = 42 });
-        var backend = new SqlBackend(options, new OfflineReader(), ToolResponse.GetSuccessPayloadLengthBytes);
-        _metadata = backend.Metadata;
+        var backend = new TargetRuntime(options, new OfflineReader(), ToolResponse.GetSuccessPayloadLengthBytes);
+        _metadata = backend.Services;
         _service = new BoundTool(backend, _logger);
     }
 
@@ -284,7 +283,7 @@ public sealed class SqlFileExecutionTests : IDisposable
     public void Timeout_SetsCommandWithoutChangingDefault(int? seconds, int expected)
     {
         using var connection = new SqlConnection();
-        using var command = _metadata.Reader.CreateCommand(connection, "SELECT 1", _metadata.ResolveCommandTimeoutSeconds(seconds));
+        using var command = _metadata.Reader.CreateCommand(connection, "SELECT 1", _metadata.Query.ResolveCommandTimeoutSeconds(seconds));
         Assert.Equal(expected, command.CommandTimeout);
         using var other = _metadata.Reader.CreateCommand(connection, "SELECT 1");
         Assert.Equal(15, other.CommandTimeout);

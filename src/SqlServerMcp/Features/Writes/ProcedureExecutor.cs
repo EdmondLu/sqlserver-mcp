@@ -1,18 +1,21 @@
 using System.Data.Common;
+using SqlServerMcp.Core;
 using SqlServerMcp.DataAccess;
+using SqlServerMcp.Features.Queries;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Sql;
 
-namespace SqlServerMcp.Sql;
+namespace SqlServerMcp.Features.Writes;
 
 internal delegate Task<(object? ReturnCode, object[] ResultSets)> ProcedureRpc(
     DbConnection connection, DbTransaction transaction, GuardedDataProcedure call, CancellationToken token);
 
-public sealed partial class SqlMetadataService
+internal sealed class ProcedureExecutor(ExecutionLimits limits, ResultSetReader results)
 {
     internal async Task<(object? ReturnCode, object[] ResultSets)> ExecuteProcedureRpcAsync(
         DbConnection connection, DbTransaction transaction, GuardedDataProcedure call, CancellationToken token)
     {
-        await using var command = WriteCommands.Create(connection, transaction, string.Empty, _options.Limits.CommandTimeoutSeconds);
+        await using var command = WriteCommands.Create(connection, transaction, string.Empty, limits.CommandTimeoutSeconds);
         var status = WriteCommands.ConfigureRpc(command, call.Schema, call.Name, call.Parameters);
         object[] sets;
         await using (var reader = await command.ExecuteReaderAsync(token))
@@ -28,7 +31,7 @@ public sealed partial class SqlMetadataService
     {
         const int maxSets = 64;
         var sets = new List<object>();
-        var remaining = _options.Limits.MaxRows;
+        var remaining = limits.MaxRows;
         long estimatedBytes = 0;
         do
         {
@@ -42,8 +45,8 @@ public sealed partial class SqlMetadataService
                 throw new SqlMcpException(ErrorCodes.ResultTooLarge, $"Procedure returned more than {maxSets} result sets.");
             }
 
-            var set = await ReadResultSetAsync(reader, remaining, 0, false, "objects", estimatedBytes, token);
-            sets.Add(set.ToBatchResultSet(sets.Count, remaining, _options.Limits.MaxTextLength));
+            var set = await results.ReadResultSetAsync(reader, remaining, 0, false, "objects", estimatedBytes, token);
+            sets.Add(set.ToBatchResultSet(sets.Count, remaining, limits.MaxTextLength));
             remaining -= set.Rows.Count;
             estimatedBytes = set.EstimatedBytes;
         }

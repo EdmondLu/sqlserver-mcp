@@ -2,7 +2,6 @@ using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
-using SqlServerMcp.Features;
 using SqlServerMcp.Features.Batch;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
@@ -66,7 +65,7 @@ public sealed class SqlServerRouterTests
         var writable = registry.Lookup("dev", "Test");
         var readOnly = registry.Lookup("mirror", "Test");
         Assert.NotSame(writable, readOnly);
-        Assert.NotEqual(writable.Metadata.CursorDatabase, readOnly.Metadata.CursorDatabase);
+        Assert.NotEqual(writable.Services.Query.Paging.CursorDatabase, readOnly.Services.Query.Paging.CursorDatabase);
         Assert.Throws<SqlMcpException>(() => registry.Authorize("deploy_tsql_script",
             Args(new { connection = "mirror", database = "Test", dryRun = true })));
         await Assert.ThrowsAsync<SqlMcpException>(() => readOnly.Executor.DeploymentConnectionStringAsync("Test", default));
@@ -88,12 +87,12 @@ public sealed class SqlServerRouterTests
         Assert.NotNull(right);
         var calls = new List<string>();
         var result = await ModuleCompareServiceTests.CompareWithReaderAsync(
-            left.ModuleComparison, right.ModuleComparison, "dbo", "p", "dbo", "p",
+            left, right, "dbo", "p", "dbo", "p",
             true, null, null, null, default, async (backend, schema, name, ct) =>
             {
                 await Task.Yield();
                 calls.Add(backend.ConnectionName);
-                var value = backend.IsSameTarget(left.ModuleComparison) ? 1 : 2;
+                var value = backend.IsSameTarget(left) ? 1 : 2;
                 return new ModuleDefinitionInfo(schema, name, "procedure", "SQL_STORED_PROCEDURE",
                     DateTime.UnixEpoch, DateTime.UnixEpoch, true, false, $"CREATE PROCEDURE dbo.p AS SELECT {value};");
             });
@@ -142,7 +141,7 @@ public sealed class SqlServerRouterTests
     public async Task BatchRejectsInvalidLastItemBeforeCredentials()
     {
         var credentials = new Credentials();
-        var api = Router(credentials).Lookup("dev", "Test").Metadata;
+        var api = Router(credentials).Lookup("dev", "Test").Services;
         foreach (var last in new MetadataBatchRequest[]
         {
             new("describe_table",Name:"History.dbo.Orders"), new("find_column"), new("bad"),

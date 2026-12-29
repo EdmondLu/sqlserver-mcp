@@ -1,14 +1,9 @@
+using SqlServerMcp.Core;
 namespace SqlServerMcp.Runtime;
-
-internal interface IVersionedModule
-{
-    int ObjectId { get; }
-    DateTime ModifyDate { get; }
-}
 
 // One instance per bound target.
 internal sealed class TargetMetadataCache<TModule, TEdge>(TimeProvider? clock = null)
-    where TModule : IVersionedModule
+    : IMetadataCache<TModule, TEdge> where TModule : IVersionedModule
 {
     private static readonly TimeSpan Freshness = TimeSpan.FromSeconds(10);
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;

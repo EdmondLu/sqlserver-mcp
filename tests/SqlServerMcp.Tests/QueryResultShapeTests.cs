@@ -80,14 +80,14 @@ public sealed class QueryResultShapeTests
         table.Rows.Add(long.MaxValue, new string('x', 101), DBNull.Value);
         table.Rows.Add(2L, "later", "");
         using var reader = table.CreateDataReader();
-        var set = await service.ReadResultSetAsync(reader, 1, 1, includeTypes, format, 0, default);
+        var set = await service.Query.Results.ReadResultSetAsync(reader, 1, 1, includeTypes, format, 0, default);
         Assert.True(set.RowLimitTruncated);
         Assert.Equal(1, set.TextValuesTruncated);
         Assert.Equal(["a"], set.ColumnsWithTruncatedText);
         var query = QueryResults.BuildReadonlyQueryResult(set.Columns, set.Rows, true, null, "next",
             true, 1, ["a"], 1, 100, 1, set.EstimatedBytes, "maxRows,maxTextLength", null, "SELECT 1",
             null, [], 1, rowFormat: format, includeColumnTypes: includeTypes);
-        service.EnsureQueryResultBudget(query);
+        service.Query.EnsureQueryResultBudget(query);
         var json = JsonSerializer.SerializeToElement(query, JsonResponse.Options);
         Assert.Equal(JsonValueKind.Null, json.GetProperty("sourceFile").ValueKind);
         Assert.Equal(format, json.GetProperty("rowFormat").GetString());
@@ -125,18 +125,18 @@ public sealed class QueryResultShapeTests
         second.Columns.Add("value", typeof(int));
         second.Rows.Add("x", 7);
         using var reader = new DataTableReader([first, second]);
-        var set = await service.ReadResultSetAsync(reader, 5, 0, true, "compact", 0, default);
+        var set = await service.Query.Results.ReadResultSetAsync(reader, 5, 0, true, "compact", 0, default);
         var sets = new List<object> { set.ToBatchResultSet(0, 5, 100) };
         if (count == 2)
         {
             Assert.True(await reader.NextResultAsync());
-            set = await service.ReadResultSetAsync(reader, 5, 0, true, "compact", set.EstimatedBytes, default);
+            set = await service.Query.Results.ReadResultSetAsync(reader, 5, 0, true, "compact", set.EstimatedBytes, default);
             sets.Add(set.ToBatchResultSet(1, 5, 100));
         }
 
         var batch = QueryResults.BuildReadonlyBatchResult(set.Columns, set.Rows, sets, count, count,
             false, 0, [], 5, 500, 100, 1, set.EstimatedBytes, null, [], 1, rowFormat: "compact");
-        service.EnsureQueryResultBudget(batch);
+        service.Query.EnsureQueryResultBudget(batch);
         var json = JsonSerializer.SerializeToElement(batch, JsonResponse.Options);
         Assert.Equal("compact", json.GetProperty("rowFormat").GetString());
         Assert.Equal(count, json.GetProperty("totalRowCount").GetInt32());
@@ -162,23 +162,23 @@ public sealed class QueryResultShapeTests
         }
 
         using var compactReader = table.CreateDataReader();
-        var compact = await service.ReadResultSetAsync(compactReader, 400, 0, false, "compact", 0, default);
-        service.EnsureQueryResultBudget(compact.ToBatchResultSet(0, 400, 100));
+        var compact = await service.Query.Results.ReadResultSetAsync(compactReader, 400, 0, false, "compact", 0, default);
+        service.Query.EnsureQueryResultBudget(compact.ToBatchResultSet(0, 400, 100));
         using var objectReader = table.CreateDataReader();
-        var objects = await service.ReadResultSetAsync(objectReader, 400, 0, false, "objects", 0, default);
-        var error = Assert.Throws<SqlMcpException>(() => service.EnsureQueryResultBudget(objects.ToBatchResultSet(0, 400, 100)));
+        var objects = await service.Query.Results.ReadResultSetAsync(objectReader, 400, 0, false, "objects", 0, default);
+        var error = Assert.Throws<SqlMcpException>(() => service.Query.EnsureQueryResultBudget(objects.ToBatchResultSet(0, 400, 100)));
         Assert.Equal(ErrorCodes.ResultTooLarge, error.ErrorCode);
 
         using var overBudget = table.CreateDataReader();
         var cumulative = await Assert.ThrowsAsync<SqlMcpException>(() =>
-            service.ReadResultSetAsync(overBudget, 400, 0, false, "compact", 1024 * 1024, default));
+            service.Query.Results.ReadResultSetAsync(overBudget, 400, 0, false, "compact", 1024 * 1024, default));
         Assert.Equal(ErrorCodes.ResultTooLarge, cumulative.ErrorCode);
     }
 
-    private static SqlMetadataService CreateService()
+    private static TargetServices CreateService()
     {
         var options = TestTarget.Create(limits: new() { MaxTextLength = 100, MaxResultMb = 1 });
-        return new SqlBackend(options, new OfflineReader(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
+        return new TargetRuntime(options, new OfflineReader(), ToolResponse.GetSuccessPayloadLengthBytes).Services;
     }
 
     private sealed class OfflineReader : IWindowsCredentialReader

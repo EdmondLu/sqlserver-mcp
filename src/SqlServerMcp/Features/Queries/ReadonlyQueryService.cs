@@ -17,7 +17,7 @@ using static SqlServerMcp.Sql.TableDescription;
 
 namespace SqlServerMcp.Features.Queries;
 
-internal sealed class ReadonlyQueryService(SqlMetadataService source, IReadonlyQueryReader database)
+internal sealed class ReadonlyQueryService(QueryContext source, IReadonlyQueryReader database)
 {
     private ExecutionLimits Limits => source.Options.Limits;
 
@@ -236,7 +236,7 @@ internal sealed class ReadonlyQueryService(SqlMetadataService source, IReadonlyQ
         }
 
         var fingerprint = ComputeSha256Hex(fingerprintText);
-        var offset = source.DecodeCursor(cursor, fingerprint);
+        var offset = source.Paging.DecodeCursor(cursor, fingerprint);
         var stopwatch = Stopwatch.StartNew();
 
         var request = new ReadonlyQueryCommand(QueryReadMode.Query,
@@ -246,7 +246,7 @@ internal sealed class ReadonlyQueryService(SqlMetadataService source, IReadonlyQ
         async Task<object> ReadPageAsync(DbDataReader reader)
         {
             var (columns, rows, rowLimitTruncated, textValuesTruncated, columnsWithTruncatedText, estimatedBytes) =
-                await source.ReadResultSetAsync(reader, effectiveMaxRows, offset, includeColumnTypes, rowFormat, 0, cancellationToken);
+                await source.Results.ReadResultSetAsync(reader, effectiveMaxRows, offset, includeColumnTypes, rowFormat, 0, cancellationToken);
 
             stopwatch.Stop();
             var queryTruncated = rowLimitTruncated || textValuesTruncated > 0;
@@ -268,7 +268,7 @@ internal sealed class ReadonlyQueryService(SqlMetadataService source, IReadonlyQ
                     : null;
 
             var nextCursor = rowLimitTruncated
-                ? source.EncodeCursor(offset + rows.Count, fingerprint)
+                ? source.Paging.EncodeCursor(offset + rows.Count, fingerprint)
                 : null;
 
             var result = BuildReadonlyQueryResult(
@@ -291,7 +291,7 @@ internal sealed class ReadonlyQueryService(SqlMetadataService source, IReadonlyQ
                 parameterSpecs.Select(ToParameterSummary).ToArray(),
                 stopwatch.ElapsedMilliseconds,
                 sourceFile, rowFormat, includeColumnTypes, timeoutSeconds, templateValues, sessionContext,
-                source.Options.ConnectionName, source.CurrentDatabase);
+                source.Options.ConnectionName, source.Options.Database);
             result = input.WithAdvice(result);
             source.EnsureQueryResultBudget(result);
             return result;
@@ -359,7 +359,7 @@ internal sealed class ReadonlyQueryService(SqlMetadataService source, IReadonlyQ
                 }
 
                 resultSetCount++;
-                var set = await source.ReadResultSetAsync(
+                var set = await source.Results.ReadResultSetAsync(
                     reader, effectiveMaxRows, 0, includeColumnTypes, rowFormat, estimatedBytes, cancellationToken);
                 estimatedBytes = set.EstimatedBytes;
                 totalRowCount += set.Rows.Count;
@@ -403,7 +403,7 @@ internal sealed class ReadonlyQueryService(SqlMetadataService source, IReadonlyQ
             truncationReasons.Count == 0 ? null : string.Join(",", truncationReasons),
             parameterSpecs.Select(ToParameterSummary).ToArray(),
             stopwatch.ElapsedMilliseconds,
-            sourceFile, rowFormat, source.Options.ConnectionName, source.CurrentDatabase);
+            sourceFile, rowFormat, source.Options.ConnectionName, source.Options.Database);
         result = input.WithAdvice(result);
         source.EnsureQueryResultBudget(result);
         return result;
@@ -455,7 +455,7 @@ internal sealed class ReadonlyQueryService(SqlMetadataService source, IReadonlyQ
             : Math.Clamp(chunkSize.Value, 1, responseSafeChunkLimit);
         var fingerprint = LobValueCodec.ComputeSha256Hex(
             Encoding.UTF8.GetBytes(
-                $"read_lob\n{source.CursorDatabase}\n{sql}\n{JsonSerializer.Serialize(parameters, JsonResponse.Options)}"));
+                $"read_lob\n{source.Paging.CursorDatabase}\n{sql}\n{JsonSerializer.Serialize(parameters, JsonResponse.Options)}"));
         var cursorState = LobValueCodec.DecodeCursor(cursor, fingerprint);
         var effectiveOffset = cursorState?.Offset ?? offset ?? 0;
         var maxLobBytes = Limits.MaxLobMb * 1024L * 1024L;
