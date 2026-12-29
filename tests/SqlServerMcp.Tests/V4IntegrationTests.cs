@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 using Serilog;
@@ -47,7 +48,7 @@ public sealed partial class V4IntegrationTests : IDisposable
         _store = new ConfigStore(Path.Combine(_directory.FullName, "config.json"));
         _management = new ManagementService(_store, new CredentialVault(_store.VaultPath, new TestStore()));
         _management.SaveConfig(SqlServerRouterTests.Parse(SqlServerRouterTests.Fixture), "new");
-        _runtime = new RuntimeCatalog(_store, _reader);
+        _runtime = new RuntimeCatalog(_store, ToolResponse.GetSuccessPayloadLengthBytes, _reader);
         _provider = Build(_runtime);
         _tools = _provider.GetServices<McpServerTool>().ToDictionary(x => x.ProtocolTool.Name);
     }
@@ -82,9 +83,14 @@ public sealed partial class V4IntegrationTests : IDisposable
             new JsonRpcRequest { Method = RequestMethods.ToolsCall }, new CallToolRequestParams { Name = name, Arguments = args })
         { Services = services, MatchedPrimitive = tool };
         terminal ??= (req, ct) => tool.InvokeAsync(req, ct);
-        var result = await McpToolCallFilter.Apply(terminal)(context, cancellationToken);
-        Assert.DoesNotContain("SqlServerMcp.AuthorizedDatabase", context.Items.Keys);
-        return result;
+        try
+        {
+            return await McpToolCallFilter.Apply(terminal)(context, cancellationToken);
+        }
+        finally
+        {
+            Assert.DoesNotContain("SqlServerMcp.AuthorizedDatabase", context.Items.Keys);
+        }
     }
 
     private async Task<JsonElement> Call(string name, object arguments, bool failed = false)
@@ -179,6 +185,51 @@ public sealed partial class V4IntegrationTests : IDisposable
     }
 
     [Fact]
+    public void QueryBudgetUsesTheLeasedFormatEvenWhenMetadataIsCreatedAfterReload()
+    {
+        var state = _management.GetState();
+        state.Config.Limits.MaxResultMb = 1;
+        state.Config.Response.Format = ResponseOptions.StructuredOnly;
+        _management.SaveConfig(state.Config, state.Revision);
+        using var prior = _runtime.Acquire();
+
+        state = _management.GetState();
+        state.Config.Response.Format = ResponseOptions.Dual;
+        _management.SaveConfig(state.Config, state.Revision);
+        using var current = _runtime.Acquire();
+
+        var body = new { value = new string('x', 600_000) };
+        var original = prior.Registry.Lookup("dev", "Test");
+        Assert.False(original.HasMetadata);
+        original.Metadata.EnsureQueryResultBudget(body);
+        var updated = current.Registry.Lookup("dev", "Test");
+        var error = Assert.Throws<SqlMcpException>(() => updated.Metadata.EnsureQueryResultBudget(body));
+        Assert.Equal(ErrorCodes.ResultTooLarge, error.ErrorCode);
+        Assert.Equal(0, _reader.Count);
+    }
+
+    [Fact]
+    public async Task FilterPreservesCallerCancellationAndProtocolExceptionsAndReleasesTheBinding()
+    {
+        var args = new { connection = "dev", database = "Test" };
+        using var stop = new CancellationTokenSource();
+        var cancelled = new OperationCanceledException(stop.Token);
+        var cancellation = await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            Invoke("test_connection", args, stop.Token, (_, _) =>
+            {
+                stop.Cancel();
+                throw cancelled;
+            }));
+        Assert.Same(cancelled, cancellation);
+
+        var protocol = new McpProtocolException("fixture", McpErrorCode.InvalidParams);
+        var failure = await Assert.ThrowsAsync<McpProtocolException>(() =>
+            Invoke("test_connection", args, terminal: (_, _) => throw protocol));
+        Assert.Same(protocol, failure);
+        Assert.Equal(0, _reader.Count);
+    }
+
+    [Fact]
     public async Task CancelledProbeReturnsTheExistingTimeoutContractAndReleasesTheBinding()
     {
         using var stop = new CancellationTokenSource();
@@ -241,7 +292,7 @@ public sealed partial class V4IntegrationTests : IDisposable
     public void GuidanceMatchesEnabledToolsAndDatabaseExtensions()
     {
         string Instructions(string config) => ToolCatalog.Instructions(new ConnectionRegistry(
-            SqlServerRouterTests.Parse(config), _store.FilePath, _reader));
+            SqlServerRouterTests.Parse(config), _store.FilePath, _reader, ToolResponse.GetSuccessPayloadLengthBytes));
         var configured = SqlServerRouterTests.Fixture.Replace("\"profile\":\"cross\"",
             "\"profile\":\"cross\",\"extensions\":[\"dep\"]");
         var enabled = Instructions(configured);
@@ -472,7 +523,7 @@ public sealed partial class V4IntegrationTests : IDisposable
         var vault = new CredentialVault(_store.VaultPath, new TestStore());
         var manager = new ManagementService(_store, vault);
         manager.SetCredential("shared", "demo", "synthetic-one");
-        var runtime = new RuntimeCatalog(_store, vault);
+        var runtime = new RuntimeCatalog(_store, ToolResponse.GetSuccessPayloadLengthBytes, vault);
         foreach (var name in new[] { "dev", "mirror" })
             Assert.Contains("synthetic-one", await runtime.Snapshot().Lookup(name, "Test").Connections.GetConnectionStringAsync(default));
         manager.SetCredential("shared", "demo", "synthetic-new-value");
@@ -502,7 +553,7 @@ public sealed partial class V4IntegrationTests : IDisposable
         second.Config.Connections["dev"].Databases["Test"] = new DatabaseBinding();
         _management.SaveConfig(second.Config, second.Revision);
         Assert.True((await Call("list_connections", new { })).GetProperty("restartRequired").GetBoolean());
-        var refreshed = new RuntimeCatalog(_store, _reader);
+        var refreshed = new RuntimeCatalog(_store, ToolResponse.GetSuccessPayloadLengthBytes, _reader);
         Assert.Equal(_management.GetState().Revision, refreshed.Snapshot().Revision);
     }
 
@@ -520,7 +571,7 @@ public sealed partial class V4IntegrationTests : IDisposable
         var original = new FileInfo(_store.VaultPath);
         var modified = original.LastWriteTimeUtc;
         var created = original.CreationTimeUtc;
-        var runtime = new RuntimeCatalog(_store, vault);
+        var runtime = new RuntimeCatalog(_store, ToolResponse.GetSuccessPayloadLengthBytes, vault);
         var old = runtime.Snapshot();
         foreach (var name in new[] { "dev", "mirror" })
             Assert.Contains("example-A", await old.Lookup(name, "Test").Connections.GetConnectionStringAsync(default));
@@ -575,7 +626,7 @@ public sealed partial class V4IntegrationTests : IDisposable
     public async Task RetiredSnapshotKeepsCredentialsUntilItsLastRequestFinishes()
     {
         var reader = new SqlServerRouterTests.Credentials();
-        var runtime = new RuntimeCatalog(_store, reader);
+        var runtime = new RuntimeCatalog(_store, ToolResponse.GetSuccessPayloadLengthBytes, reader);
         using var first = runtime.Acquire();
         using var second = runtime.Acquire();
         var connections = first.Registry.Lookup("dev","Test").Connections;

@@ -1,11 +1,24 @@
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using SqlServerMcp.Infrastructure;
 
-namespace SqlServerMcp.Infrastructure;
+namespace SqlServerMcp.Mcp;
 
 public static class McpHost
 {
     internal const string ServerInstructions = "Prefer sqlFile and small edits for SQL over ~60 lines / 3 KB or repeated runs.";
+
+    internal static void AddSqlServerMcp(this IServiceCollection services, ConnectionRegistry catalog)
+    {
+        var instructions = ToolCatalog.Instructions(catalog);
+        var server = services.AddMcpServer(options =>
+        {
+            options.ScopeRequests = true;
+            options.ServerInstructions = instructions;
+        }).WithStdioServerTransport().ConfigureToolCallFilter();
+        ToolCatalog.Register(server, catalog);
+    }
 
     public static HostApplicationBuilder CreateBuilder(string[] args)
     {

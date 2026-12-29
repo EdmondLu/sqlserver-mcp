@@ -41,7 +41,7 @@ internal sealed class ToolInvocation(ToolPolicy policy, RuntimeCatalog.RequestLe
 
     // Discovery and refresh stay synchronous so their task-support hints remain unchanged.
     internal CallToolResult OfflineResult(object body) =>
-        JsonResponse.SuccessResult(policy.Name, body, target.Options, null, 0);
+        ToolResponse.SuccessResult(policy.Name, body, target.Options, null, 0);
 
     internal Task<CallToolResult> RunObjectAsync(string schema, string name,
         Func<string, string, Task<object>> action, string? auditName = null) =>
@@ -86,12 +86,12 @@ internal sealed class ToolInvocation(ToolPolicy policy, RuntimeCatalog.RequestLe
         {
             var body = await action();
             timer.Stop();
-            var result = JsonResponse.SuccessResult(policy.Name, body, options,
+            var result = ToolResponse.SuccessResult(policy.Name, body, options,
                 target.Connections.CachedUserName, timer.ElapsedMilliseconds, options.Database, readOnlyOverride);
             // Guarded changes check their response before commit. A new post-commit size
             // error would hide a successful write or an unconfirmed deployment inspection.
             if (write == null)
-                new ResponseBudget(options.Limits.MaxResultMb).EnsureFits(JsonResponse.Measure(result),
+                new ResponseBudget(options.Limits.MaxResultMb).EnsureFits(ToolResponse.Measure(result),
                     hint: policy.Name == "batch_metadata"
                         ? "Split the batch into smaller requests or narrow the selected fields and line ranges."
                         : null);
@@ -106,35 +106,8 @@ internal sealed class ToolInvocation(ToolPolicy policy, RuntimeCatalog.RequestLe
                 .ForContext("error_code", failure.ErrorCode);
             if (write == null) failed = failed.ForContext("error_message", SensitiveDataRedactor.Redact(failure.Message));
             failed.Warning("MCP tool failed");
-            var suggestions = await SuggestionsAsync(failure, resolvedSql?.Invoke() ?? sql);
-            return JsonResponse.ErrorResult(policy.Name, failure.ErrorCode, failure.Message, options,
-                target.Connections.CachedUserName, timer.ElapsedMilliseconds, failure.Detail,
-                failure.Hint ?? SqlErrorCatalog.BuildSqlErrorHint(failure.ErrorCode),
-                failure.SqlErrorNumber, failure.LineNumber, suggestions.Count > 0
-                    ? suggestions
-                    : SqlErrorCatalog.BuildSqlErrorSuggestions(failure.ErrorCode, options.Limits.MaxCommandTimeoutSeconds),
-                failure.ErrorDetails, options.Database, readOnlyOverride);
-        }
-    }
-
-    private async Task<IReadOnlyList<string>> SuggestionsAsync(SqlMcpException error, string? sql)
-    {
-        // Reuse only this authorized target for column and object suggestions.
-        if (error.Suggestions.Count != 0 || error.SqlErrorNumber is not (207 or 208) ||
-            !policy.HasDatabase || !target.HasMetadata ||
-            target.Options.Policy?.Has(SqlPermission.ViewDefinition) != true)
-            return error.Suggestions;
-        try
-        {
-            var line = policy.Name is "run_readonly_query" or "run_readonly_batch"
-                ? error.LineNumber - 1 : error.LineNumber;
-            return await target.Metadata.GetSqlErrorSuggestionsAsync(error.SqlErrorNumber.Value,
-                error.Message, sql, CancellationToken.None, line);
-        }
-        catch (Exception lookup)
-        {
-            logger.ForContext("suggestion_error", lookup.GetType().Name).Debug("SQL error suggestion lookup failed");
-            return [];
+            return await ToolFailureMapper.FromInvocationAsync(policy, target, failure, logger,
+                resolvedSql?.Invoke() ?? sql, timer.ElapsedMilliseconds, readOnlyOverride);
         }
     }
 }

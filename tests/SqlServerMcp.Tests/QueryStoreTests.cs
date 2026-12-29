@@ -2,9 +2,11 @@ using ModelContextProtocol.Protocol;
 using System.Data;
 using System.Text.Json;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Features;
 using SqlServerMcp.Features.QueryStore;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Mcp;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -53,7 +55,8 @@ public sealed class QueryStoreTests
         var options = Options();
         options.Limits.MaxResultMb = 1;
         var factory = new SqlConnectionFactory(options, new RejectCredentials());
-        var service = new SqlMetadataService(options, factory, new ReadonlySqlGuard(options));
+        var service = new SqlMetadataService(options, factory,
+            new ReadonlySqlGuard(options), ToolResponse.GetSuccessPayloadLengthBytes);
         service.EnsureQueryResultBudget(new { rows = new[] { new { value = "small" } } });
         // Raw UTF-8 is below 1 MiB, but JSON must escape each newline.
         var error = Assert.Throws<SqlMcpException>(() => service.EnsureQueryResultBudget(
@@ -70,19 +73,25 @@ public sealed class QueryStoreTests
         var contentOptions = Options();
         contentOptions.Limits.MaxResultMb = 1;
         contentOptions.Response.Format = ResponseOptions.ContentJson;
-        var contentService = new SqlMetadataService(contentOptions, new SqlConnectionFactory(contentOptions, new RejectCredentials()), new ReadonlySqlGuard(contentOptions));
+        var contentService = new SqlMetadataService(contentOptions,
+            new SqlConnectionFactory(contentOptions, new RejectCredentials()),
+            new ReadonlySqlGuard(contentOptions), ToolResponse.GetSuccessPayloadLengthBytes);
         contentService.EnsureQueryResultBudget(mediumPayload);
 
         var structuredOptions = Options();
         structuredOptions.Limits.MaxResultMb = 1;
         structuredOptions.Response.Format = ResponseOptions.StructuredOnly;
-        var structuredService = new SqlMetadataService(structuredOptions, new SqlConnectionFactory(structuredOptions, new RejectCredentials()), new ReadonlySqlGuard(structuredOptions));
+        var structuredService = new SqlMetadataService(structuredOptions,
+            new SqlConnectionFactory(structuredOptions, new RejectCredentials()),
+            new ReadonlySqlGuard(structuredOptions), ToolResponse.GetSuccessPayloadLengthBytes);
         structuredService.EnsureQueryResultBudget(mediumPayload);
 
         var dualOptions = Options();
         dualOptions.Limits.MaxResultMb = 1;
         dualOptions.Response.Format = ResponseOptions.Dual;
-        var dualService = new SqlMetadataService(dualOptions, new SqlConnectionFactory(dualOptions, new RejectCredentials()), new ReadonlySqlGuard(dualOptions));
+        var dualService = new SqlMetadataService(dualOptions,
+            new SqlConnectionFactory(dualOptions, new RejectCredentials()),
+            new ReadonlySqlGuard(dualOptions), ToolResponse.GetSuccessPayloadLengthBytes);
         var dualError = Assert.Throws<SqlMcpException>(() => dualService.EnsureQueryResultBudget(mediumPayload));
         Assert.Equal(ErrorCodes.ResultTooLarge, dualError.ErrorCode);
     }
@@ -334,7 +343,8 @@ public sealed class QueryStoreTests
     {
         var options = Options();
         var factory = new SqlConnectionFactory(options, new RejectCredentials());
-        var service = new SqlMetadataService(options, factory, new ReadonlySqlGuard(options));
+        var service = new SqlMetadataService(options, factory,
+            new ReadonlySqlGuard(options), ToolResponse.GetSuccessPayloadLengthBytes);
         foreach (var planId in new[] { "0", "-1", "1; SELECT 1", "9223372036854775808", "1e2" })
         {
             var error = await Assert.ThrowsAsync<SqlMcpException>(() => service.QueryStore.GetQueryStorePlanAsync(
@@ -360,7 +370,7 @@ public sealed class QueryStoreTests
     [InlineData(long.MinValue, JsonValueKind.String)]
     public void TextResults_PreserveBigintBeyondJavascriptPrecision(long id, JsonValueKind kind)
     {
-        var result = JsonResponse.SuccessResult("probe", new { rows = new[] { new { id } } }, Options(), null, 1);
+        var result = ToolResponse.SuccessResult("probe", new { rows = new[] { new { id } } }, Options(), null, 1);
         Assert.Null(result.StructuredContent);
         var text = Assert.IsType<TextContentBlock>(Assert.Single(result.Content));
         using var json = JsonDocument.Parse(text.Text);

@@ -1,6 +1,7 @@
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Features.Writes;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Mcp;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -194,7 +195,7 @@ public sealed class DeploymentPermissionTests
     {
         var options = Target("CREATE TABLE", "ALTER TABLE");
         var reader = new RejectingReader();
-        var service = new SqlBackend(options, reader).Metadata;
+        var service = new SqlBackend(options, reader, ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
 
         var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
             service.Deployment.DeployTsqlScriptAsync(options.Database, null, MixedScript, dryRun, default));
@@ -218,7 +219,7 @@ public sealed class DeploymentPermissionTests
         AssertMissing(options, CreateProcedure, "PROCEDURE");
 
         var reader = new RejectingReader();
-        var service = new SqlBackend(options, reader).Metadata;
+        var service = new SqlBackend(options, reader, ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
         var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
             service.Deployment.DeployTsqlScriptAsync(options.Database, null, CreateProcedure, dryRun, default));
 
@@ -233,12 +234,13 @@ public sealed class DeploymentPermissionTests
     {
         const string sql = "INSERT dbo.Sample VALUES (1); INSERT dbo.Sample SELECT TOP (1) object_id FROM sys.objects;";
         var reader = new RejectingReader();
-        var limited = new SqlBackend(Target("INSERT", "SELECT"), reader).Metadata;
+        var limited = new SqlBackend(Target("INSERT", "SELECT"), reader, ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
         var error = await Assert.ThrowsAsync<SqlMcpException>(() => limited.GuardedData.ExecuteDmlAsync(sql, dryRun, default));
         Assert.Equal(ErrorCodes.SqlGuardRejected, error.ErrorCode);
         Assert.Equal(0, reader.Attempts);
 
-        var allowed = new SqlBackend(Target("INSERT", "SELECT", "VIEW DEFINITION"), reader).Metadata;
+        var allowed = new SqlBackend(Target("INSERT", "SELECT", "VIEW DEFINITION"), reader,
+            ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
         await Assert.ThrowsAsync<InvalidOperationException>(() => allowed.GuardedData.ExecuteDmlAsync(sql, dryRun, default));
         Assert.Equal(1, reader.Attempts);
     }
@@ -250,7 +252,7 @@ public sealed class DeploymentPermissionTests
         Assert.True(options.Deployment.IsEnabled);
         Assert.False(options.Policy!.AllowsProcedure("dbo", "SampleProc"));
         var reader = new RejectingReader();
-        var service = new SqlBackend(options, reader).Metadata;
+        var service = new SqlBackend(options, reader, ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
         var guard = new DdlDeploymentSqlGuard(options);
         string[] writes =
         [

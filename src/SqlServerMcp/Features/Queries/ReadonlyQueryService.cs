@@ -5,6 +5,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Core.Reports;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
@@ -519,7 +520,7 @@ internal sealed class ReadonlyQueryService(SqlMetadataService source, IReadonlyQ
                     parameters = parameterSpecs.Select(ToParameterSummary).ToArray(),
                     elapsedMs = stopwatch.ElapsedMilliseconds
                 };
-                EnsureLobResponseWithinLimit(nullResponse, source.QueryOptions);
+                EnsureLobResponseWithinLimit(nullResponse, source.QueryOptions, source.MeasureResponse);
                 return nullResponse;
             }
 
@@ -697,7 +698,8 @@ internal sealed class ReadonlyQueryService(SqlMetadataService source, IReadonlyQ
                     : "LOB value was hashed in full and returned as a bounded, resumable chunk without MaxTextLength truncation.",
                 elapsedMs = stopwatch.ElapsedMilliseconds
             };
-            EnsureLobResponseWithinLimit(response, source.QueryOptions, source.QueryLogin, stopwatch.ElapsedMilliseconds);
+            EnsureLobResponseWithinLimit(response, source.QueryOptions, source.MeasureResponse,
+                source.QueryLogin, stopwatch.ElapsedMilliseconds);
             return response;
         }
     }

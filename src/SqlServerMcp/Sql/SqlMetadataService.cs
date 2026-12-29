@@ -1,5 +1,6 @@
 using static SqlServerMcp.Sql.TextSearchTargets;
 using static SqlServerMcp.Core.SearchPaging;
+using SqlServerMcp.Core;
 using SqlServerMcp.DataAccess;
 using SqlServerMcp.Runtime;
 using System.Collections.Concurrent;
@@ -95,16 +96,19 @@ public sealed partial class SqlMetadataService
         SqlServerMcpOptions options,
         SqlConnectionFactory connectionFactory,
         ReadonlySqlGuard sqlGuard,
+        MeasureResponse measureResponse,
         DdlDeploymentSqlGuard? deploymentGuard = null)
     {
         _options = options;
         _connectionFactory = connectionFactory;
+        MeasureResponse = measureResponse ?? throw new ArgumentNullException(nameof(measureResponse));
         LowCodeReader = new LowCodeReader(connectionFactory.OpenConnectionAsync, options.Limits);
         _sqlGuard = sqlGuard;
         _deploymentGuard = deploymentGuard ?? new DdlDeploymentSqlGuard(options);
     }
 
     internal SqlServerMcpOptions Options => _options;
+    internal MeasureResponse MeasureResponse { get; }
     internal string CurrentDatabase => _connectionFactory.CurrentDatabase;
 
     internal void ClearMetadataCaches() => MetadataCache.Clear();
@@ -2505,9 +2509,9 @@ public sealed partial class SqlMetadataService
     }
 
     internal static void EnsureLobResponseWithinLimit(object response, SqlServerMcpOptions options,
-        string? login = null, long elapsedMs = 0)
+        MeasureResponse measureResponse, string? login = null, long elapsedMs = 0)
     {
-        if (JsonResponse.GetSuccessPayloadLengthBytes(response, options, login, elapsedMs)
+        if (measureResponse(response, options, login, elapsedMs)
             > options.Limits.MaxResultMb * 1024L * 1024L)
         {
             throw new SqlMcpException(ErrorCodes.ResultTooLarge,
@@ -4790,7 +4794,7 @@ public sealed partial class SqlMetadataService
     internal void EnsureQueryResultBudget(object result, string? hint = null)
     {
         // Reserve room for the final elapsed-time/timestamp context, which is added after this check.
-        var measured = JsonResponse.GetSuccessPayloadLengthBytes(result, _options,
+        var measured = MeasureResponse(result, _options,
             _connectionFactory.CachedUserName, database: _connectionFactory.CurrentDatabase);
         new Core.ResponseBudget(_options.Limits.MaxResultMb).EnsureFits(measured, reserveBytes: 256, hint: hint);
     }

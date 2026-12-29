@@ -1,6 +1,6 @@
 using System.Text.Json;
+using SqlServerMcp.Core;
 using SqlServerMcp.Features.Catalog;
-using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 using Xunit.Abstractions;
 

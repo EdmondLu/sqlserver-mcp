@@ -1,6 +1,7 @@
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.DataAccess;
+using SqlServerMcp.Runtime;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Infrastructure;
@@ -14,20 +15,21 @@ internal sealed class SqlBackend
     internal bool HasMetadata => _metadata.IsValueCreated;
     public SqlMetadataService Metadata => _metadata.Value;
 
-    internal SqlBackend(CompiledTarget target, V4Config config, string path, IWindowsCredentialReader credentials)
-        : this(target.ToOptions(config, path), new TargetSqlExecutor(target.Endpoint, credentials)) { }
+    internal SqlBackend(CompiledTarget target, V4Config config, string path, IWindowsCredentialReader credentials,
+        MeasureResponse measureResponse)
+        : this(target.ToOptions(config, path), new TargetSqlExecutor(target.Endpoint, credentials), measureResponse) { }
 
-    public SqlBackend(SqlServerMcpOptions options, IWindowsCredentialReader credentials)
-        : this(options, new SqlConnectionFactory(options, credentials)) { }
+    public SqlBackend(SqlServerMcpOptions options, IWindowsCredentialReader credentials, MeasureResponse measureResponse)
+        : this(options, new SqlConnectionFactory(options, credentials), measureResponse) { }
 
-    private SqlBackend(SqlServerMcpOptions options, TargetSqlExecutor executor)
-        : this(options, new SqlConnectionFactory(options, executor)) { }
+    private SqlBackend(SqlServerMcpOptions options, TargetSqlExecutor executor, MeasureResponse measureResponse)
+        : this(options, new SqlConnectionFactory(options, executor), measureResponse) { }
 
-    private SqlBackend(SqlServerMcpOptions options, SqlConnectionFactory connections)
+    private SqlBackend(SqlServerMcpOptions options, SqlConnectionFactory connections, MeasureResponse measureResponse)
     {
         Options = options;
         Connections = connections;
-        _metadata = new(() => new SqlMetadataService(options, connections, new ReadonlySqlGuard(options)));
+        _metadata = new(() => new SqlMetadataService(options, connections, new ReadonlySqlGuard(options), measureResponse));
     }
 
     internal void ClearMetadataCaches()

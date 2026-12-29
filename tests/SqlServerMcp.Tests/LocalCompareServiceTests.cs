@@ -3,6 +3,7 @@ using SqlServerMcp.Configuration;
 using SqlServerMcp.Features;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Mcp;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -17,7 +18,8 @@ public sealed class LocalCompareServiceTests : IDisposable
     public LocalCompareServiceTests()
     {
         var options = new SqlServerMcpOptions { Server = "offline.invalid", Database = "SampleDb", CredentialTarget = "unused" };
-        _source = new SqlMetadataService(options, new SqlConnectionFactory(options, _reader), new ReadonlySqlGuard(options));
+        _source = new SqlMetadataService(options, new SqlConnectionFactory(options, _reader),
+            new ReadonlySqlGuard(options), ToolResponse.GetSuccessPayloadLengthBytes);
         _path = Path.Combine(_directory.CreateSubdirectory("嵌套目录").FullName, "指定文件.sql");
     }
 

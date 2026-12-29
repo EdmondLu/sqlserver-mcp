@@ -1,4 +1,5 @@
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Mcp;
 
 namespace SqlServerMcp.Tests;
 

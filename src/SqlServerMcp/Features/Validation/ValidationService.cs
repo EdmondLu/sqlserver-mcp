@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Core.Validation;
 using SqlServerMcp.Features.LowCode;
 using SqlServerMcp.Infrastructure;

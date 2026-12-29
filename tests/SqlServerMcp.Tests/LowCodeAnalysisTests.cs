@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Extensions.LowCode;
 using SqlServerMcp.Infrastructure;
 

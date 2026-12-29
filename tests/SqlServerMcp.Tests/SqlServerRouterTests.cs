@@ -1,11 +1,13 @@
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Features;
 using SqlServerMcp.Features.Batch;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Management;
+using SqlServerMcp.Mcp;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -37,7 +39,8 @@ public sealed class SqlServerRouterTests
         """;
 
     internal static ConnectionRegistry Router(Credentials? reader = null) =>
-        new(Parse(Fixture), Path.GetFullPath("test.json"), reader ?? new Credentials());
+        new(Parse(Fixture), Path.GetFullPath("test.json"), reader ?? new Credentials(),
+            ToolResponse.GetSuccessPayloadLengthBytes);
 
     internal static V4Config Parse(string json) => V4Config.Parse(System.Text.Encoding.UTF8.GetBytes(json));
     private static Dictionary<string, JsonElement> Args(object args)

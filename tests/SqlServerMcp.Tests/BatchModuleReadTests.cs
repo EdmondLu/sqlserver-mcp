@@ -1,4 +1,5 @@
 using System.Text.Json;
+using SqlServerMcp.Core;
 using SqlServerMcp.Features;
 using SqlServerMcp.Features.Batch;
 using SqlServerMcp.Infrastructure;

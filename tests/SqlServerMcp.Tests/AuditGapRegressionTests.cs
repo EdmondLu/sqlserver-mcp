@@ -1,9 +1,11 @@
 using System.Text.Json;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Core.Validation;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Features.Diagnostics;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Mcp;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -233,9 +235,9 @@ public sealed class AuditGapRegressionTests
         var contentJsonOptions = CreateOptions(maxResultMb: 1, responseFormat: ResponseOptions.ContentJson);
         var dualOptions = CreateOptions(maxResultMb: 1, responseFormat: ResponseOptions.Dual);
 
-        var structuredBytes = JsonResponse.GetSuccessPayloadLengthBytes(heavyEscapePayload, structuredOptions, "sa");
-        var contentJsonBytes = JsonResponse.GetSuccessPayloadLengthBytes(heavyEscapePayload, contentJsonOptions, "sa");
-        var dualBytes = JsonResponse.GetSuccessPayloadLengthBytes(heavyEscapePayload, dualOptions, "sa");
+        var structuredBytes = ToolResponse.GetSuccessPayloadLengthBytes(heavyEscapePayload, structuredOptions, "sa");
+        var contentJsonBytes = ToolResponse.GetSuccessPayloadLengthBytes(heavyEscapePayload, contentJsonOptions, "sa");
+        var dualBytes = ToolResponse.GetSuccessPayloadLengthBytes(heavyEscapePayload, dualOptions, "sa");
 
         Assert.True(structuredBytes < 1024L * 1024L, $"Expected structured_only < 1MB, got {structuredBytes}");
         Assert.True(contentJsonBytes > 1024L * 1024L, $"Expected content_json > 1MB, got {contentJsonBytes}");
@@ -244,20 +246,20 @@ public sealed class AuditGapRegressionTests
         var structuredService = new SqlMetadataService(
             structuredOptions,
             new SqlConnectionFactory(structuredOptions, new V4ToolTestHost.MissingCredentialReader()),
-            new ReadonlySqlGuard(structuredOptions));
+            new ReadonlySqlGuard(structuredOptions), ToolResponse.GetSuccessPayloadLengthBytes);
         structuredService.EnsureQueryResultBudget(heavyEscapePayload);
 
         var contentJsonService = new SqlMetadataService(
             contentJsonOptions,
             new SqlConnectionFactory(contentJsonOptions, new V4ToolTestHost.MissingCredentialReader()),
-            new ReadonlySqlGuard(contentJsonOptions));
+            new ReadonlySqlGuard(contentJsonOptions), ToolResponse.GetSuccessPayloadLengthBytes);
         var contentEx = Assert.Throws<SqlMcpException>(() => contentJsonService.EnsureQueryResultBudget(heavyEscapePayload));
         Assert.Equal(ErrorCodes.ResultTooLarge, contentEx.ErrorCode);
 
         var dualService = new SqlMetadataService(
             dualOptions,
             new SqlConnectionFactory(dualOptions, new V4ToolTestHost.MissingCredentialReader()),
-            new ReadonlySqlGuard(dualOptions));
+            new ReadonlySqlGuard(dualOptions), ToolResponse.GetSuccessPayloadLengthBytes);
         var dualEx = Assert.Throws<SqlMcpException>(() => dualService.EnsureQueryResultBudget(heavyEscapePayload));
         Assert.Equal(ErrorCodes.ResultTooLarge, dualEx.ErrorCode);
     }

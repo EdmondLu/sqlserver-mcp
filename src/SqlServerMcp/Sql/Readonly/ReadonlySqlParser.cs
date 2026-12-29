@@ -1,3 +1,4 @@
+using SqlServerMcp.Core;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 using SqlServerMcp.Infrastructure;
 

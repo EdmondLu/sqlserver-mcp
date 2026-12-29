@@ -6,6 +6,7 @@ using Serilog;
 using Serilog.Core;
 using Serilog.Events;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Core.Validation;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Features;
@@ -53,7 +54,7 @@ public sealed class ToolContractFixTests : IDisposable
             {
                 Permissions = ["SELECT", "EXECUTE", "INSERT"], AllowedProcedures = ["demo.Seed"]
             }, [])
-        }, _reader);
+        }, _reader, ToolResponse.GetSuccessPayloadLengthBytes);
         _service = new(_backend, _logger);
     }
 

@@ -1,6 +1,7 @@
 using Microsoft.Data.SqlClient;
 using SqlServerMcp.Credentials;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Mcp;
 using SqlServerMcp.Management;
 
 namespace SqlServerMcp.Tests;
@@ -44,7 +45,7 @@ public sealed class CredentialLeaseTests : IDisposable
         var after = Guid.NewGuid().ToString("N");
         manager.SetCredential("shared", "demo", before);
         var reader = new CountingReader(vault);
-        var runtime = new RuntimeCatalog(store, reader);
+        var runtime = new RuntimeCatalog(store, ToolResponse.GetSuccessPayloadLengthBytes, reader);
         using var first = runtime.Acquire();
         using var second = runtime.Acquire();
         var dev = first.Registry.Lookup("dev", "Test").Connections;

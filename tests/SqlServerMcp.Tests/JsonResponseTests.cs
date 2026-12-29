@@ -1,7 +1,10 @@
 using System.Text.Json;
-using SqlServerMcp.Infrastructure;
-using SqlServerMcp.Configuration;
+using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
+using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
+using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Mcp;
 
 namespace SqlServerMcp.Tests;
 
@@ -41,10 +44,33 @@ public sealed class JsonResponseTests
         Assert.Contains("<redacted>", json, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(ResponseOptions.ContentJson)]
+    [InlineData(ResponseOptions.StructuredOnly)]
+    [InlineData(ResponseOptions.Dual)]
+    public void EarlyMeasurementMatchesSdkBytesIncludingEscapingAndNestedErrors(string format)
+    {
+        // An offline response has no timestamp, so measuring it twice has no timing variance.
+        var options = new SqlServerMcpOptions
+        {
+            IsOffline = true, Server = "offline", Database = "offline", CredentialTarget = "",
+            Response = new() { Format = format }
+        };
+        var body = new
+        {
+            text = "中文 😀 \n \"quoted\" <x/>", id = long.MaxValue,
+            items = new[] { new { error = new { message = "Password=hidden-value" } } }
+        };
+        var result = ToolResponse.SuccessResult("probe", body, options, null, 0);
+        var expected = JsonSerializer.SerializeToUtf8Bytes(result, McpJsonUtilities.DefaultOptions);
+        Assert.Equal(expected.LongLength, ToolResponse.GetSuccessPayloadLengthBytes(body, options));
+        Assert.DoesNotContain("hidden-value", System.Text.Encoding.UTF8.GetString(expected));
+    }
+
     [Fact]
     public void SuccessResult_ReturnsCompleteJsonOnlyInTextBlock()
     {
-        var result = JsonResponse.SuccessResult(
+        var result = ToolResponse.SuccessResult(
             "probe",
             new { columns = new[] { "id" }, rows = new[] { new { id = 1 } } },
             new SqlServerMcpOptions
@@ -72,7 +98,7 @@ public sealed class JsonResponseTests
     [Fact]
     public void SuccessResult_AllowsStructuredSummaryObject()
     {
-        var result = JsonResponse.SuccessResult(
+        var result = ToolResponse.SuccessResult(
             "plan",
             new { summary = new { risks = Array.Empty<object>() } },
             new SqlServerMcpOptions
@@ -92,7 +118,7 @@ public sealed class JsonResponseTests
     [Fact]
     public void ErrorResult_IncludesStructuredGuardDetails()
     {
-        var result = JsonResponse.ErrorResult(
+        var result = ToolResponse.ErrorResult(
             "run_readonly_batch",
             ErrorCodes.SqlGuardRejected,
             "Rejected.",
@@ -118,7 +144,7 @@ public sealed class JsonResponseTests
     [Fact]
     public void SuccessResult_RedactsNestedPerItemErrorsButPreservesOrdinaryData()
     {
-        var result = JsonResponse.SuccessResult(
+        var result = ToolResponse.SuccessResult(
             "batch",
             new
             {
@@ -149,7 +175,7 @@ public sealed class JsonResponseTests
     [Fact]
     public void SuccessResult_PreservesRowsAndPaginationWhenSummaryExists()
     {
-        var result = JsonResponse.SuccessResult("probe", new
+        var result = ToolResponse.SuccessResult("probe", new
         {
             summary = "A summary must not replace data.",
             rows = new[] { new { text = "中文\n\"quoted\"", missing = (string?)null, amount = 123.4500m } },
@@ -171,7 +197,7 @@ public sealed class JsonResponseTests
     [Fact]
     public void ErrorResult_RedactsSecretsInFullTextPayload()
     {
-        var result = JsonResponse.ErrorResult("probe", ErrorCodes.UnknownError,
+        var result = ToolResponse.ErrorResult("probe", ErrorCodes.UnknownError,
             "Password=message-secret", new SqlServerMcpOptions
             { Server = "server", Database = "db", CredentialTarget = "credential" }, null, 1,
             detail: "Password=detail-secret", hint: "Password=hint-secret",
@@ -195,7 +221,7 @@ public sealed class JsonResponseTests
             CredentialTarget = "credential",
             Response = new ResponseOptions { Format = ResponseOptions.StructuredOnly }
         };
-        var structured = JsonResponse.SuccessResult("probe", new { count = 2 }, structuredOptions, "reader", 5);
+        var structured = ToolResponse.SuccessResult("probe", new { count = 2 }, structuredOptions, "reader", 5);
         Assert.Empty(structured.Content);
         Assert.NotNull(structured.StructuredContent);
         Assert.Equal(2, structured.StructuredContent.Value.GetProperty("count").GetInt32());
@@ -208,14 +234,14 @@ public sealed class JsonResponseTests
             CredentialTarget = "credential",
             Response = new ResponseOptions { Format = ResponseOptions.Dual }
         };
-        var dual = JsonResponse.SuccessResult("probe", new { count = 3 }, dualOptions, "reader", 5);
+        var dual = ToolResponse.SuccessResult("probe", new { count = 3 }, dualOptions, "reader", 5);
         Assert.NotNull(dual.StructuredContent);
         Assert.Equal(3, dual.StructuredContent.Value.GetProperty("count").GetInt32());
         var text = Assert.IsType<TextContentBlock>(Assert.Single(dual.Content));
         using var json = JsonDocument.Parse(text.Text);
         Assert.Equal(3, json.RootElement.GetProperty("count").GetInt32());
 
-        var dualError = JsonResponse.ErrorResult("probe", ErrorCodes.ConfigInvalid, "bad arg", dualOptions, null, 1);
+        var dualError = ToolResponse.ErrorResult("probe", ErrorCodes.ConfigInvalid, "bad arg", dualOptions, null, 1);
         Assert.True(dualError.IsError);
         Assert.NotNull(dualError.StructuredContent);
         Assert.Equal(ErrorCodes.ConfigInvalid, dualError.StructuredContent.Value.GetProperty("errorCode").GetString());

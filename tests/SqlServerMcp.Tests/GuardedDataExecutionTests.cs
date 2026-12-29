@@ -3,9 +3,11 @@ using System.Data.Common;
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.DataAccess;
 using SqlServerMcp.Features.Writes;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Mcp;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -130,7 +132,7 @@ public sealed class GuardedDataExecutionTests
             Response = new ResponseOptions { Format = "dual" }
         };
         var service = new SqlMetadataService(options, new SqlConnectionFactory(options, new OfflineReader()),
-            new ReadonlySqlGuard(options));
+            new ReadonlySqlGuard(options), ToolResponse.GetSuccessPayloadLengthBytes);
         var result = new { value = new string('"', 240_000) };
         Assert.True(JsonSerializer.SerializeToUtf8Bytes(result, JsonResponse.Options).Length < 1024 * 1024);
         var transaction = new RecordingTransaction();
@@ -297,7 +299,7 @@ public sealed class GuardedDataExecutionTests
             Server = "offline.invalid", Database = "SampleDb", CredentialTarget = "unused",
             Response = new ResponseOptions { Format = ResponseOptions.StructuredOnly }
         };
-        var reply = JsonResponse.SuccessResult("deploy_tsql_script", result, options, null, 1, readOnlyOverride: false);
+        var reply = ToolResponse.SuccessResult("deploy_tsql_script", result, options, null, 1, readOnlyOverride: false);
         Assert.False(reply.IsError);
         Assert.NotNull(reply.StructuredContent);
         var response = reply.StructuredContent.Value;
@@ -382,7 +384,7 @@ public sealed class GuardedDataExecutionTests
             CredentialTarget = "unused", Policy = policy, Limits = new LimitOptions { MaxRows = 3 }
         };
         return new SqlMetadataService(options, new SqlConnectionFactory(options, new OfflineReader()),
-            new ReadonlySqlGuard(options));
+            new ReadonlySqlGuard(options), ToolResponse.GetSuccessPayloadLengthBytes);
     }
 
     private sealed class OfflineStop : Exception;

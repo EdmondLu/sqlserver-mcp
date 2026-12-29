@@ -1,7 +1,7 @@
 using System.Text.Json;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Features.LowCode;
-using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;

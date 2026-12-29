@@ -2,7 +2,9 @@ using System.Data;
 using System.Data.Common;
 using System.Text.Json;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Mcp;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -182,7 +184,9 @@ public sealed class QueryResultShapeTests
             CredentialTarget = "unused",
             Limits = new LimitOptions { MaxTextLength = 100, MaxResultMb = 1 }
         };
-        return new SqlMetadataService(options, new SqlConnectionFactory(options, new OfflineReader()), new ReadonlySqlGuard(options));
+        return new SqlMetadataService(options,
+            new SqlConnectionFactory(options, new OfflineReader()),
+            new ReadonlySqlGuard(options), ToolResponse.GetSuccessPayloadLengthBytes);
     }
 
     private sealed class OfflineReader : IWindowsCredentialReader

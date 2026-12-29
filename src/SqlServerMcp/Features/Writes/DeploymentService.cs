@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.DataAccess;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;

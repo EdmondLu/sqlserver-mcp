@@ -3,9 +3,11 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Core.Reports;
 using SqlServerMcp.Extensions.FastReport;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Mcp;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -297,7 +299,7 @@ public sealed class ReportPayloadCodecTests
             response =>
             {
                 measuredResponse = response;
-                return JsonResponse.GetSuccessPayloadLengthBytes(response, options);
+                return ToolResponse.GetSuccessPayloadLengthBytes(response, options);
             },
             originalValue,
             Convert.ToBase64String(Encoding.UTF8.GetBytes(originalFragment)),
@@ -349,7 +351,7 @@ public sealed class ReportPayloadCodecTests
         var ex = Assert.Throws<SqlMcpException>(() => ReportReplacementService.Replace(
             options.Limits.MaxLobMb,
             options.Limits.MaxResultMb,
-            response => measuredBytes = JsonResponse.GetSuccessPayloadLengthBytes(response, options),
+            response => measuredBytes = ToolResponse.GetSuccessPayloadLengthBytes(response, options),
             CompressToBase64(BuildUtf8XmlBytes(xml, includeBom: true)),
             Convert.ToBase64String(Encoding.UTF8.GetBytes(originalFragment)),
             Convert.ToBase64String(Encoding.UTF8.GetBytes(replacementFragment)),

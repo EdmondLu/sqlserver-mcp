@@ -1,3 +1,4 @@
+using SqlServerMcp.Core;
 using SqlServerMcp.Features.LowCode;
 using System.Text;
 using System.Text.Json;
@@ -5,6 +6,7 @@ using SqlServerMcp.Configuration;
 using SqlServerMcp.Core.Validation;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Mcp;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -20,7 +22,7 @@ public sealed class ValidationServiceTests : IDisposable
     {
         var options = new SqlServerMcpOptions { Server = "offline.invalid", Database = "SampleDb", CredentialTarget = "unused" };
         _source = new SqlMetadataService(options, new SqlConnectionFactory(options, new RejectCredentials()),
-            new ReadonlySqlGuard(options));
+            new ReadonlySqlGuard(options), ToolResponse.GetSuccessPayloadLengthBytes);
     }
 
     public void Dispose() => _directory.Delete(recursive: true);

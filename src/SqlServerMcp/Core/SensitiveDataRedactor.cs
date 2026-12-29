@@ -1,6 +1,6 @@
 using System.Text.RegularExpressions;
 
-namespace SqlServerMcp.Infrastructure;
+namespace SqlServerMcp.Core;
 
 internal static partial class SensitiveDataRedactor
 {

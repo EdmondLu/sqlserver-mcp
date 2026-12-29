@@ -5,6 +5,7 @@ using Microsoft.Data.SqlClient;
 using ModelContextProtocol.Protocol;
 using Serilog;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Features;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
@@ -29,7 +30,7 @@ public sealed class SqlFileExecutionTests : IDisposable
             CredentialTarget = "unused",
             Limits = new LimitOptions { CommandTimeoutSeconds = 15, MaxCommandTimeoutSeconds = 42 }
         };
-        var backend = new SqlBackend(options, new OfflineReader());
+        var backend = new SqlBackend(options, new OfflineReader(), ToolResponse.GetSuccessPayloadLengthBytes);
         _metadata = backend.Metadata;
         _service = new BoundTool(backend, _logger);
     }

@@ -1,5 +1,5 @@
 using System.Text.Json;
-using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Core;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;

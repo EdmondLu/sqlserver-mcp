@@ -42,17 +42,12 @@ internal sealed class V4ToolTestHost : IDisposable
               }
             }
             """);
-        Runtime = new RuntimeCatalog(store, _reader);
+        Runtime = new RuntimeCatalog(store, ToolResponse.GetSuccessPayloadLengthBytes, _reader);
         var catalog = Runtime.Snapshot();
         var services = new ServiceCollection();
         services.AddSingleton(Runtime);
         services.AddSingleton<ILogger>(_ => new LoggerConfiguration().CreateLogger());
-        var builder = services.AddMcpServer(options =>
-        {
-            options.ScopeRequests = true;
-            options.ServerInstructions = ToolCatalog.Instructions(catalog);
-        }).ConfigureToolCallFilter();
-        ToolCatalog.Register(builder, catalog);
+        services.AddSqlServerMcp(catalog);
         _provider = services.BuildServiceProvider(validateScopes: true);
         Tools = _provider.GetServices<McpServerTool>().ToDictionary(tool => tool.ProtocolTool.Name);
     }

@@ -1,4 +1,3 @@
-using SqlServerMcp.Mcp;
 using System.Text;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -7,6 +6,7 @@ using Serilog;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Management;
+using SqlServerMcp.Mcp;
 
 Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 try
@@ -22,7 +22,7 @@ try
     if (command.Length != 0)
         throw V4Config.Invalid("Use --config <v4.json>, manage, or cred. Multiple v3 backends are no longer accepted.");
 
-    var runtime = new RuntimeCatalog(new ConfigStore(path));
+    var runtime = new RuntimeCatalog(new ConfigStore(path), ToolResponse.GetSuccessPayloadLengthBytes);
     var catalog = runtime.Snapshot();
     var logDirectory = Path.Combine(Path.GetDirectoryName(path)!, "logs");
     Directory.CreateDirectory(logDirectory);
@@ -41,13 +41,7 @@ try
     builder.Services.AddSerilog(Log.Logger, dispose: true);
     builder.Services.AddSingleton<Serilog.ILogger>(Log.Logger);
     builder.Services.AddSingleton(runtime);
-    var instructions = ToolCatalog.Instructions(catalog);
-    var mcp = builder.Services.AddMcpServer(options =>
-    {
-        options.ScopeRequests = true;
-        options.ServerInstructions = instructions;
-    }).WithStdioServerTransport().ConfigureToolCallFilter();
-    ToolCatalog.Register(mcp, catalog);
+    builder.Services.AddSqlServerMcp(catalog);
     await builder.Build().RunAsync();
     return 0;
 }

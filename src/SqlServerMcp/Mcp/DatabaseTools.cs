@@ -65,7 +65,7 @@ internal static class DatabaseTools
         var options = call.Target.Options;
         return call.RunAsync(() => Task.FromResult(ReportReplacementService.Replace(
             options.Limits.MaxLobMb, options.Limits.MaxResultMb,
-            value => JsonResponse.GetSuccessPayloadLengthBytes(value, options),
+            value => ToolResponse.GetSuccessPayloadLengthBytes(value, options),
             originalReportStringBase64, originalFragmentBase64, replacementFragmentBase64,
             targetElementName, targetAttributeName, targetAttributeValue, patchTarget)));
     }

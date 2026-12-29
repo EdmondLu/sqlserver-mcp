@@ -281,7 +281,7 @@ internal sealed class QueryStoreService(SqlMetadataService source, IReadonlyQuer
 
     private void EnsureQueryStoreResultBudget(object result)
     {
-        if (JsonResponse.GetSuccessPayloadLengthBytes(result, Options, source.QueryLogin, database: source.QueryDatabase) + 256
+        if (source.MeasureResponse(result, Options, source.QueryLogin, database: source.QueryDatabase) + 256
             > Options.Limits.MaxResultMb * 1024L * 1024L)
         {
             throw new SqlMcpException(ErrorCodes.ResultTooLarge, "Query Store response exceeded maxResultMb.",

@@ -3,6 +3,7 @@ using ModelContextProtocol.Protocol;
 using Serilog;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Mcp;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -55,7 +56,7 @@ public sealed class SqlGroupingAndCollationErrorTests
         var backend = new SqlBackend(new SqlServerMcpOptions
         {
             Server = "offline.invalid", Database = "Sample", CredentialTarget = "unused"
-        }, new OfflineReader());
+        }, new OfflineReader(), ToolResponse.GetSuccessPayloadLengthBytes);
         var service = new BoundTool(backend, logger);
         var failure = new SqlMcpException(Core.SqlErrorCatalog.ClassifySqlError(number),
             "Failure Pwd=synthetic-value", "Password=synthetic-value", sqlErrorNumber: number, lineNumber: 7);

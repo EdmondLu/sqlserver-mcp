@@ -2,7 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
-namespace SqlServerMcp.Infrastructure;
+namespace SqlServerMcp.Core;
 
 // JavaScript clients must not round SQL bigint identifiers while parsing JSON tool results.
 internal sealed class SafeInt64JsonConverter : JsonConverter<long>

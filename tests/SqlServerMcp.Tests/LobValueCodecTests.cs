@@ -1,5 +1,7 @@
 using System.Text;
+using SqlServerMcp.Core;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Mcp;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -403,9 +405,11 @@ public sealed class LobValueCodecTests
             CredentialTarget = "test",
             Limits = new() { MaxResultMb = 1 }
         };
-        SqlMetadataService.EnsureLobResponseWithinLimit(new { chunk = new string('x', 200_000) }, options);
+        SqlMetadataService.EnsureLobResponseWithinLimit(new { chunk = new string('x', 200_000) }, options,
+            ToolResponse.GetSuccessPayloadLengthBytes);
         var error = Assert.Throws<SqlMcpException>(() => SqlMetadataService.EnsureLobResponseWithinLimit(
-            new { chunk = new string('\u0001', 200_000), search = new { snippet = "sensitive-value" } }, options));
+            new { chunk = new string('\u0001', 200_000), search = new { snippet = "sensitive-value" } }, options,
+                ToolResponse.GetSuccessPayloadLengthBytes));
         Assert.Equal(ErrorCodes.ResultTooLarge, error.ErrorCode);
         Assert.DoesNotContain("sensitive-value", error.ToString());
     }

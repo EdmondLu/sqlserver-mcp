@@ -8,6 +8,7 @@ using SqlServerMcp.Core;
 using SqlServerMcp.DataAccess;
 using SqlServerMcp.Features.Diagnostics;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Mcp;
 
 namespace SqlServerMcp.Tests;
 
@@ -75,10 +76,10 @@ public sealed class CompiledTargetTests
     {
         var options = SqlServerRouterTests.Router().Lookup("dev", "Test").Options;
         options.Response.Format = format;
-        var result = JsonResponse.SuccessResult("test_connection",
+        var result = ToolResponse.SuccessResult("test_connection",
             new { value = "中文\n\"sample\"", id = 9007199254740993L }, options, "example", 9);
         Assert.Equal(JsonSerializer.SerializeToUtf8Bytes(result, McpJsonUtilities.DefaultOptions).LongLength,
-            JsonResponse.Measure(result));
+            ToolResponse.Measure(result));
         var limit = new ResponseBudget(1);
         limit.EnsureFits(limit.MaxBytes - 256, 256);
         Assert.Equal(ErrorCodes.ResultTooLarge, Assert.Throws<SqlMcpException>(

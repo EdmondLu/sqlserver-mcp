@@ -1,5 +1,7 @@
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Mcp;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -225,7 +227,8 @@ public sealed class ModuleDefinitionSliceTests
             Limits = new LimitOptions { MaxResultMb = 1 }
         };
         var factory = new SqlConnectionFactory(options, new StubCredentialReader());
-        var service = new SqlMetadataService(options, factory, new ReadonlySqlGuard(options));
+        var service = new SqlMetadataService(options, factory,
+            new ReadonlySqlGuard(options), ToolResponse.GetSuccessPayloadLengthBytes);
 
         var largePayload = new { definition = new string('A', 1_100_000) };
         var ex = Assert.Throws<SqlMcpException>(() => service.EnsureQueryResultBudget(

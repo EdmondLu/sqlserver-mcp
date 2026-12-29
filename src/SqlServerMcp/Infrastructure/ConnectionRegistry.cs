@@ -4,6 +4,7 @@ using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Credentials;
 using SqlServerMcp.Management;
+using SqlServerMcp.Runtime;
 
 namespace SqlServerMcp.Infrastructure;
 
@@ -20,12 +21,13 @@ internal sealed class ConnectionRegistry
     public string[] Names => Config.Connections.Keys.Order(StringComparer.Ordinal).ToArray();
     public IEnumerable<SqlBackend> Backends => _targets.Values;
 
-    public ConnectionRegistry(V4Config config, string path, IWindowsCredentialReader credentials)
+    public ConnectionRegistry(V4Config config, string path, IWindowsCredentialReader credentials,
+        MeasureResponse measureResponse)
     {
         Config = config;
         _sharedReader = new SharedCredentialCache(credentials);
         foreach (var target in ConfigCompiler.Compile(config))
-            _targets.Add(target.Id, new SqlBackend(target, config, path, _sharedReader));
+            _targets.Add(target.Id, new SqlBackend(target, config, path, _sharedReader, measureResponse));
         Offline = new SqlBackend(new SqlServerMcpOptions
         {
             Database = "offline",
@@ -34,7 +36,7 @@ internal sealed class ConnectionRegistry
             IsOffline = true,
             Limits = config.Limits,
             Response = config.Response
-        }, new OfflineCredentials());
+        }, new OfflineCredentials(), measureResponse);
     }
 
     private sealed class OfflineCredentials : IWindowsCredentialReader
@@ -193,6 +195,7 @@ internal sealed class ConnectionRegistry
 internal sealed class RuntimeCatalog
 {
     private readonly ConfigStore _store;
+    private readonly MeasureResponse _measureResponse;
     private readonly IWindowsCredentialReader _reader;
     private readonly object _gate = new();
     private readonly VaultFile _vault;
@@ -216,9 +219,10 @@ internal sealed class RuntimeCatalog
         public void Dispose() => Interlocked.Exchange(ref _release, null)?.Invoke();
     }
 
-    public RuntimeCatalog(ConfigStore store, IWindowsCredentialReader? reader = null)
+    public RuntimeCatalog(ConfigStore store, MeasureResponse measureResponse, IWindowsCredentialReader? reader = null)
     {
         _store = store;
+        _measureResponse = measureResponse ?? throw new ArgumentNullException(nameof(measureResponse));
         _reader = reader ?? new CredentialVault(store.VaultPath);
         _vault = new VaultFile(store.VaultPath);
         _vaultRevision = _vault.Revision();
@@ -227,7 +231,7 @@ internal sealed class RuntimeCatalog
     }
 
     private Generation NewGeneration(V4Config config, string revision) =>
-        new(new ConnectionRegistry(config, _store.FilePath, _reader) { Revision = revision });
+        new(new ConnectionRegistry(config, _store.FilePath, _reader, _measureResponse) { Revision = revision });
 
     private static string[] RestartReasons(V4Config active, V4Config saved)
     {

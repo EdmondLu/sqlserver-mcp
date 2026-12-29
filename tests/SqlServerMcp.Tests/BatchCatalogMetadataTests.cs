@@ -40,7 +40,7 @@ public sealed class BatchCatalogMetadataTests : IDisposable
                 "databases":{"SampleDb":{"profile":"metadata-only"},"Other":{},"Restricted":{"profile":"data"}}}}
             }
             """);
-        var runtime = new RuntimeCatalog(store, _reader);
+        var runtime = new RuntimeCatalog(store, ToolResponse.GetSuccessPayloadLengthBytes, _reader);
         var services = new ServiceCollection();
         services.AddSingleton(runtime);
         services.AddSingleton<ILogger>(_ => new LoggerConfiguration().CreateLogger());

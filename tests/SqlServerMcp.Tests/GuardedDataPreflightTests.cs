@@ -2,6 +2,7 @@ using System.Text.Json;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Features.Writes;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Mcp;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -19,7 +20,7 @@ public sealed class GuardedDataPreflightTests
             Policy = policy
         };
         return new SqlMetadataService(options, new SqlConnectionFactory(options, new NoCredentials()),
-            new ReadonlySqlGuard(options));
+            new ReadonlySqlGuard(options), ToolResponse.GetSuccessPayloadLengthBytes);
     }
 
     private sealed class NoCredentials : IWindowsCredentialReader

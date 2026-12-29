@@ -3,10 +3,12 @@ using System.Data.Common;
 using System.Text;
 using System.Text.Json;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Features;
 using SqlServerMcp.Features.Queries;
 using SqlServerMcp.Features.QueryStore;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Mcp;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -21,7 +23,8 @@ public sealed class QueryServiceTests
             CredentialTarget = "unused", Policy = new("readonly", PermissionProfile.Builtins()["readonly"], []),
             Limits = new() { MaxRows = 5, MaxTextLength = 100, MaxResultMb = 1, LockTimeoutMs = 1234, CommandTimeoutSeconds = 23 }
         };
-        return new(options, new SqlConnectionFactory(options, new RejectCredentials()), new ReadonlySqlGuard(options));
+        return new(options, new SqlConnectionFactory(options, new RejectCredentials()),
+            new ReadonlySqlGuard(options), ToolResponse.GetSuccessPayloadLengthBytes);
     }
 
     [Fact]
