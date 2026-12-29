@@ -24,11 +24,12 @@ internal static class ModuleCompareService
         var diffOptions = ModuleDiff.BuildDiffOutputOptions(3, diffMode, maxHunks, maxDiffLinesPerSide);
 
         var leftModule = await left.ReadModuleAsync(leftObject.Schema, leftObject.Name, cancellationToken);
-        // Preserve compare_modules' case-insensitive reuse, distinct from batch metadata reads.
+        // The bound database may distinguish identifiers by case. Reuse only an exact
+        // resolved name. Ignoring the declaration affects the diff, never the lookup.
         var reuse = left.IsSameTarget(right)
-            && leftObject.Database.Equals(rightObject.Database, StringComparison.OrdinalIgnoreCase)
-            && leftObject.Schema.Equals(rightObject.Schema, StringComparison.OrdinalIgnoreCase)
-            && leftObject.Name.Equals(rightObject.Name, StringComparison.OrdinalIgnoreCase);
+            && leftObject.Database.Equals(rightObject.Database, StringComparison.Ordinal)
+            && leftObject.Schema.Equals(rightObject.Schema, StringComparison.Ordinal)
+            && leftObject.Name.Equals(rightObject.Name, StringComparison.Ordinal);
         var rightModule = reuse
             ? leftModule
             : await right.ReadModuleAsync(rightObject.Schema, rightObject.Name, cancellationToken);

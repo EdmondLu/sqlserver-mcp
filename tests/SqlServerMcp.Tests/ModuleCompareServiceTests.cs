@@ -70,12 +70,14 @@ public sealed class ModuleCompareServiceTests
 
     [Theory]
     [InlineData("dev", "Test", "dbo", "ReviewA", 1)]
-    [InlineData("dev", "Test", "DBO", "reviewa", 1)]
+    [InlineData("dev", "Test", "dbo", "reviewa", 2)]
+    [InlineData("dev", "Test", "DBO", "ReviewA", 2)]
+    [InlineData("dev", "Test", "DBO", "reviewa", 2)]
     [InlineData("dev", "Test", "dbo", "ReviewB", 2)]
     [InlineData("dev", "Test", "sales", "ReviewA", 2)]
     [InlineData("dev", "History", "dbo", "ReviewA", 2)]
     [InlineData("mirror", "Test", "dbo", "ReviewA", 2)]
-    public async Task ReusesOnlyTheSameBackendAndCaseInsensitiveObject(
+    public async Task ReusesOnlyTheSameTargetAndExactResolvedObject(
         string connection, string database, string schema, string name, int expectedReads)
     {
         var registry = SqlServerRouterTests.Router();
@@ -92,7 +94,10 @@ public sealed class ModuleCompareServiceTests
         Assert.Equal((left, "dbo", "ReviewA"), reads[0]);
         if (expectedReads == 2) Assert.Equal((right, schema, name), reads[1]);
         var json = JsonSerializer.SerializeToElement(result, JsonResponse.Options);
-        Assert.Equal(expectedReads == 1, json.GetProperty("comparison").GetProperty("exactMatch").GetBoolean());
+        var comparison = json.GetProperty("comparison");
+        Assert.Equal(expectedReads == 1, comparison.GetProperty("exactMatch").GetBoolean());
+        Assert.Equal(expectedReads == 1, comparison.GetProperty("tokenMatch").GetBoolean());
+        Assert.Equal(expectedReads == 1, json.GetProperty("diff").GetProperty("totalHunkCount").GetInt32() == 0);
         Assert.Equal(database, json.GetProperty("right").GetProperty("database").GetString());
         Assert.Equal(connection, json.GetProperty("right").GetProperty("connection").GetString());
     }
