@@ -3,6 +3,7 @@ using System.Text.Json;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 using static SqlServerMcp.Sql.SqlMetadataService;
+using static SqlServerMcp.Core.SearchPaging;
 
 namespace SqlServerMcp.Features.Catalog;
 

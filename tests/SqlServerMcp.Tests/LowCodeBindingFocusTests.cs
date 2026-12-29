@@ -5,7 +5,7 @@ using ModelContextProtocol.Server;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Extensions.LowCode;
 using SqlServerMcp.Infrastructure;
-using SqlServerMcp.Tools;
+using SqlServerMcp.Mcp;
 
 namespace SqlServerMcp.Tests;
 
@@ -14,10 +14,9 @@ public sealed class LowCodeBindingFocusTests
     [Fact]
     public void ToolExposesOptionalFieldsWithoutMovingTheCancellationToken()
     {
-        using var services = new ServiceCollection()
-            .AddScoped<SqlServerToolService>(_ => throw new InvalidOperationException()).BuildServiceProvider();
-        var method = typeof(V4Tools).GetMethod(nameof(V4Tools.InspectLowcodePage))!;
-        var tool = McpServerTool.Create(method, (object?)null, new McpServerToolCreateOptions { Services = services });
+        var definition = LowCodeTools.Definitions.Single(d => d.Policy.Name == "inspect_lowcode_page");
+        var method = definition.Handler.Method;
+        var tool = definition.Create(["lab"]);
         var schema = tool.ProtocolTool.InputSchema;
         var fields = schema.GetProperty("properties").GetProperty("fields");
         Assert.Contains("string", fields.GetProperty("items").GetRawText());

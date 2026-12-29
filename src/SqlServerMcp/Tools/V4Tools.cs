@@ -15,7 +15,6 @@ namespace SqlServerMcp.Tools;
 /// <summary>One stable tool catalog. Only parameter binding and authorization vary per request.</summary>
 internal static class V4Tools
 {
-    private static readonly string[] LowCode = ["SearchConfigText", "VerifyConfigPatchFile"];
 
     internal static string Instructions(ConnectionRegistry registry)
     {
@@ -35,7 +34,7 @@ internal static class V4Tools
         var groups = registry.Config.ToolGroups;
         var names = registry.Names;
         var registered = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var definition in DatabaseTools.Definitions.Concat(ValidationTools.Definitions).Concat(CatalogTools.Definitions).Concat(QueryTools.Definitions).Concat(DiagnosticTools.Definitions))
+        foreach (var definition in DatabaseTools.Definitions.Concat(LowCodeTools.Definitions).Concat(ValidationTools.Definitions).Concat(CatalogTools.Definitions).Concat(QueryTools.Definitions).Concat(DiagnosticTools.Definitions))
         {
             if (!groups.Contains(definition.Policy.Group)) continue;
             Claim(definition.Policy.Name);
@@ -43,10 +42,8 @@ internal static class V4Tools
         }
 
         // Transitional bindings for the remaining operations share the exact same policy table.
-        var methods = LowCode
-            .Select(name => typeof(SqlServerMcpTools).GetMethod(name)!)
-            .Concat(typeof(V4Tools).GetMethods(BindingFlags.Public | BindingFlags.Static)
-                .Where(m => m.IsDefined(typeof(McpServerToolAttribute))))
+        var methods = typeof(V4Tools).GetMethods(BindingFlags.Public | BindingFlags.Static)
+                .Where(m => m.IsDefined(typeof(McpServerToolAttribute)))
             .Append(typeof(SqlServerDeploymentTools).GetMethod("DeployTsqlScript")!);
         foreach (var method in methods.OrderBy(m => m.Name, StringComparer.Ordinal))
         {
@@ -71,27 +68,6 @@ internal static class V4Tools
             if (!registered.Add(name)) throw new InvalidOperationException($"Duplicate tool binding: {name}");
         }
     }
-
-    [McpServerTool(ReadOnly = true), Description("Inspect pageRef: dep:form:123 (表单), dep:query:456, menu:CODE or dyncui:Page. Use fields for specific DyncUI columns and linked scripts. " +
-        "Omit fields for a page overview. For DEP approval, inspect approval.mappings for source fields, column and argument positions. " +
-        "Check coverage. Static links do not prove execution.")]
-    public static Task<CallToolResult> InspectLowcodePage(SqlServerToolService service,
-        [Description("dep:form:<number>, dep:query:<number>, menu:<code/route/name>, dyncui:<pageName> or a returned pageRef.")] string pageRef,
-        [Description("Optional dep or dyncui. Omit when pageRef specifies the framework.")] string? framework = null,
-        CancellationToken cancellationToken = default,
-        [Description("1-32 exact, case-sensitive DyncUI field names (up to 256 characters each). " +
-            "Filters bindings before the limit of 100 per configuration. Check bindingStatus separately for page and controls.")]
-        string[]? fields = null,
-        [Description("auto focuses on requested DyncUI fields. focused requires DyncUI fields. full keeps all page evidence and still applies the binding filter.")]
-        string? detailLevel = null) => service.RunBound("inspect_lowcode_page",
-            m => m.InspectLowcodePageAsync(pageRef, framework, cancellationToken, fields, detailLevel));
-
-    [McpServerTool(ReadOnly = true), Description("Which DEP/DyncUI pages reference a field, table or procedure? Search across frameworks, then inspect_lowcode_page by pageRef. Check usable and incomplete.")]
-    public static Task<CallToolResult> TraceLowcodeReferences(SqlServerToolService service,
-        [Description("Literal name or text. Do not add SQL LIKE wildcards.")] string keyword,
-        [Description("Optional dep or dyncui. Omit to search both when enabled.")] string? framework = null,
-        int limit = 20, CancellationToken cancellationToken = default) => service.RunBound("trace_lowcode_references",
-            m => m.TraceLowcodeReferencesAsync(keyword, framework, limit, cancellationToken));
 
     [McpServerTool(ReadOnly = false, Destructive = true), Description("Execute guarded INSERT, UPDATE or DELETE in a single database. Provide sql or an absolute sqlFile, not both. Default dryRun executes then rolls back. Triggers can have external side effects.")]
     public static Task<CallToolResult> ExecuteDml(SqlServerToolService service, string? sql = null,

@@ -11,6 +11,7 @@ internal sealed record DecodedSqlFile(
 
 internal static class SqlFileTextDecoder
 {
+    internal const long MaxCompareFileBytes = 10 * 1024 * 1024;
     public const int MaxSqlFileBytes = 4 * 1024 * 1024;
     private static readonly UTF8Encoding StrictUtf8NoBom = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
     private static readonly UnicodeEncoding StrictUtf16Le = new(bigEndian: false, byteOrderMark: false, throwOnInvalidBytes: true);
@@ -24,6 +25,48 @@ internal static class SqlFileTextDecoder
             54936,
             EncoderFallback.ExceptionFallback,
             DecoderFallback.ExceptionFallback);
+    }
+
+    internal static async Task<(FileInfo File, string Text)> ReadCompareFileAsync(
+        string filePath, CancellationToken cancellationToken)
+    {
+        var file = GetReadableCompareFile(filePath);
+        var decoded = await SqlFileTextDecoder.ReadSqlFileAsync(file.FullName, cancellationToken, MaxCompareFileBytes);
+        return (file, decoded.Text);
+    }
+
+    internal static FileInfo GetReadableCompareFile(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            throw new SqlMcpException(ErrorCodes.ConfigInvalid, "filePath is required.");
+        }
+
+        if (!Path.IsPathFullyQualified(filePath))
+        {
+            throw new SqlMcpException(
+                ErrorCodes.ConfigInvalid,
+                "filePath must be an absolute path.",
+                filePath,
+                "Pass the full local path to the .sql file.");
+        }
+
+        var file = new FileInfo(filePath);
+        if (!file.Exists)
+        {
+            throw new SqlMcpException(ErrorCodes.LocalMissing, "Local compare file was not found.", file.FullName);
+        }
+
+        if (file.Length > MaxCompareFileBytes)
+        {
+            throw new SqlMcpException(
+                ErrorCodes.ConfigInvalid,
+                "Local compare file is too large.",
+                $"{file.FullName} is {file.Length} bytes; max is {MaxCompareFileBytes} bytes.",
+                "Pass a smaller SQL file.");
+        }
+
+        return file;
     }
 
     public static async Task<DecodedSqlFile> ReadSqlFileAsync(

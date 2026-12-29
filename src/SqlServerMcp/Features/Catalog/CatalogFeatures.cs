@@ -1,4 +1,5 @@
 using SqlServerMcp.Features.Batch;
+using SqlServerMcp.Features.LowCode;
 using SqlServerMcp.Features.Catalog;
 using SqlServerMcp.Sql;
 
@@ -10,6 +11,6 @@ internal static class CatalogFeatures
     {
         internal CatalogService Catalog => new(source);
         internal DependencyService Dependencies => new(source);
-        internal MetadataBatchService Batch => new(source);
+        internal MetadataBatchService Batch => new(source, source.LowCode);
     }
 }

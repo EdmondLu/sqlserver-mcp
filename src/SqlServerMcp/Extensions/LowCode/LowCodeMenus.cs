@@ -1,6 +1,6 @@
 using System.Data;
 using System.Text.Json;
-using Microsoft.Data.SqlClient;
+using SqlServerMcp.DataAccess;
 
 namespace SqlServerMcp.Extensions.LowCode;
 
@@ -70,7 +70,7 @@ internal static class LowCodeMenus
             .Concat(pageFields.Select(c => (Alias: "p", Name: c))).ToList();
         var columns = fields.Select(f => $"LEFT(CONVERT(nvarchar(max),{f.Alias}.[{f.Name}]),4001) AS [{f.Name}]").ToList();
         var matches = new List<string>();
-        var parameters = new List<SqlParameter>();
+        var parameters = new List<LowCodeParameter>();
         var keys = new Dictionary<string, string>();
         var forms = Keys("form");
         var queries = Keys("query");
@@ -84,7 +84,7 @@ internal static class LowCodeMenus
                 if (!lookup.Contains('?') && !lookup.Contains('#'))
                     matches.Add($"LEFT({url},PATINDEX(N'%[?#]%',COALESCE({url},N'')+N'?')-1)=@menu");
             }
-            parameters.Add(new SqlParameter("@menu", SqlDbType.NVarChar, 4000) { Value = lookup });
+            parameters.Add(new LowCodeParameter("@menu", SqlDbType.NVarChar, lookup, 4000));
         }
         else
         {
@@ -116,8 +116,8 @@ internal static class LowCodeMenus
 
         var order = properties.Contains("id") ? "m.[id]" : string.Join(", ", fields.Select(f =>
             $"CONVERT(nvarchar(max),{f.Alias}.[{f.Name}]) COLLATE Latin1_General_100_BIN2"));
-        parameters.Add(new SqlParameter("@skip", SqlDbType.Int) { Value = skip });
-        parameters.Add(new SqlParameter("@take", SqlDbType.Int) { Value = limit + 1 });
+        parameters.Add(new LowCodeParameter("@skip", SqlDbType.Int, skip));
+        parameters.Add(new LowCodeParameter("@take", SqlDbType.Int, limit + 1));
         return new LowCodeCommand($"""
             SELECT {string.Join(", ", columns)}
             FROM dbo.[{Table}] m
@@ -135,7 +135,7 @@ internal static class LowCodeMenus
             {
                 name = $"@k{keys.Count}";
                 keys.Add(key, name);
-                parameters.Add(new SqlParameter(name, SqlDbType.NVarChar, 4000) { Value = key });
+                parameters.Add(new LowCodeParameter(name, SqlDbType.NVarChar, key, 4000));
             }
             return name;
         }

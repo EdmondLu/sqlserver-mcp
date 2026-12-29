@@ -1,9 +1,9 @@
 using System.Data;
-using Microsoft.Data.SqlClient;
+using SqlServerMcp.DataAccess;
 
 namespace SqlServerMcp.Extensions.LowCode;
 
-internal sealed record LowCodeCommand(string Sql, SqlParameter[] Parameters);
+internal sealed record LowCodeCommand(string Sql, LowCodeParameter[] Parameters);
 internal sealed record Via(string Schema, string Name, string Target);
 
 internal sealed class LowCodeRow : Dictionary<string, string?>
@@ -20,8 +20,8 @@ internal static class LowCodeSql
     internal const string Menu = "sm_menu";
     internal const int ModuleLimit = 12;
 
-    private static SqlParameter Number(string name, int value) => new(name, SqlDbType.Int) { Value = value };
-    internal static SqlParameter Text(string name, string value) => new(name, SqlDbType.NVarChar, 512) { Value = value };
+    private static LowCodeParameter Number(string name, int value) => new(name, SqlDbType.Int, value);
+    internal static LowCodeParameter Text(string name, string value) => new(name, SqlDbType.NVarChar, value, 512);
 
     internal static LowCodeCommand Metadata(PageType[] types)
     {
@@ -67,7 +67,7 @@ internal static class LowCodeSql
         if (type.Table == DepAdapter.Form && layout.Has(type.Table, "update_time"))
             columns += ", CONVERT(nvarchar(48),p.[update_time],126) AS [p_update_time]";
         var predicates = new List<string> { "CONVERT(nvarchar(max),p.[id])=@key" };
-        var parameters = new List<SqlParameter> { Number("@take", limit + 1), Text("@key", target?.Key ?? selection.Key!) };
+        var parameters = new List<LowCodeParameter> { Number("@take", limit + 1), Text("@key", target?.Key ?? selection.Key!) };
         if (target != null)
         {
             // Menu numbers are not page IDs or titles. DyncUI names are app-scoped.
@@ -155,7 +155,7 @@ internal static class LowCodeSql
             ? $"CONVERT(nvarchar(256),{alias}.[{source.Key}])" : "CONVERT(nvarchar(256),NULL)";
         var values = available.Select((c, i) =>
             $"({i},N'{c}',CONVERT(nvarchar(max),{alias}.[{c}]) COLLATE DATABASE_DEFAULT)");
-        var parameters = new List<SqlParameter> { Number("@take", limit + 1), Number("@width", readLength) };
+        var parameters = new List<LowCodeParameter> { Number("@take", limit + 1), Number("@width", readLength) };
         var search = "";
         string predicate, position, start, priority, termIndex;
         if (keyword == null)

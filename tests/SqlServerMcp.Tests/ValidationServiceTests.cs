@@ -1,3 +1,4 @@
+using SqlServerMcp.Features.LowCode;
 using System.Text;
 using System.Text.Json;
 using SqlServerMcp.Configuration;
@@ -61,7 +62,7 @@ public sealed class ValidationServiceTests : IDisposable
         File.WriteAllText(FilePath, Script);
         var calls = new List<string>();
         using var token = new CancellationTokenSource();
-        var service = new ValidationService(_source, (target, ct) =>
+        var service = new ValidationService(_source, _source.LowCode, (target, ct) =>
         {
             Assert.Equal(token.Token, ct);
             calls.Add($"target:{target.Schema}.{target.Name}");
@@ -105,7 +106,7 @@ public sealed class ValidationServiceTests : IDisposable
         Assert.Equal(ErrorCodes.ConfigInvalid, error.ErrorCode);
         Assert.StartsWith("modules[1]", error.Message);
 
-        var service = new ValidationService(_source, (target, _) => Task.FromResult(
+        var service = new ValidationService(_source, _source.LowCode, (target, _) => Task.FromResult(
             new SqlMetadataService.ValidationTarget(target.Schema, target.Name, target.Type, true, [])),
             (schema, name, _) => Task.FromResult(new SqlMetadataService.ModuleDefinitionInfo(schema, name, "procedure",
                 "SQL_STORED_PROCEDURE", DateTime.UnixEpoch, DateTime.UnixEpoch, true, false, Script)));

@@ -34,7 +34,8 @@ public sealed partial class V4IntegrationTests
             "describe_query_result", "explain_query_plan", "read_lob",
             "find_objects", "describe_table", "get_object_overview", "profile_column", "get_module_definition",
             "search_sql_modules", "find_usage", "get_dependencies", "batch_metadata",
-            "validate_tsql", "verify_deployment_set"
+            "validate_tsql", "verify_deployment_set",
+            "search_config_text", "inspect_lowcode_page", "trace_lowcode_references", "verify_config_patch_file"
         ];
         Assert.Equal(expected.Order(StringComparer.Ordinal), migrated.Order(StringComparer.Ordinal));
         Assert.Throws<SqlMcpException>(() => ToolPolicy.For("unregistered"));

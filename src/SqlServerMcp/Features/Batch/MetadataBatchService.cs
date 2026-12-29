@@ -8,7 +8,7 @@ using static SqlServerMcp.Sql.SqlMetadataService;
 
 namespace SqlServerMcp.Features.Batch;
 
-internal sealed class MetadataBatchService(SqlMetadataService source)
+internal sealed class MetadataBatchService(SqlMetadataService source, IConfigPatchVerifier patches)
 {
     internal Task<object> BatchMetadataAsync(
         MetadataBatchRequest[] requests,
@@ -135,7 +135,7 @@ internal sealed class MetadataBatchService(SqlMetadataService source)
                     request.MaxTotalTokens,
                     request.Fields,
                     cancellationToken),
-                "verify_config_patch_file" => await source.VerifyConfigPatchFileAsync(
+                "verify_config_patch_file" => await patches.VerifyConfigPatchFileAsync(
                     request.FilePath!,
                     request.Profile,
                     request.IncludeValues ?? false,

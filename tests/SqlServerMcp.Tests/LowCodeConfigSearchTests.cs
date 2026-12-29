@@ -1,8 +1,8 @@
 using System.Data;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Extensions.LowCode;
+using SqlServerMcp.Features.LowCode;
 using SqlServerMcp.Infrastructure;
-using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
 
@@ -50,7 +50,7 @@ public sealed class LowCodeConfigSearchTests
             ["dbo.Form"] = ["script", "id", "area"],
             ["dbo.Chart"] = ["json"]
         };
-        var result = await SqlMetadataService.CollectConfigPageAsync(targets, lookup, 0, 5, (target, _) =>
+        var result = await LowCodeService.CollectConfigPageAsync(targets, lookup, 0, 5, (target, _) =>
         {
             if (target.Table == "Chart")
                 return Task.FromResult<List<object>>(["b"]);
@@ -61,7 +61,7 @@ public sealed class LowCodeConfigSearchTests
             Assert.Null(target.ContentKindColumn);
             Assert.Equal(["area"], target.LabelColumns);
             Assert.Equal("id", target.KeyColumn);
-            var query = SqlMetadataService.ConfigMatchQuery(target, ["find"], 8, null, false, 240, 1000);
+            var query = LowCodeService.ConfigMatchQuery(target, ["find"], 8, null, false, 240, 1000);
             Assert.DoesNotContain("[title]", query.Sql);
             Assert.DoesNotContain("[changedAt]", query.Sql);
             LowCodeAnalysisTests.ParseSql(query.Sql);
@@ -90,7 +90,7 @@ public sealed class LowCodeConfigSearchTests
         var all = new List<object>();
         foreach (var limit in new[] { 1, 3, 2, 2 })
         {
-            var page = await SqlMetadataService.CollectConfigPageAsync(sources, lookup, all.Count, limit, Read);
+            var page = await LowCodeService.CollectConfigPageAsync(sources, lookup, all.Count, limit, Read);
             Assert.Equal(limit, page.Items.Length);
             Assert.Equal(limit, page.Coverage.Sum(c => c.Returned));
             if (all.Count == 0)
@@ -126,13 +126,13 @@ public sealed class LowCodeConfigSearchTests
             new() { Profile = "dyncui", Table = "B", TextColumn = "script" }
         ];
         var lookup = targets.ToDictionary(t => "dbo." + t.Table, _ => new HashSet<string> { "script" });
-        var page = await SqlMetadataService.CollectConfigPageAsync(targets, lookup, 0, 1,
+        var page = await LowCodeService.CollectConfigPageAsync(targets, lookup, 0, 1,
             (t, _) => t.Table == "A" ? throw new SqlMcpException(ErrorCodes.SqlInvalidColumn, "gone", sqlErrorNumber: 207)
                 : Task.FromResult<List<object>>(["ok"]));
         Assert.Equal("ok", Assert.Single(page.Items));
         Assert.Equal("schema_changed", page.Coverage[0].Status);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            SqlMetadataService.CollectConfigPageAsync(targets, lookup, 0, 1, (_, _) => throw new OperationCanceledException()));
+            LowCodeService.CollectConfigPageAsync(targets, lookup, 0, 1, (_, _) => throw new OperationCanceledException()));
     }
 
     [Fact]
@@ -141,7 +141,7 @@ public sealed class LowCodeConfigSearchTests
         const string term = "needle%'[_]";
         foreach (var target in LowCodeCatalog.Build(["dep", "dyncui"]).Targets)
         {
-            var query = SqlMetadataService.ConfigMatchQuery(target, [term, "next"], 10, "usable", true, 240, 200);
+            var query = LowCodeService.ConfigMatchQuery(target, [term, "next"], 10, "usable", true, 240, 200);
             Assert.DoesNotContain(term, query.Sql);
             Assert.Contains(query.Parameters, p => p.SqlDbType == SqlDbType.NVarChar && term.Equals(p.Value));
             Assert.Contains("CHARINDEX(n.needle,c.body)", query.Sql);

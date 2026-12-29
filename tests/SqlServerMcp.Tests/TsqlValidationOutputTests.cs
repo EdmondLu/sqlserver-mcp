@@ -1,3 +1,4 @@
+using SqlServerMcp.Features.LowCode;
 using System.Text.Json;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Features.Validation;
@@ -84,7 +85,7 @@ public sealed class TsqlValidationOutputTests
     {
         var options = new SqlServerMcpOptions { Server = "localhost", Database = "SampleDb", CredentialTarget = "fake" };
         var source = new SqlMetadataService(options, new SqlConnectionFactory(options, new RejectCredentials()), new ReadonlySqlGuard(options));
-        return new ValidationService(source, loadTarget, source.GetModuleDefinitionCoreAsync);
+        return new ValidationService(source, source.LowCode, loadTarget, source.GetModuleDefinitionCoreAsync);
     }
 
     private sealed class RejectCredentials : IWindowsCredentialReader

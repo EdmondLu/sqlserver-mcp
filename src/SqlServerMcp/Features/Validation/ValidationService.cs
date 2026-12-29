@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Core.Validation;
+using SqlServerMcp.Features.LowCode;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 using static SqlServerMcp.Features.Validation.DeploymentAssessment;
@@ -16,12 +17,13 @@ internal static class ValidationExtensions
     // Reuse the request's bound metadata source without making Sql depend on Features.
     extension(SqlMetadataService source)
     {
-        internal ValidationService Validation => new(source, source.GetValidationTargetAsync, source.GetModuleDefinitionCoreAsync);
+        internal ValidationService Validation => new(source, source.LowCode, source.GetValidationTargetAsync, source.GetModuleDefinitionCoreAsync);
     }
 }
 
 internal sealed class ValidationService(
     SqlMetadataService source,
+    IConfigPatchVerifier patches,
     Func<TsqlModuleTarget, CancellationToken, Task<SqlMetadataService.ValidationTarget>> loadTarget,
     Func<string, string, CancellationToken, Task<SqlMetadataService.ModuleDefinitionInfo>> readModule)
 {
@@ -759,7 +761,7 @@ internal sealed class ValidationService(
             string patchDatabase = source.ComparisonDatabase;
             try
             {
-                result = await source.VerifyConfigPatchFileAsync(
+                result = await patches.VerifyConfigPatchFileAsync(
                     configPatch.FilePath,
                     configPatch.Profile,
                     includeValues: includeDiff,

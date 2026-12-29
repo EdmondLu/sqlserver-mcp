@@ -1,5 +1,6 @@
 using System.Text.Json;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Features.LowCode;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 
@@ -193,28 +194,21 @@ public sealed class ConfigTextSearchTests
 
     private static async Task<JsonElement> VerifyAsync(string script, Func<string, List<string?>> read)
     {
-        var options = new SqlServerMcpOptions { Server = "localhost", Database = "SampleDb", CredentialTarget = "fake" };
-        options.TextSearch.Targets =
+        TextSearchTargetOptions[] targets =
         [
             new() { Table = "pb_web_form", TextColumn = "list_sql", KeyColumn = "no" },
             new() { Table = "pb_web_form", TextColumn = "list_count_sql", KeyColumn = "no", UpdatedByColumn = "edited_by", LabelColumns = ["title"] },
             new() { Table = "pb_web_form", TextColumn = "disabled_text", Enabled = false }
         ];
-        var factory = new SqlConnectionFactory(options, new RejectCredentials());
-        var service = new SqlMetadataService(options, factory, new ReadonlySqlGuard(options));
-        var result = await service.VerifyConfigPatchFileAsync("patch.sql", script, "default", false, CancellationToken.None,
-            (sql, parameters, _) =>
-            {
-                Assert.Equal("2133", Assert.Single(parameters).Value);
-                return Task.FromResult(read(sql));
-            });
-        Assert.Equal(0, factory.CredentialReadCount);
+        var service = LowCodeServiceTests.Service((sql, parameters) =>
+        {
+            var locator = Assert.Single(parameters);
+            Assert.Equal("2133", locator.Value);
+            Assert.Equal(4000, locator.Size);
+            return LowCodeServiceTests.Rows(["current_value"], read(sql).Select(value => new object?[] { value }).ToArray());
+        }, targets);
+        var result = await service.VerifyConfigPatchAsync("patch.sql", script, "default", false, CancellationToken.None);
         return JsonSerializer.SerializeToElement(result, JsonResponse.Options);
-    }
-
-    private sealed class RejectCredentials : IWindowsCredentialReader
-    {
-        public WindowsCredential ReadGenericCredential(string target) => throw new InvalidOperationException("Unexpected credential access.");
     }
 
     [Theory]
@@ -225,7 +219,7 @@ public sealed class ConfigTextSearchTests
     [InlineData("plain text", "text")]
     public void DetectContentKind_ClassifiesCommonConfigText(string text, string expectedKind)
     {
-        Assert.Equal(expectedKind, SqlMetadataService.DetectContentKind(text));
+        Assert.Equal(expectedKind, LowCodeService.DetectContentKind(text));
     }
 
     [Fact]
@@ -255,11 +249,11 @@ public sealed class ConfigTextSearchTests
     [Fact]
     public void FindTextSearchMatch_PrefersTextThenMetadataColumns()
     {
-        var match = SqlMetadataService.FindTextSearchMatch(
+        var match = LowCodeService.FindTextSearchMatch(
             ["reserve"],
             [
-                new SqlMetadataService.TextSearchMatchInput("sql_text", "text", "SELECT 1"),
-                new SqlMetadataService.TextSearchMatchInput("sql_name", "name", "reserve 保存句柄")
+                new LowCodeService.TextSearchMatchInput("sql_text", "text", "SELECT 1"),
+                new LowCodeService.TextSearchMatchInput("sql_name", "name", "reserve 保存句柄")
             ]);
 
         Assert.NotNull(match);
@@ -272,7 +266,7 @@ public sealed class ConfigTextSearchTests
     [Fact]
     public void BuildTextSearchSnippet_UsesOneBasedMatchPosition()
     {
-        var snippet = SqlMetadataService.BuildTextSearchSnippet(
+        var snippet = LowCodeService.BuildTextSearchSnippet(
             "before before reserve after after",
             matchStart: 15,
             matchLength: 7,
@@ -295,7 +289,7 @@ public sealed class ConfigTextSearchTests
             ["dbo.Config"] = ["id", "script", "usable"]
         };
 
-        Assert.Equal("usable", SqlMetadataService.FindUsableColumn(target, lookup));
+        Assert.Equal("usable", LowCodeService.FindUsableColumn(target, lookup));
     }
 
     [Fact]
@@ -312,6 +306,6 @@ public sealed class ConfigTextSearchTests
             ["dbo.Config"] = ["id", "script"]
         };
 
-        Assert.Null(SqlMetadataService.FindUsableColumn(target, lookup));
+        Assert.Null(LowCodeService.FindUsableColumn(target, lookup));
     }
 }

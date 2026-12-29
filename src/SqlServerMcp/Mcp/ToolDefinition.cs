@@ -52,6 +52,8 @@ internal static class ToolSchema
             // When the old signature has neither target field, both were appended in required order.
             targetFields = targetRequired;
         }
+        if (policy.Name is "inspect_lowcode_page" or "trace_lowcode_references")
+            targetFields = targetRequired;
         foreach (var key in targetFields)
         {
             var isConnection = key is "connection" or "otherConnection";
