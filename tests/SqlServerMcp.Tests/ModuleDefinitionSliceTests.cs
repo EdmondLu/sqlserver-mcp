@@ -1,7 +1,7 @@
-using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
+using SqlServerMcp.Runtime;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -219,16 +219,8 @@ public sealed class ModuleDefinitionSliceTests
     [Fact]
     public void EnsureQueryResultBudget_AppliesMaxResultMbToLargeModulePayloads()
     {
-        var options = new SqlServerMcpOptions
-        {
-            Server = "localhost",
-            Database = "SampleDb",
-            CredentialTarget = "fake",
-            Limits = new LimitOptions { MaxResultMb = 1 }
-        };
-        var factory = new SqlConnectionFactory(options, new StubCredentialReader());
-        var service = new SqlMetadataService(options, factory,
-            new ReadonlySqlGuard(options), ToolResponse.GetSuccessPayloadLengthBytes);
+        var options = TestTarget.Create(limits: new() { MaxResultMb = 1 });
+        var service = new SqlBackend(options, new StubCredentialReader(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
 
         var largePayload = new { definition = new string('A', 1_100_000) };
         var ex = Assert.Throws<SqlMcpException>(() => service.EnsureQueryResultBudget(

@@ -23,19 +23,16 @@ public sealed class WriteServiceTests : IDisposable
     private const string CreateType = "CREATE TYPE dbo.ItemList AS TABLE (Id int NOT NULL);";
     private const string AlterTable = "ALTER TABLE dbo.Items ADD Label nvarchar(50) NULL;";
     private readonly string _directory = Path.Combine(Path.GetTempPath(), $"write-test-{Guid.NewGuid():N}");
-    private readonly SqlServerMcpOptions _options = new()
-    {
-        Server = "offline.invalid", Database = "Example", ConnectionName = "test", CredentialTarget = "unused",
-        Policy = new DatabasePolicy("sample", new PermissionProfile
-        {
-            Permissions = ["PROCEDURE", "EXECUTE", "INSERT", "TYPE", "ALTER TABLE"], AllowedProcedures = ["dbo.Sample"]
-        }, []),
-        Limits = new LimitOptions { CommandTimeoutSeconds = 9, LockTimeoutMs = 123 },
-        Deployment = new DeploymentOptions { AllowModuleDeployment = true, AllowAdditiveTableDdl = true, WritableDatabases = ["Example"] }
-    };
+    private readonly CompiledTarget _options;
     private readonly RecordingConnection _db = new();
 
-    public WriteServiceTests() => _options.Deployment.NormalizeAndValidate(_directory, ["Example"], false);
+    public WriteServiceTests() => _options = TestTarget.Create("Example", "test",
+        profile: new()
+        {
+            Permissions = ["PROCEDURE", "EXECUTE", "INSERT", "TYPE", "ALTER TABLE"], AllowedProcedures = ["dbo.Sample"]
+        },
+        limits: new() { CommandTimeoutSeconds = 9, LockTimeoutMs = 123 },
+        configPath: Path.Combine(_directory, "config.json"));
 
     public void Dispose()
     {
@@ -58,7 +55,7 @@ public sealed class WriteServiceTests : IDisposable
         });
 
     private Task<object> Deploy(bool dryRun = false, string script = Script) =>
-        new DeploymentService(_options, _db, new DdlDeploymentSqlGuard(_options), db => _db.Trace.Add($"clear:{db}"))
+        new DeploymentService(_options, _db, new DdlDeploymentSqlGuard(_options), () => _db.Trace.Add("clear"))
             .DeployTsqlScriptAsync("Example", null, script, dryRun, default);
 
     [Theory]
@@ -136,6 +133,8 @@ public sealed class WriteServiceTests : IDisposable
         _db.BeforeBatch = () =>
         {
             var manifest = Assert.Single(Directory.GetFiles(_directory, "*.before.json", SearchOption.AllDirectories));
+            Assert.StartsWith(Path.Combine(_directory, "logs", "module-backups", "test", "Example")
+                + Path.DirectorySeparatorChar, manifest, StringComparison.Ordinal);
             using var json = JsonDocument.Parse(File.ReadAllText(manifest));
             Assert.Equal(SqlText.ComputeSha256Hex(Script), json.RootElement.GetProperty("scriptSha256").GetString());
             var backup = Assert.Single(Directory.GetFiles(_directory, "*.before.sql", SearchOption.AllDirectories));
@@ -146,7 +145,7 @@ public sealed class WriteServiceTests : IDisposable
         Assert.Equal(2, result.GetProperty("backupFiles").GetArrayLength());
         Assert.True(result.GetProperty("modules")[0].GetProperty("changed").GetBoolean());
         Assert.Equal(["deploy:Example", "target", "begin", "setup", "before", "set", "ddl", "recheck", "commit",
-            "clear:Example", "snapshot", "dispose"], _db.Trace);
+            "clear", "snapshot", "dispose"], _db.Trace);
     }
 
     [Fact]
@@ -155,7 +154,7 @@ public sealed class WriteServiceTests : IDisposable
         var script = string.Join("\nGO\n", DropType, CreateType, AlterTable);
         var result = JsonSerializer.SerializeToElement(await Deploy(script: script));
         Assert.Equal(["deploy:Example", "target", "begin", "setup", "type", "keys", "table",
-            "drop-type", "create-type", "alter-table", "recheck", "commit", "clear:Example", "type", "keys", "table", "dispose"], _db.Trace);
+            "drop-type", "create-type", "alter-table", "recheck", "commit", "clear", "type", "keys", "table", "dispose"], _db.Trace);
         Assert.Equal(1, result.GetProperty("tables")[0].GetProperty("beforeColumnCount").GetInt32());
         Assert.Equal(2, result.GetProperty("tables")[0].GetProperty("afterColumnCount").GetInt32());
         Assert.Equal(1, result.GetProperty("tableTypes")[0].GetProperty("afterColumnCount").GetInt32());
@@ -184,7 +183,7 @@ public sealed class WriteServiceTests : IDisposable
         Assert.False(result.GetProperty("retryable").GetBoolean());
         Assert.Equal(2, result.GetProperty("backupFiles").GetArrayLength());
         Assert.Equal(["deploy:Example", "target", "begin", "setup", "before", "set", "ddl", "recheck", "commit",
-            "clear:Example", "snapshot", "dispose"], _db.Trace);
+            "clear", "snapshot", "dispose"], _db.Trace);
     }
 
     [Fact]

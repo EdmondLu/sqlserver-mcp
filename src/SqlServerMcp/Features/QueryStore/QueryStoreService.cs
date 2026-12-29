@@ -1,9 +1,9 @@
-using SqlServerMcp.DataAccess;
 using System.Data;
 using System.Data.Common;
 using System.Globalization;
 using System.Text.RegularExpressions;
-using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
+using SqlServerMcp.DataAccess;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 
@@ -11,7 +11,7 @@ namespace SqlServerMcp.Features.QueryStore;
 
 internal sealed class QueryStoreService(SqlMetadataService source, IReadonlyQueryReader reader)
 {
-    private SqlServerMcpOptions Options => source.QueryOptions;
+    private CompiledTarget Options => source.Options;
 
     public async Task<object> GetQueryStoreSummaryAsync(
         string schema, string? name, string? since, string? until, int? limit, string? sortBy,
@@ -46,7 +46,7 @@ internal sealed class QueryStoreService(SqlMetadataService source, IReadonlyQuer
             };
         }
 
-        var database = source.QueryDatabase;
+        var database = source.CurrentDatabase;
         var rows = await QueryStoreQueryAsync(sql,
             [.. QueryStoreWindowParameters(request, state.ObjectId),
              new("@snippetLen", SqlDbType.Int, request.SnippetLength),
@@ -260,7 +260,7 @@ internal sealed class QueryStoreService(SqlMetadataService source, IReadonlyQuer
     private async Task<List<T>> QueryStoreQueryAsync<T>(string sql, QueryArgument[] parameters,
         Func<DbDataReader, T> map, CancellationToken cancellationToken)
     {
-        source.QueryGuard.ValidateReadonlyQuery(sql, source.QueryDatabase);
+        source.QueryGuard.ValidateReadonlyQuery(sql);
         try
         {
             return await reader.ReadRowsAsync($"SET LOCK_TIMEOUT {Options.Limits.LockTimeoutMs};\n{sql}", parameters, map, cancellationToken);
@@ -282,7 +282,7 @@ internal sealed class QueryStoreService(SqlMetadataService source, IReadonlyQuer
 
     private void EnsureQueryStoreResultBudget(object result)
     {
-        if (source.MeasureResponse(result, Options, source.QueryLogin, database: source.QueryDatabase) + 256
+        if (source.MeasureResponse(result, Options, source.QueryLogin) + 256
             > Options.Limits.MaxResultMb * 1024L * 1024L)
         {
             throw new SqlMcpException(ErrorCodes.ResultTooLarge, "Query Store response exceeded maxResultMb.",

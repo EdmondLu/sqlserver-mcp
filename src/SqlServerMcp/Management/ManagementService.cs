@@ -13,13 +13,6 @@ public sealed record ManagementState(V4Config Config,
 
 internal enum CredentialMode { Create, Update, Delete }
 
-internal static class ManagementConflict
-{
-    internal const string Code = "MANAGEMENT_CONFLICT";
-    internal const string Message = "配置或凭据状态已变化，请刷新后核对并重试。";
-    internal static SqlMcpException Create() => new(Code, Message);
-}
-
 /// <summary>Host-neutral local administration API. Never register as an MCP tool.</summary>
 public sealed class ManagementService
 {
@@ -94,10 +87,10 @@ public sealed class ManagementService
     private async Task TestAsync(V4Config config, string connection, string database, CancellationToken cancellationToken)
     {
         var id = new TargetId(connection, database);
-        var target = ConfigCompiler.Compile(config).SingleOrDefault(t => t.Id == id);
+        var target = ConfigCompiler.Compile(config, _store.FilePath).Targets.SingleOrDefault(t => t.Id == id);
         if (target is null) throw V4Config.Invalid("Select a saved connection and database.");
         // This process owns the probe's resources, independent of any active stdio lease.
-        var executor = new TargetSqlExecutor(target.Endpoint, _vault);
+        var executor = new TargetSqlExecutor(target, _vault);
         try
         {
             await ConnectionProbeService.ProbeAsync(executor, cancellationToken);

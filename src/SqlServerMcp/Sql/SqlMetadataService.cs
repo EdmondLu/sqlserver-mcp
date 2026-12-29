@@ -30,42 +30,35 @@ public sealed partial class SqlMetadataService
         _ => null
     };
 
-    private readonly SqlServerMcpOptions _options;
-    private readonly SqlConnectionFactory _connectionFactory;
+    private readonly CompiledTarget _options;
+    private readonly TargetSqlExecutor _executor;
+    private readonly TextSearchOptions _textSearch;
     private readonly ReadonlySqlGuard _sqlGuard;
-    private readonly DdlDeploymentSqlGuard _deploymentGuard;
+    internal DdlDeploymentSqlGuard DeploymentGuard { get; }
     internal TargetMetadataCache<UsageModuleSource, DependencyEdge> MetadataCache { get; } = new();
 
-    public SqlMetadataService(
-        SqlServerMcpOptions options,
-        SqlConnectionFactory connectionFactory,
-        ReadonlySqlGuard sqlGuard,
-        MeasureResponse measureResponse,
-        DdlDeploymentSqlGuard? deploymentGuard = null)
+    internal SqlMetadataService(TargetSqlExecutor executor, TextSearchOptions textSearch, MeasureResponse measureResponse)
     {
-        _options = options;
-        _connectionFactory = connectionFactory;
-        Reader = new SqlQueryReader(connectionFactory.Executor, options.Limits.MaxCommandTimeoutSeconds);
-        MeasureResponse = measureResponse ?? throw new ArgumentNullException(nameof(measureResponse));
-        LowCodeReader = new LowCodeReader(connectionFactory.OpenConnectionAsync, options.Limits);
-        _sqlGuard = sqlGuard;
-        _deploymentGuard = deploymentGuard ?? new DdlDeploymentSqlGuard(options);
+        _executor = executor;
+        _options = executor.Target;
+        _textSearch = textSearch;
+        Reader = new SqlQueryReader(executor, _options.Limits.MaxCommandTimeoutSeconds);
+        MeasureResponse = measureResponse;
+        LowCodeReader = new LowCodeReader(executor);
+        _sqlGuard = new ReadonlySqlGuard(_options);
+        DeploymentGuard = new DdlDeploymentSqlGuard(_options);
     }
 
-    internal SqlServerMcpOptions Options => _options;
-    internal MeasureResponse MeasureResponse { get; }
-    internal SqlQueryReader Reader { get; }
-    internal SqlServerMcpOptions QueryOptions => _options;
-    internal ReadonlySqlGuard QueryGuard => _sqlGuard;
-    internal string QueryDatabase => _connectionFactory.CurrentDatabase;
-    internal string? QueryLogin => _connectionFactory.CachedUserName;
-
-
-    internal string CurrentDatabase => _connectionFactory.CurrentDatabase;
+    internal CompiledTarget Options => _options;
+    internal TargetSqlExecutor Executor => _executor;
+    internal string CurrentDatabase => _options.Database;
 
     internal void ClearMetadataCaches() => MetadataCache.Clear();
 
-    internal void ClearDatabaseMetadataCaches(string database) => MetadataCache.Clear(database);
+    internal MeasureResponse MeasureResponse { get; }
+    internal SqlQueryReader Reader { get; }
+    internal ReadonlySqlGuard QueryGuard => _sqlGuard;
+    internal string? QueryLogin => _executor.CachedUserName;
 
     internal static (string Sql, List<QueryArgument> Parameters) BuildFindObjectsQuery(FindObjectsFilter filter)
     {
@@ -175,12 +168,7 @@ public sealed partial class SqlMetadataService
         ReadObjectCandidatesAsync(
             string name, string? schema, string[]? objectTypes, int? limit, CancellationToken cancellationToken)
     {
-        var (resolvedDatabase, requestedSchema, requestedName) = _options.ResolveQualifiedObject(
-            null,
-            schema,
-            name,
-            "dbo",
-            _connectionFactory.CurrentDatabase);
+        var (_, requestedSchema, requestedName) = _options.ResolveQualifiedObject(null, schema, name);
         if (!IsSafeIdentifier(requestedSchema) || !IsSafeIdentifier(requestedName))
         {
             throw new SqlMcpException(
@@ -189,7 +177,6 @@ public sealed partial class SqlMetadataService
                 name);
         }
 
-        using var _ = _connectionFactory.UseDatabase(resolvedDatabase);
         var effectiveLimit = Math.Clamp(limit ?? 10, 1, 50);
         var typeCodes = ObjectTypeMapper.MapAllTypes(objectTypes);
         var parameters = new List<QueryArgument>();
@@ -253,7 +240,7 @@ public sealed partial class SqlMetadataService
     {
         if (sqlErrorNumber == 208)
         {
-            if (_options.Policy?.Has(SqlPermission.ViewDefinition) == false) return [];
+            if (!_options.Policy.Has(SqlPermission.ViewDefinition)) return [];
             var quotedReference = QuotedReferenceRegex.Match(message);
             if (!quotedReference.Success)
             {
@@ -277,17 +264,16 @@ public sealed partial class SqlMetadataService
             return [];
         }
 
-        var currentDatabase = _connectionFactory.CurrentDatabase;
-        var suggestions = await GetReferencedColumnSuggestionsAsync(invalidColumns, sql, lineNumber, currentDatabase,
-            _options, async batch =>
+        var currentDatabase = _options.Database;
+        var suggestions = await GetReferencedColumnSuggestionsAsync(invalidColumns, sql, lineNumber, _options,
+            async objects =>
             {
-                var (scopedSql, scopedParameters) = BuildReferencedObjectColumnsQuery(batch.Objects);
-                using var _ = _connectionFactory.UseDatabase(batch.Database);
+                var (scopedSql, scopedParameters) = BuildReferencedObjectColumnsQuery(objects);
                 return await Reader.QueryAsync(
                     scopedSql,
                     scopedParameters,
                     reader => (
-                        Database: (string?)batch.Database,
+                        Database: (string?)currentDatabase,
                         Schema: reader.GetString("schema_name"),
                         ObjectName: reader.GetString("object_name"),
                         ColumnName: reader.GetString("column_name")),
@@ -814,10 +800,8 @@ public sealed partial class SqlMetadataService
                 .ToArray());
     }
 
-    internal string ComparisonDatabase => _connectionFactory.CurrentDatabase;
-
     internal (string Database, string Schema, string Name) ResolveComparisonTarget(string? schema, string name)
-        => _options.ResolveQualifiedObject(ComparisonDatabase, schema, name);
+        => _options.ResolveQualifiedObject(CurrentDatabase, schema, name);
 
     internal int ResolveCommandTimeoutSeconds(int? requested)
     {
@@ -1026,7 +1010,7 @@ public sealed partial class SqlMetadataService
     }
 
     internal Task<DependencyEdge[]> LoadDependencyEdgesAsync(CancellationToken cancellationToken) =>
-        MetadataCache.GetDependenciesAsync(_connectionFactory.CurrentDatabase, LoadAllDependencyEdgesAsync, cancellationToken);
+        MetadataCache.GetDependenciesAsync(LoadAllDependencyEdgesAsync, cancellationToken);
 
     private async Task<DependencyEdge[]> LoadAllDependencyEdgesAsync(CancellationToken cancellationToken)
     {
@@ -1070,7 +1054,7 @@ public sealed partial class SqlMetadataService
         bool incoming,
         CancellationToken cancellationToken)
     {
-        if (MetadataCache.GetFreshDependencies(_connectionFactory.CurrentDatabase) is { } edges)
+        if (MetadataCache.GetFreshDependencies() is { } edges)
         {
             return edges
                 .Where(edge => incoming
@@ -1255,7 +1239,7 @@ public sealed partial class SqlMetadataService
     }
 
     internal Task<UsageModuleSource[]> LoadModuleCatalogAsync(CancellationToken cancellationToken) =>
-        MetadataCache.GetModulesAsync(_connectionFactory.CurrentDatabase, LoadAllModuleSourcesAsync,
+        MetadataCache.GetModulesAsync(LoadAllModuleSourcesAsync,
             LoadModuleCatalogVersionsAsync, cancellationToken);
 
     private async Task<Dictionary<int, DateTime>> LoadModuleCatalogVersionsAsync(
@@ -1321,9 +1305,7 @@ public sealed partial class SqlMetadataService
     }
 
     // The same catalog may exist on several replicas. Bind both cursor formats to the route.
-    internal string CursorDatabase => _options.Policy is null
-        ? _connectionFactory.CurrentDatabase
-        : $"{_options.ConnectionName}\n{_options.Server}\n{_connectionFactory.CurrentDatabase}";
+    internal string CursorDatabase => $"{_options.ConnectionName}\n{_options.Server}\n{_options.Database}";
 
     private Core.SearchPaging Paging => new(CursorDatabase, JsonResponse.Options);
     internal string EncodeCursor(int offset, string fingerprint) => Paging.EncodeCursor(offset, fingerprint);
@@ -2036,7 +2018,7 @@ public sealed partial class SqlMetadataService
     {
         // Reserve room for the final elapsed-time/timestamp context, which is added after this check.
         var measured = MeasureResponse(result, _options,
-            _connectionFactory.CachedUserName, database: _connectionFactory.CurrentDatabase);
+            _executor.CachedUserName);
         new Core.ResponseBudget(_options.Limits.MaxResultMb).EnsureFits(measured, reserveBytes: 256, hint: hint);
     }
 
@@ -2085,10 +2067,10 @@ public sealed partial class SqlMetadataService
 
     internal async Task<object> ValidateTextSearchTargetsAsync(bool hasViewDefinition, CancellationToken cancellationToken)
     {
-        if (!hasViewDefinition || _options.Policy?.Has(SqlPermission.ViewDefinition) == false)
+        if (!hasViewDefinition || !_options.Policy.Has(SqlPermission.ViewDefinition))
             return new { skipped = true, checkedTargetCount = 0, reason = "VIEW DEFINITION is required for column validation." };
 
-        var enabledTargets = _options.TextSearch.Targets
+        var enabledTargets = _textSearch.Targets
             .Where(target => target.Enabled)
             .ToArray();
 
@@ -2133,7 +2115,7 @@ public sealed partial class SqlMetadataService
         };
     }
 
-    internal LowCodeTarget LowCodeTarget => new(_options.ConnectionName, _connectionFactory.CurrentDatabase,
-        Paging, _options.TextSearch, _options.Limits, _options.Policy);
+    internal LowCodeTarget LowCodeTarget => new(_options.ConnectionName, _options.Database,
+        Paging, _textSearch, _options.Limits, _options.Policy);
     internal ILowCodeReader LowCodeReader { get; }
 }

@@ -96,7 +96,7 @@ public sealed class V4Config
             {
                 if (string.IsNullOrWhiteSpace(db) || db.Length > 128 || db != db.Trim() ||
                     db.Any(c => char.IsControl(c) || "[]:;".Contains(c)) ||
-                    SecurityOptions.SystemDatabases.Contains(db) || !dbNames.Add(db) || binding is null)
+                    DatabasePolicy.SystemDatabases.Contains(db) || !dbNames.Add(db) || binding is null)
                     throw Invalid($"Invalid, duplicate or system database on '{name}'.");
                 if (!profiles.ContainsKey(binding.Profile))
                     throw Invalid($"Unknown profile on '{name}/{db}'.");

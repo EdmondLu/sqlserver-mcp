@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 
@@ -11,32 +12,45 @@ namespace SqlServerMcp.Tests;
 
 public sealed class ReadonlyGuardCorpusTests
 {
-    public enum Profile { Local, Cross, Linked, NoDmv, ServerDmv, SystemDb, Standalone, AllowList }
+    public enum Profile { Local, Cross, Linked, NoDmv, ServerDmv, SingleDatabase, PlanPeers }
 
-    private static ReadonlySqlGuard Guard(Profile profile) => new(new SqlServerMcpOptions
+    private static ReadonlySqlGuard Guard(Profile profile, string database)
     {
-        Server = "corpus.invalid",
-        Database = "HomeDb",
-        CredentialTarget = "unused",
-        AllowedDatabases = ["ReadDb", "PlanDb"],
-        Security = new SecurityOptions
+        var databases = new Dictionary<string, DatabaseBinding>
         {
-            AllowCrossDatabase = profile is Profile.Cross or Profile.SystemDb or Profile.AllowList,
-            AllowSystemDatabases = profile == Profile.SystemDb,
-            AllowDmvQueries = profile != Profile.NoDmv,
-            AllowServerLevelDmv = profile == Profile.ServerDmv,
-            LinkedReadServers = profile == Profile.Linked ? ["SampleLink"] : [],
-            CrossDatabasePolicies = profile is Profile.Standalone or Profile.AllowList ? null :
-                new Dictionary<string, DatabasePolicy>(StringComparer.Ordinal)
-                {
-                    ["HomeDb"] = new("home", new() { Permissions = ["SELECT", "SHOWPLAN"] }, []),
-                    ["ReadDb"] = new("read", new() { Permissions = ["SELECT"] }, []),
-                    ["PlanDb"] = new("plan", new() { Permissions = ["SELECT", "SHOWPLAN"] }, []),
-                    ["ClosedDb"] = new("closed", new() { Permissions = ["VIEW DEFINITION"] }, []),
-                    ["master"] = new("system", new() { Permissions = ["SELECT", "SHOWPLAN"] }, [])
-                }
+            [database] = new() { Profile = "current" }
+        };
+        if (profile != Profile.SingleDatabase)
+        {
+            databases.Add("ReadDb", new() { Profile = profile == Profile.PlanPeers ? "plan" : "read" });
+            databases.Add("PlanDb", new() { Profile = "plan" });
+            databases.Add("ClosedDb", new() { Profile = "metadata-only" });
         }
-    });
+
+        var config = new V4Config
+        {
+            ConfigVersion = 1,
+            Profiles = new()
+            {
+                ["current"] = new()
+                {
+                    Permissions = ["SELECT", "SHOWPLAN"],
+                    AllowCrossDatabase = profile is Profile.Cross or Profile.PlanPeers,
+                    AllowDmvQueries = profile != Profile.NoDmv,
+                    AllowServerLevelDmv = profile == Profile.ServerDmv,
+                    LinkedReadServers = profile == Profile.Linked ? ["SampleLink"] : []
+                },
+                ["read"] = new() { Permissions = ["SELECT"] },
+                ["plan"] = new() { Permissions = ["SELECT", "SHOWPLAN"] }
+            },
+            Connections = new()
+            {
+                ["corpus"] = new() { Server = "corpus.invalid", CredentialId = "unused", Databases = databases }
+            }
+        };
+        var catalog = ConfigCompiler.Compile(config, "test.json");
+        return new ReadonlySqlGuard(catalog.Targets.Single(t => t.Database == database));
+    }
 
     [Fact]
     public void OriginalCorpusHasNoMissingOrDuplicateInputs()
@@ -46,19 +60,19 @@ public sealed class ReadonlyGuardCorpusTests
         Assert.Distinct(inputs);
     }
 
-    // Snapshots recorded on 7ca41b9, in query / showplan / batch order.
+    // Snapshots from 7ca41b9 with compiled V4 profiles, in query / showplan / batch order.
     // A = allowed, R = guard rejection, P = parse failure. The SHA-256 covers
     // the complete diagnostics for all three calls, including nulls for successes.
     [Theory]
     [MemberData(nameof(Cases))]
-    public void MatchesOriginalGuard(string sql, string expected, Profile profile, string? database)
+    public void MatchesOriginalGuard(string sql, string expected, Profile profile, string database)
     {
-        var (actual, diagnostics) = Observe(Guard(profile), sql, database);
+        var (actual, diagnostics) = Observe(Guard(profile, database), sql);
         Assert.True(expected == actual,
-            $"{profile} (database={database ?? "<default>"})\n{sql}\nExpected {expected}\nActual {actual}\n{diagnostics}");
+            $"{profile} (database={database})\n{sql}\nExpected {expected}\nActual {actual}\n{diagnostics}");
     }
 
-    private static (string Summary, string Diagnostics) Observe(ReadonlySqlGuard guard, string sql, string? database)
+    private static (string Summary, string Diagnostics) Observe(ReadonlySqlGuard guard, string sql)
     {
         // ScriptDom localizes its parser errors. Change only this test's execution context.
         var culture = CultureInfo.CurrentCulture;
@@ -68,9 +82,9 @@ public sealed class ReadonlyGuardCorpusTests
             CultureInfo.CurrentCulture = CultureInfo.CurrentUICulture = CultureInfo.InvariantCulture;
             var results = new[]
             {
-                Check(() => guard.ValidateReadonlyQuery(sql, database)),
-                Check(() => guard.ValidateShowplanQuery(sql, database)),
-                Check(() => guard.ValidateReadonlyBatch(sql, database))
+                Check(() => guard.ValidateReadonlyQuery(sql)),
+                Check(() => guard.ValidateShowplanQuery(sql)),
+                Check(() => guard.ValidateReadonlyBatch(sql))
             };
             var status = string.Concat(results.Select(r => r.Status));
             var json = JsonSerializer.Serialize(results.Select(r => r.Error));
@@ -112,7 +126,7 @@ public sealed class ReadonlyGuardCorpusTests
         };
     }
 
-    private sealed record Sample(string Sql, string Expected, Profile Profile = Profile.Local, string? Database = null);
+    private sealed record Sample(string Sql, string Expected, Profile Profile = Profile.Local, string Database = "HomeDb");
 
     public static IEnumerable<object?[]> Cases() =>
         Samples().Select(s => new object?[] { s.Sql, s.Expected, s.Profile, s.Database });
@@ -130,6 +144,8 @@ public sealed class ReadonlyGuardCorpusTests
     private const string ReadDbQualifier = "RRR rXvrbOWmXOWBceRsTJveFDgFzU4rL9+P8aeLPyX8Txg=";
     private const string CaseMismatch = "RRR yybNL5FNB3+nFjn6f/jfkobbeH2ScCbRfcUshFLiTzk=";
     private const string ServerQualifier = "RRR hOybreqVBSMjTW6oOlovCUfJwNb64NOT9rl/dj7eGjE=";
+    private const string SystemDatabase = "RRR uPcRzxdYtzOALHNPbywSE2a0X1qOTheh9fAq4qwJR0A=";
+    private const string QualifiedXmlColumn = "RRR o22PCa9UM15n1arIrm+fJpjge2ZZLLIwsDg2elVr4hk=";
     private const string GlobalTemp = "RRR AhKt1NFTG5GSfvmkclK3X61Ao/w3vETkaOiwZcAqlZo=";
     private const string AmbiguousValue = "RRR Uz1WdJQfgg4jJ68nSlvWL3ln4+or4UsD2CdMDuG7W+4=";
     private const string AmbiguousQuery = "RRR DSd7qNboJZL0SQH9s9tGa4xB0WgrowipwYS352gSLAA=";
@@ -232,18 +248,18 @@ public sealed class ReadonlyGuardCorpusTests
         }
 
         yield return new("SELECT * FROM [HomeDb].[dbo].[Items]", CurrentDatabase);
-        yield return new("SELECT * FROM [HomeDb].[dbo].[Items]", CurrentDatabase, Database: " ");
+        yield return new("SELECT * FROM [HomeDb].[dbo].[Items]", CurrentDatabase, Profile.SingleDatabase);
         yield return new("SELECT * FROM [HomeDb].[dbo].[Items]",
-            "RRR MxsgsFeplOMBMnwqbY7NuAmpdlxrsqpr6j0CCw0H2EA=", Database: "ReadDb");
+            "RRR MxsgsFeplOMBMnwqbY7NuAmpdlxrsqpr6j0CCw0H2EA=", Profile.SingleDatabase, "ReadDb");
         yield return new("SELECT * FROM ReadDb.dbo.Items",
-            "RRR uKWOtYf+AlBRCC3VNI6nxWhgheiS/VVDuy1k1CKelUo=", Database: "ReadDb");
+            "RRR uKWOtYf+AlBRCC3VNI6nxWhgheiS/VVDuy1k1CKelUo=", Profile.SingleDatabase, "ReadDb");
         yield return new("SELECT * FROM ReadDb.dbo.Items", ReadDbQualifier);
-        yield return new("SELECT * FROM ReadDb.dbo.Items", ReadDbQualifier, Database: "readdb");
+        yield return new("SELECT * FROM ReadDb.dbo.Items", ReadDbQualifier, Profile.SingleDatabase, "readdb");
         yield return new("SELECT * FROM HomeDb..Items", Allowed, Profile.Cross);
-        yield return new("SELECT * FROM ReadDb.dbo.Items", ReadDbQualifier, Profile.Standalone);
-        yield return new("SELECT * FROM ReadDb.dbo.Items", Allowed, Profile.AllowList);
+        yield return new("SELECT * FROM ReadDb.dbo.Items", ReadDbQualifier, Profile.SingleDatabase);
+        yield return new("SELECT * FROM ReadDb.dbo.Items", Allowed, Profile.PlanPeers);
         yield return new("SELECT * FROM readdb.dbo.Items", CaseMismatch, Profile.Cross);
-        yield return new("SELECT * FROM readdb.dbo.Items", CaseMismatch, Profile.AllowList);
+        yield return new("SELECT * FROM readdb.dbo.Items", CaseMismatch, Profile.PlanPeers);
         yield return new("SELECT * FROM OtherDb.dbo.Items",
             "RRR ZVXzmJnU0o9FkXgYk1B83uAKnu2Cq4inZPKm1TGR6u4=", Profile.Cross);
         yield return new("SELECT * FROM [ ].dbo.Items",
@@ -256,9 +272,8 @@ public sealed class ReadonlyGuardCorpusTests
             "PPP Ir9xuOxBxy0MsXUypbfARQvSb3Qab+zrnANUzpTrXVM=", Profile.Cross);
         yield return new("SELECT Link.PlanDb.dbo.fn(1)",
             "RRR ZEy6jqEy0C9lVDcK59Msm/7yFqFahM8JR7vTWwvi70E=", Profile.Cross);
-        yield return new("SELECT * FROM master.sys.objects",
-            "RRR uPcRzxdYtzOALHNPbywSE2a0X1qOTheh9fAq4qwJR0A=", Profile.Cross);
-        yield return new("SELECT * FROM master.sys.objects", Allowed, Profile.SystemDb);
+        yield return new("SELECT * FROM master.sys.objects", SystemDatabase, Profile.Cross);
+        yield return new("SELECT * FROM master.sys.objects", SystemDatabase);
         yield return new("SELECT * FROM [MaStEr ].sys.objects",
             "RRR GZFObCEDCvlYShuwCrzW1YSAq3AgTWJEsw5YLgK4O74=", Profile.Cross);
         yield return new("SELECT * FROM tempdb..#t",
@@ -280,17 +295,16 @@ public sealed class ReadonlyGuardCorpusTests
         })
         {
             yield return new(sql, expected);
-            yield return new(sql, Allowed, Profile.Standalone);
+            yield return new(sql, expected, Profile.SingleDatabase);
         }
         yield return new("SELECT (i.doc).value('(/x)[1]', 'int'), (i.doc).exist('/x'), (i.doc).query('/x') FROM dbo.Items i", Allowed);
         yield return new("SELECT @doc.exist('/x'), (n.item).value('.', 'int') FROM @doc.nodes('/x') n(item)", Allowed);
-        yield return new("SELECT dbo.Items.doc.value('.', 'int') FROM dbo.Items", Allowed, Profile.Standalone);
-        yield return new("SELECT dbo.Items.doc.value('.', 'int') FROM dbo.Items",
-            "RRR o22PCa9UM15n1arIrm+fJpjge2ZZLLIwsDg2elVr4hk=");
+        yield return new("SELECT dbo.Items.doc.value('.', 'int') FROM dbo.Items", QualifiedXmlColumn, Profile.SingleDatabase);
+        yield return new("SELECT dbo.Items.doc.value('.', 'int') FROM dbo.Items", QualifiedXmlColumn);
         yield return new("SELECT i.doc.value('.', 'int') FROM dbo.Items i",
             "RRR zzSZ4V2wqHRroSMx8tzhaBwfeoiNbTVByThhcbtMsz4=", Profile.Cross);
         yield return new("SELECT i.doc.value('.', 'int') FROM dbo.Items i",
-            "RRR wDcqMvQshAv7LTgPgHENZOJhzjMzuwGb2OdFAjZxHgw=", Database: "i");
+            "RRR wDcqMvQshAv7LTgPgHENZOJhzjMzuwGb2OdFAjZxHgw=", Profile.SingleDatabase, "i");
         yield return new("SELECT i.doc.value(1) FROM dbo.Items i", QualifiedValue);
         yield return new("SELECT i.doc.value(@path, 'int') FROM dbo.Items i", QualifiedValue);
         yield return new("SELECT i.doc.Value('.', 'int') FROM dbo.Items i",
@@ -302,7 +316,7 @@ public sealed class ReadonlyGuardCorpusTests
             "RRR 3uvbUQg8EHGdVCRuVnJJdPCpNCsAwEMB3ZcBePHp2vE=");
 
         yield return new("SELECT i.doc.query('/x') FROM dbo.Items AS I",
-            "RRR 6F3Lyh/lrEWWBrBPv/uTUqBiz8syYVYAg8c3FRk4yDg=", Profile.Standalone);
+            "RRR 6F3Lyh/lrEWWBrBPv/uTUqBiz8syYVYAg8c3FRk4yDg=", Profile.SingleDatabase);
         yield return new("SELECT i.doc.value('.', 'int') FROM dbo.Items i WHERE EXISTS (SELECT 1 FROM dbo.Items o)", AmbiguousValue);
         yield return new("SELECT i.doc.query('/x') FROM dbo.Items i; SELECT i.doc.query('/x')",
             "RRR gGZEFxNR2kHhnbaK2f8YCEFkZQmEmvTwkwYrh3hWmI8=");
@@ -342,7 +356,7 @@ public sealed class ReadonlyGuardCorpusTests
             "WITH c AS (SELECT * FROM ClosedDb.dbo.Items) SELECT * FROM c"
         })
             yield return new($"SELECT * FROM OPENQUERY(SampleLink, '{remote}')", SingleQueryOnly, Profile.Linked);
-        yield return new("SELECT * FROM OPENQUERY(SampleLink, 'SELECT 1')", SingleQueryOnly, Profile.Standalone);
+        yield return new("SELECT * FROM OPENQUERY(SampleLink, 'SELECT 1')", UnlistedLink, Profile.SingleDatabase);
         yield return new("SELECT * FROM OPENQUERY(SampleLink, 'SELECT 1')", UnlistedLink);
         yield return new("SELECT * FROM OPENQUERY(samplelink, 'SELECT 1')", UnlistedLink, Profile.Linked);
         yield return new("SELECT * FROM OPENQUERY(SampleLink, 'SELECT 1') a CROSS JOIN OPENQUERY(SampleLink, 'SELECT 2') b", SingleQueryOnly, Profile.Linked);
@@ -353,7 +367,7 @@ public sealed class ReadonlyGuardCorpusTests
             "RRR HVZeNNG4gAOsJc/uwtpXU8yMrOY0X4dq0U9iH8GNA4I=", Profile.Linked);
         yield return new("SELECT * FROM OPENQUERY(SampleLink, 'SELECT * FROM Link.RemoteDb.dbo.Items')",
             "RRR xo6z8/BhWvwM4MAN0iZIni8Qd5LwdDFnEB57tisdtko=", Profile.Linked);
-        yield return new("SELECT * FROM OPENQUERY(SampleLink, 'SELECT * FROM ReadDb.dbo.Items')", SingleQueryOnly, Profile.AllowList);
+        yield return new("SELECT * FROM OPENQUERY(SampleLink, 'SELECT * FROM ReadDb.dbo.Items')", UnlistedLink, Profile.PlanPeers);
         yield return new("SELECT * FROM OPENQUERY(SampleLink, 'SELECT NEXT VALUE FOR dbo.Seq')",
             "RRR 3DsGoB64xUtRnfkh0h778r5S7L4vuuUJ82LBdQgkBI0=", Profile.Linked);
         yield return new("SELECT * FROM OPENQUERY(SampleLink, 'SELECT 1 INTO #t')",
@@ -367,8 +381,7 @@ public sealed class ReadonlyGuardCorpusTests
         yield return new("SELECT * FROM OPENQUERY(SampleLink, '')",
             "RRR Phtg/BHDvWb10QAnGYNLqlkt6ynXaaDcLum5hIQ5YWI=", Profile.Linked);
 
-        yield return new("SELECT * FROM OPENQUERY(SampleLink, 'SELECT * FROM OtherDb.dbo.Items')",
-            "RRR ndHevdcrRJSOZ5siTjDPtaEls5iiQYfylHBdyj2g7uY=", Profile.AllowList);
+        yield return new("SELECT * FROM OPENQUERY(SampleLink, 'SELECT * FROM OtherDb.dbo.Items')", UnlistedLink, Profile.PlanPeers);
         yield return new("SELECT * FROM OPENQUERY(SampleLink, 'SELECT * FROM RemoteDb.dbo.T') a JOIN OtherDb.dbo.T b ON 1=1",
             "RRR tsWkE92oENjaCVUp3bwFV2XbYCTJqhABdMRxSOdxgGo=", Profile.Linked);
 

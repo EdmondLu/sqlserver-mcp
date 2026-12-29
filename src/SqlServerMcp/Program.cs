@@ -7,6 +7,7 @@ using SqlServerMcp.Configuration;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Management;
 using SqlServerMcp.Mcp;
+using SqlServerMcp.Runtime;
 
 Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 try

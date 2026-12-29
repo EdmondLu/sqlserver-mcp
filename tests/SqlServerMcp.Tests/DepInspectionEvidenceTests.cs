@@ -1,4 +1,5 @@
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Extensions.LowCode;
 
 namespace SqlServerMcp.Tests;
@@ -39,7 +40,7 @@ public sealed class DepInspectionEvidenceTests
     {
         var schema = Schema(extended);
         var fieldReads = 0;
-        var analysis = new LowCodeAnalysis(new LimitOptions { MaxTextLength = 100 }, false, (command, _) =>
+        var analysis = new LowCodeAnalysis(new ExecutionLimits(new LimitOptions { MaxTextLength = 100 }), false, (command, _) =>
         {
             var sql = command.Sql;
             LowCodeAnalysisTests.ParseSql(sql);

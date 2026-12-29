@@ -1,10 +1,10 @@
 using System.Text.Json;
-using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Features.LowCode;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
+using SqlServerMcp.Runtime;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -85,10 +85,8 @@ public sealed class TsqlValidationOutputTests
     private static ValidationService CreateService(
         Func<TsqlModuleTarget, CancellationToken, Task<ValidationTarget>> loadTarget)
     {
-        var options = new SqlServerMcpOptions { Server = "localhost", Database = "SampleDb", CredentialTarget = "fake" };
-        var source = new SqlMetadataService(options,
-            new SqlConnectionFactory(options, new RejectCredentials()),
-            new ReadonlySqlGuard(options), ToolResponse.GetSuccessPayloadLengthBytes);
+        var options = TestTarget.Create();
+        var source = new SqlBackend(options, new RejectCredentials(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
         return new ValidationService(source, source.LowCode, loadTarget, source.GetModuleDefinitionCoreAsync);
     }
 

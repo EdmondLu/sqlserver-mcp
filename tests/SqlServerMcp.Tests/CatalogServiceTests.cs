@@ -1,10 +1,10 @@
 using System.Text.Json;
-using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Features;
 using SqlServerMcp.Features.Catalog;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
+using SqlServerMcp.Runtime;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -25,10 +25,7 @@ public sealed class CatalogServiceTests
     public async Task InvalidProfilesAndSearchOptionsFailBeforeReads()
     {
         var reader = new OfflineReader();
-        var source = new SqlBackend(new SqlServerMcpOptions
-        {
-            Server = "catalog.invalid", Database = "Test", CredentialTarget = "unused"
-        }, reader, ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
+        var source = new SqlBackend(TestTarget.Create(database: "Test", server: "catalog.invalid"), reader, ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
         await Assert.ThrowsAsync<SqlMcpException>(() =>
             source.Catalog.ProfileColumnAsync("dbo", "T", "A.B", "json", 2, default));
         await Assert.ThrowsAsync<SqlMcpException>(() =>

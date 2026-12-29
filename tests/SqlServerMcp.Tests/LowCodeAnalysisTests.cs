@@ -616,7 +616,7 @@ public sealed class LowCodeAnalysisTests
     public async Task CancellationDuringLastMenuReadPropagatesEvenOnAnEmptyBatch()
     {
         using var cancel = new CancellationTokenSource();
-        var analysis = new LowCodeAnalysis(new LimitOptions(), true, (command, _) =>
+        var analysis = new LowCodeAnalysis(new ExecutionLimits(new LimitOptions()), true, (command, _) =>
         {
             if (command.Sql.Contains("sys.tables"))
                 return Task.FromResult(Schema(("pb_web_query", "id query_no"), ("sm_menu", "id menu_route")));
@@ -709,7 +709,7 @@ public sealed class LowCodeAnalysisTests
     private static Task<LowCodeResult> Run(PageSelection selection, string? keyword,
         Func<LowCodeCommand, List<LowCodeRow>> read, int limit = 10, bool definitions = true, int maxRows = 500)
     {
-        return new LowCodeAnalysis(new LimitOptions { MaxRows = maxRows }, definitions, (command, _) =>
+        return new LowCodeAnalysis(new ExecutionLimits(new LimitOptions { MaxRows = maxRows }), definitions, (command, _) =>
         {
             ParseSql(command.Sql);
             return Task.FromResult(read(command));

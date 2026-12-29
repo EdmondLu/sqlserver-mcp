@@ -41,7 +41,7 @@ internal sealed class DdlTableValidator(DdlDeploymentPolicy policy, DdlPlanBuild
 
     internal void ValidateCreateTableStatement(CreateTableStatement statement)
     {
-        if (!policy.AllowAdditiveTableDdl)
+        if (!policy.HasTableDeployment)
         {
             plan.Rejections.Add(new DdlRejection(
                 statement.StartLine,
@@ -72,7 +72,7 @@ internal sealed class DdlTableValidator(DdlDeploymentPolicy policy, DdlPlanBuild
 
     internal void ValidateAlterTableStatement(AlterTableStatement statement)
     {
-        if (!policy.AllowAdditiveTableDdl)
+        if (!policy.HasTableDeployment)
         {
             plan.Rejections.Add(new DdlRejection(
                 statement.StartLine,
@@ -135,7 +135,7 @@ internal sealed class DdlTableValidator(DdlDeploymentPolicy policy, DdlPlanBuild
 
     internal void ValidateCreateIndexStatement(CreateIndexStatement statement)
     {
-        if (!policy.AllowAdditiveTableDdl)
+        if (!policy.HasTableDeployment)
         {
             plan.Rejections.Add(new DdlRejection(
                 statement.StartLine,
@@ -156,7 +156,7 @@ internal sealed class DdlTableValidator(DdlDeploymentPolicy policy, DdlPlanBuild
 
     internal void ValidateAlterIndexStatement(AlterIndexStatement statement)
     {
-        if (!policy.AllowAdditiveTableDdl)
+        if (!policy.HasTableDeployment)
         {
             plan.Rejections.Add(new DdlRejection(
                 statement.StartLine,
@@ -178,7 +178,7 @@ internal sealed class DdlTableValidator(DdlDeploymentPolicy policy, DdlPlanBuild
 
     internal void ValidateDropIndexStatement(DropIndexStatement statement)
     {
-        if (!policy.AllowAdditiveTableDdl)
+        if (!policy.HasTableDeployment)
         {
             plan.Rejections.Add(new DdlRejection(
                 statement.StartLine,

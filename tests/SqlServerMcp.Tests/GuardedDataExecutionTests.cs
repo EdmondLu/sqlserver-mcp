@@ -8,18 +8,20 @@ using SqlServerMcp.DataAccess;
 using SqlServerMcp.Features.Writes;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
+using SqlServerMcp.Runtime;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
 
 public sealed class GuardedDataExecutionTests
 {
-    private static readonly DatabasePolicy Policy = new("sample", new PermissionProfile
+    private static readonly PermissionProfile Profile = new()
     {
         Permissions = ["INSERT", "SELECT", "UPDATE", "DELETE", "EXECUTE"],
         ProcedureSchemas = ["demo"],
         MaxAffectedRows = 3
-    }, []);
+    };
+    private static readonly DatabasePolicy Policy = TestTarget.Create(profile: Profile).Policy;
 
     private const string Batch = """
         INSERT demo.Items(Id) VALUES (1), (2);
@@ -125,14 +127,9 @@ public sealed class GuardedDataExecutionTests
     [Fact]
     public async Task EscapedDualResponseOverBudgetRollsBackBeforeCommit()
     {
-        var options = new SqlServerMcpOptions
-        {
-            Server = "offline.invalid", Database = "Sample", ConnectionName = "sample",
-            CredentialTarget = "unused", Policy = Policy, Limits = new LimitOptions { MaxResultMb = 1 },
-            Response = new ResponseOptions { Format = "dual" }
-        };
-        var service = new SqlMetadataService(options, new SqlConnectionFactory(options, new OfflineReader()),
-            new ReadonlySqlGuard(options), ToolResponse.GetSuccessPayloadLengthBytes);
+        var options = TestTarget.Create("Sample", profile: Profile, limits: new() { MaxResultMb = 1 },
+            format: ResponseOptions.Dual);
+        var service = new SqlBackend(options, new OfflineReader(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
         var result = new { value = new string('"', 240_000) };
         Assert.True(JsonSerializer.SerializeToUtf8Bytes(result, JsonResponse.Options).Length < 1024 * 1024);
         var transaction = new RecordingTransaction();
@@ -294,11 +291,7 @@ public sealed class GuardedDataExecutionTests
                 return Task.FromException<object>(failure);
             });
         Assert.Equal(["commit", "inspect"], transaction.Events);
-        var options = new SqlServerMcpOptions
-        {
-            Server = "offline.invalid", Database = "SampleDb", CredentialTarget = "unused",
-            Response = new ResponseOptions { Format = ResponseOptions.StructuredOnly }
-        };
+        var options = TestTarget.Create(format: ResponseOptions.StructuredOnly);
         var reply = ToolResponse.SuccessResult("deploy_tsql_script", result, options, null, 1, readOnlyOverride: false);
         Assert.False(reply.IsError);
         Assert.NotNull(reply.StructuredContent);
@@ -330,14 +323,14 @@ public sealed class GuardedDataExecutionTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task AuthorizedRequestsReachTheConnectionFactoryForExecutionAndPreview(bool rollback)
+    public async Task AuthorizedRequestsReachTheExecutorForExecutionAndPreview(bool rollback)
     {
-        var policy = new DatabasePolicy("limited", new PermissionProfile
+        var policy = new PermissionProfile
         {
             Permissions = ["INSERT", "EXECUTE"], AllowedProcedures = ["demo.Seed"]
-        }, []);
+        };
         var service = Service(policy);
-        // Stop at the first dependency after the factory has independently checked the permission mask.
+        // Stop at the first dependency after the executor has independently checked the permission mask.
         await Assert.ThrowsAsync<OfflineStop>(() => service.GuardedData.ExecuteDmlAsync(
             "INSERT demo.Items VALUES (1)", rollback, default));
         await Assert.ThrowsAsync<OfflineStop>(() => service.GuardedData.ExecuteProcedureAsync(
@@ -353,7 +346,7 @@ public sealed class GuardedDataExecutionTests
         var transaction = new RecordingTransaction();
         var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
             GuardedDataTransaction.RunAsync(transaction, false,
-                async () => await Service(Policy).ReadProcedureResultsAsync(reader, default), default));
+                async () => await Service(Profile).ReadProcedureResultsAsync(reader, default), default));
         Assert.Equal(ErrorCodes.ResultTooLarge, error.ErrorCode);
         Assert.Equal(["rollback"], transaction.Events);
     }
@@ -366,7 +359,7 @@ public sealed class GuardedDataExecutionTests
         table.Rows.Add(1);
         table.Rows.Add(2);
         using var reader = new DataTableReader([table, table, table]);
-        var sets = JsonSerializer.SerializeToElement(await Service(Policy).ReadProcedureResultsAsync(reader, default));
+        var sets = JsonSerializer.SerializeToElement(await Service(Profile).ReadProcedureResultsAsync(reader, default));
         Assert.Equal(3, sets.GetArrayLength());
         Assert.Equal(2, sets[0].GetProperty("rowCount").GetInt32());
         Assert.False(sets[0].GetProperty("truncated").GetBoolean());
@@ -376,15 +369,10 @@ public sealed class GuardedDataExecutionTests
         Assert.True(sets[2].GetProperty("truncated").GetBoolean());
     }
 
-    private static SqlMetadataService Service(DatabasePolicy policy)
+    private static SqlMetadataService Service(PermissionProfile profile)
     {
-        var options = new SqlServerMcpOptions
-        {
-            Server = "offline.invalid", Database = "Sample", ConnectionName = "sample",
-            CredentialTarget = "unused", Policy = policy, Limits = new LimitOptions { MaxRows = 3 }
-        };
-        return new SqlMetadataService(options, new SqlConnectionFactory(options, new OfflineReader()),
-            new ReadonlySqlGuard(options), ToolResponse.GetSuccessPayloadLengthBytes);
+        var options = TestTarget.Create("Sample", profile: profile, limits: new() { MaxRows = 3 });
+        return new SqlBackend(options, new OfflineReader(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
     }
 
     private sealed class OfflineStop : Exception;

@@ -2,31 +2,48 @@ using System.Text.Json;
 using ModelContextProtocol.Protocol;
 using Serilog;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Infrastructure;
-using SqlServerMcp.Sql;
 using SqlServerMcp.Mcp;
+using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
 
 public sealed class ReadonlyBoundaryV4Tests
 {
-    private static ReadonlySqlGuard Guard(bool crossDatabase = false, bool linked = true) => new(new SqlServerMcpOptions
+    private static ReadonlySqlGuard Guard(bool crossDatabase = false, bool linked = true)
     {
-        Server = "lab.invalid",
-        Database = "HomeDb",
-        CredentialTarget = "sample",
-        Security = new SecurityOptions
+        var config = new V4Config
         {
-            AllowCrossDatabase = crossDatabase,
-            LinkedReadServers = linked ? ["SampleLink"] : [],
-            CrossDatabasePolicies = new Dictionary<string, DatabasePolicy>(StringComparer.Ordinal)
+            ConfigVersion = 1,
+            Profiles = new()
             {
-                ["ReadDb"] = new("read", new() { Permissions = ["SELECT"] }, []),
-                ["PlanDb"] = new("readonly", PermissionProfile.Builtins()["readonly"], []),
-                ["ClosedDb"] = new("metadata-only", PermissionProfile.Builtins()["metadata-only"], [])
+                ["home"] = new()
+                {
+                    Permissions = ["SELECT", "SHOWPLAN"],
+                    AllowDmvQueries = true, AllowCrossDatabase = crossDatabase,
+                    LinkedReadServers = linked ? ["SampleLink"] : []
+                },
+                ["read"] = new() { Permissions = ["SELECT"] }
+            },
+            Connections = new()
+            {
+                ["lab"] = new()
+                {
+                    Server = "lab.invalid", CredentialId = "sample",
+                    Databases = new()
+                    {
+                        ["HomeDb"] = new() { Profile = "home" },
+                        ["ReadDb"] = new() { Profile = "read" },
+                        ["PlanDb"] = new(),
+                        ["ClosedDb"] = new() { Profile = "metadata-only" }
+                    }
+                }
             }
-        }
-    });
+        };
+        var catalog = ConfigCompiler.Compile(config, "test.json");
+        return new ReadonlySqlGuard(catalog.Targets.Single(t => t.Database == "HomeDb"));
+    }
 
     private static void Rejected(Action validate) =>
         Assert.Equal(ErrorCodes.SqlGuardRejected, Assert.Throws<SqlMcpException>(validate).ErrorCode);

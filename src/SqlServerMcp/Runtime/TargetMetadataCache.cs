@@ -1,5 +1,3 @@
-using System.Collections.Concurrent;
-
 namespace SqlServerMcp.Runtime;
 
 internal interface IVersionedModule
@@ -8,13 +6,13 @@ internal interface IVersionedModule
     DateTime ModifyDate { get; }
 }
 
-// One instance per target. Legacy callers can still select a database within a service.
+// One instance per bound target.
 internal sealed class TargetMetadataCache<TModule, TEdge>(TimeProvider? clock = null)
     where TModule : IVersionedModule
 {
     private static readonly TimeSpan Freshness = TimeSpan.FromSeconds(10);
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
-    private readonly ConcurrentDictionary<string, DatabaseState> _databases = new(StringComparer.OrdinalIgnoreCase);
+    private volatile DatabaseState _state = new();
 
     private sealed class DatabaseState
     {
@@ -25,23 +23,15 @@ internal sealed class TargetMetadataCache<TModule, TEdge>(TimeProvider? clock = 
     private sealed record ModuleCatalog(TModule[] Modules, IReadOnlyDictionary<int, DateTime> Versions);
 
     // Detach both slots together. An in-flight refresh only publishes to its original
-    // slot, so it cannot repopulate a cleared database or overwrite a newer result.
-    public void Clear() => _databases.Clear();
+    // slot, so it cannot repopulate a cleared cache or overwrite a newer result.
+    public void Clear() => _state = new();
 
-    public void Clear(string database)
-    {
-        if (!string.IsNullOrWhiteSpace(database))
-            _databases.TryRemove(database, out _);
-    }
-
-    private DatabaseState GetDatabase(string database) => _databases.GetOrAdd(database, static _ => new());
-
-    public async Task<TModule[]> GetModulesAsync(string database,
+    public async Task<TModule[]> GetModulesAsync(
         Func<CancellationToken, Task<TModule[]>> loadModules,
         Func<CancellationToken, Task<Dictionary<int, DateTime>>> loadVersions,
         CancellationToken cancellationToken)
     {
-        var catalog = await GetDatabase(database).Modules.GetAsync(_clock, async (previous, token) =>
+        var catalog = await _state.Modules.GetAsync(_clock, async (previous, token) =>
         {
             if (previous is not null)
             {
@@ -57,13 +47,12 @@ internal sealed class TargetMetadataCache<TModule, TEdge>(TimeProvider? clock = 
         return catalog.Modules;
     }
 
-    public Task<TEdge[]> GetDependenciesAsync(string database, Func<CancellationToken, Task<TEdge[]>> loadEdges,
+    public Task<TEdge[]> GetDependenciesAsync(Func<CancellationToken, Task<TEdge[]>> loadEdges,
         CancellationToken cancellationToken) =>
-        GetDatabase(database).Dependencies.GetAsync(_clock, (_, token) => loadEdges(token), cancellationToken);
+        _state.Dependencies.GetAsync(_clock, (_, token) => loadEdges(token), cancellationToken);
 
     // A single-object lookup can reuse a full snapshot, but should never trigger a full scan.
-    public TEdge[]? GetFreshDependencies(string database) =>
-        _databases.TryGetValue(database, out var state) ? state.Dependencies.Fresh(_clock.GetUtcNow()) : null;
+    public TEdge[]? GetFreshDependencies() => _state.Dependencies.Fresh(_clock.GetUtcNow());
 
     private sealed class Slot<T> where T : class
     {

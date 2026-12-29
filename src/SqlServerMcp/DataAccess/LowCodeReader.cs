@@ -1,7 +1,6 @@
 using System.Data;
 using System.Data.Common;
 using Microsoft.Data.SqlClient;
-using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Infrastructure;
 
@@ -17,13 +16,14 @@ internal interface ILowCodeReader
         Func<DbDataReader, T> map, CancellationToken cancellationToken);
 }
 
-internal sealed class LowCodeReader(Func<CancellationToken, Task<SqlConnection>> openRead, LimitOptions limits)
+internal sealed class LowCodeReader(TargetSqlExecutor executor)
     : ILowCodeReader
 {
     public async Task<List<T>> ReadAsync<T>(string sql, IReadOnlyList<LowCodeParameter> parameters,
         Func<DbDataReader, T> map, CancellationToken cancellationToken)
     {
-        await using var connection = await openRead(cancellationToken);
+        var limits = executor.Target.Limits;
+        await using var connection = await executor.OpenReadAsync(cancellationToken);
         try
         {
             await using var command = new SqlCommand(sql, connection) { CommandTimeout = limits.CommandTimeoutSeconds };

@@ -1,13 +1,12 @@
-using SqlServerMcp.DataAccess;
 using System.Data;
 using System.Data.Common;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
-using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Core.Reports;
+using SqlServerMcp.DataAccess;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 using static SqlServerMcp.Core.SqlText;
@@ -20,7 +19,7 @@ namespace SqlServerMcp.Features.Queries;
 
 internal sealed class ReadonlyQueryService(SqlMetadataService source, IReadonlyQueryReader database)
 {
-    private LimitOptions Limits => source.QueryOptions.Limits;
+    private ExecutionLimits Limits => source.Options.Limits;
 
     public Task<object> ExplainQueryPlanAsync(
         string? sql = null,
@@ -43,7 +42,7 @@ internal sealed class ReadonlyQueryService(SqlMetadataService source, IReadonlyQ
         var commandTimeout = source.ResolveCommandTimeoutSeconds(timeoutSeconds);
         var (sql, sourceFile) = await input.ResolveAsync(cancellationToken, templateValues);
         var context = ValidateSessionContext(sessionContext);
-        source.QueryGuard.ValidateShowplanQuery(sql, source.QueryDatabase);
+        source.QueryGuard.ValidateShowplanQuery(sql);
 
         var stopwatch = Stopwatch.StartNew();
         var request = new ReadonlyQueryCommand(QueryReadMode.Showplan, sql, [], commandTimeout, context);
@@ -101,7 +100,7 @@ internal sealed class ReadonlyQueryService(SqlMetadataService source, IReadonlyQ
     {
         var (sql, sourceFile) = await input.ResolveAsync(cancellationToken, templateValues);
         var context = ValidateSessionContext(sessionContext);
-        source.QueryGuard.ValidateReadonlyQuery(sql, source.QueryDatabase);
+        source.QueryGuard.ValidateReadonlyQuery(sql);
 
         var parameterSpecs = BuildUserSqlParameters(parameters);
         const string metadataSql = """
@@ -226,7 +225,7 @@ internal sealed class ReadonlyQueryService(SqlMetadataService source, IReadonlyQ
         rowFormat = NormalizeRowFormat(rowFormat);
         var (sql, sourceFile) = await input.ResolveAsync(cancellationToken, templateValues);
         var context = ValidateSessionContext(sessionContext);
-        source.QueryGuard.ValidateReadonlyQuery(sql, source.QueryDatabase);
+        source.QueryGuard.ValidateReadonlyQuery(sql);
 
         var parameterSpecs = BuildUserSqlParameters(parameters);
         var effectiveMaxRows = Limits.ClampRows(maxRows);
@@ -292,7 +291,7 @@ internal sealed class ReadonlyQueryService(SqlMetadataService source, IReadonlyQ
                 parameterSpecs.Select(ToParameterSummary).ToArray(),
                 stopwatch.ElapsedMilliseconds,
                 sourceFile, rowFormat, includeColumnTypes, timeoutSeconds, templateValues, sessionContext,
-                source.QueryOptions.ConnectionName, source.QueryDatabase);
+                source.Options.ConnectionName, source.CurrentDatabase);
             result = input.WithAdvice(result);
             source.EnsureQueryResultBudget(result);
             return result;
@@ -327,7 +326,7 @@ internal sealed class ReadonlyQueryService(SqlMetadataService source, IReadonlyQ
         rowFormat = NormalizeRowFormat(rowFormat);
         var (sql, sourceFile) = await input.ResolveAsync(cancellationToken, templateValues);
         var context = ValidateSessionContext(sessionContext);
-        source.QueryGuard.ValidateReadonlyBatch(sql, source.QueryDatabase);
+        source.QueryGuard.ValidateReadonlyBatch(sql);
         var parameterSpecs = BuildUserSqlParameters(parameters);
         var effectiveMaxRows = Limits.ClampRows(maxRows);
         var stopwatch = Stopwatch.StartNew();
@@ -404,7 +403,7 @@ internal sealed class ReadonlyQueryService(SqlMetadataService source, IReadonlyQ
             truncationReasons.Count == 0 ? null : string.Join(",", truncationReasons),
             parameterSpecs.Select(ToParameterSummary).ToArray(),
             stopwatch.ElapsedMilliseconds,
-            sourceFile, rowFormat, source.QueryOptions.ConnectionName, source.QueryDatabase);
+            sourceFile, rowFormat, source.Options.ConnectionName, source.CurrentDatabase);
         result = input.WithAdvice(result);
         source.EnsureQueryResultBudget(result);
         return result;
@@ -443,7 +442,7 @@ internal sealed class ReadonlyQueryService(SqlMetadataService source, IReadonlyQ
                 "Use offset for an initial random-access jump, then pass nextCursor on subsequent pages without offset.");
         }
 
-        source.QueryGuard.ValidateReadonlyQuery(sql, source.QueryDatabase);
+        source.QueryGuard.ValidateReadonlyQuery(sql);
         var normalizedSearchTerms = LobValueCodec.NormalizeSearchTerms(searchTerms);
         var parameterSpecs = BuildUserSqlParameters(parameters);
         var responseSafeChunkLimit = Math.Max(
@@ -525,7 +524,7 @@ internal sealed class ReadonlyQueryService(SqlMetadataService source, IReadonlyQ
                     parameters = parameterSpecs.Select(ToParameterSummary).ToArray(),
                     elapsedMs = stopwatch.ElapsedMilliseconds
                 };
-                EnsureLobResponseWithinLimit(nullResponse, source.QueryOptions, source.MeasureResponse);
+                EnsureLobResponseWithinLimit(nullResponse, source.Options, source.MeasureResponse);
                 return nullResponse;
             }
 
@@ -703,7 +702,7 @@ internal sealed class ReadonlyQueryService(SqlMetadataService source, IReadonlyQ
                     : "LOB value was hashed in full and returned as a bounded, resumable chunk without MaxTextLength truncation.",
                 elapsedMs = stopwatch.ElapsedMilliseconds
             };
-            EnsureLobResponseWithinLimit(response, source.QueryOptions, source.MeasureResponse,
+            EnsureLobResponseWithinLimit(response, source.Options, source.MeasureResponse,
                 source.QueryLogin, stopwatch.ElapsedMilliseconds);
             return response;
         }

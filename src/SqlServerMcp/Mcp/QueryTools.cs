@@ -15,7 +15,7 @@ internal static class QueryTools
     private const string TemplateHelp = "Raw SQL fragments for numeric (0 or {0}) or case-sensitive named keys (include the colon, e.g. :PageIndex). Named keys skip literals, quoted identifiers and comments. Final SQL is guarded. Use parameters for data where supported.";
     private const string SessionHelp = "Set SESSION_CONTEXT for this call only, e.g. { \"curr.company.pt_id\": 1 }. Up to 20 keys (1-128 chars). Values: null, string (up to 4000 chars), number or boolean.";
 
-    private static (string Schema, string? Name) ResolveScope(SqlServerMcpOptions options, string schema, string? name)
+    private static (string Schema, string? Name) ResolveScope(CompiledTarget options, string schema, string? name)
     {
         if (string.IsNullOrWhiteSpace(name)) return (schema, null);
         var (_, resolvedSchema, resolvedName) = options.ResolveQualifiedObject(options.Database, schema, name);

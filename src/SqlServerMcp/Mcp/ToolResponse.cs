@@ -13,24 +13,22 @@ internal static class ToolResponse
     public static CallToolResult SuccessResult(
         string toolName,
         object result,
-        SqlServerMcpOptions options,
+        IResponseContext options,
         string? login,
         long elapsedMs,
-        string? database = null,
         bool? readOnlyOverride = null)
     {
-        var payload = AddConnectionContext(result, options, login, elapsedMs, database, readOnlyOverride);
+        var payload = AddConnectionContext(result, options, login, elapsedMs, readOnlyOverride);
         return BuildCallToolResult(payload, options, isError: false);
     }
 
     internal static long GetSuccessPayloadLengthBytes(
         object result,
-        SqlServerMcpOptions options,
+        IResponseContext options,
         string? login = null,
-        long elapsedMs = 0,
-        string? database = null)
+        long elapsedMs = 0)
     {
-        var payload = AddConnectionContext(result, options, login, elapsedMs, database);
+        var payload = AddConnectionContext(result, options, login, elapsedMs);
         return Measure(BuildCallToolResult(payload, options, isError: false));
     }
 
@@ -42,7 +40,7 @@ internal static class ToolResponse
         string toolName,
         string errorCode,
         string message,
-        SqlServerMcpOptions options,
+        IResponseContext options,
         string? login,
         long elapsedMs,
         string? detail = null,
@@ -51,7 +49,6 @@ internal static class ToolResponse
         int? lineNumber = null,
         IReadOnlyList<string>? suggestions = null,
         object? errorDetails = null,
-        string? database = null,
         bool? readOnlyOverride = null)
     {
         var safeMessage = SensitiveDataRedactor.Redact(message);
@@ -68,16 +65,16 @@ internal static class ToolResponse
             suggestions = suggestions ?? [],
             errorDetails
         };
-        var payload = AddConnectionContext(error, options, login, elapsedMs, database, readOnlyOverride);
+        var payload = AddConnectionContext(error, options, login, elapsedMs, readOnlyOverride);
         return BuildCallToolResult(payload, options, isError: true);
     }
 
     private static CallToolResult BuildCallToolResult(
         JsonObject payload,
-        SqlServerMcpOptions options,
+        IResponseContext options,
         bool isError)
     {
-        var format = ResponseOptions.NormalizeFormat(options.Response?.Format);
+        var format = options.Format;
         return format switch
         {
             ResponseOptions.ContentJson => new CallToolResult
@@ -117,23 +114,22 @@ internal static class ToolResponse
 
     private static JsonObject AddConnectionContext(
         object result,
-        SqlServerMcpOptions options,
+        IResponseContext options,
         string? login,
         long elapsedMs,
-        string? database = null,
         bool? readOnlyOverride = null)
     {
-        if (options.IsOffline) return JsonResponse.CreatePayload(result, null);
+        if (options is not CompiledTarget target) return JsonResponse.CreatePayload(result, null);
 
         return JsonResponse.CreatePayload(result, new
         {
-            connection = options.ConnectionName,
-            profile = options.Policy?.ProfileId,
-            server = options.Server,
-            database = string.IsNullOrWhiteSpace(database) ? options.Database : database,
+            connection = target.ConnectionName,
+            profile = target.Policy.ProfileId,
+            server = target.Server,
+            database = target.Database,
             // ApplicationIntent is a driver routing hint, independent of MCP authorization.
             readOnly = readOnlyOverride ?? true,
-            applicationIntent = readOnlyOverride == false ? "ReadWrite" : options.Connection.ApplicationIntent,
+            applicationIntent = readOnlyOverride == false ? "ReadWrite" : target.Endpoint.ApplicationIntent,
             login,
             asOfTime = DateTimeOffset.Now,
             elapsedMs,

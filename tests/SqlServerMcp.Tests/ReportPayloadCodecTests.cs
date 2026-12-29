@@ -648,21 +648,11 @@ public sealed class ReportPayloadCodecTests
         return candidate;
     }
 
-    private static SqlServerMcpOptions CreateOfflineOptions(int maxResultMb, int maxLobMb)
-    {
-        return new SqlServerMcpOptions
+    private static OfflineResponse CreateOfflineOptions(int maxResultMb, int maxLobMb) =>
+        new(ResponseOptions.ContentJson, new ExecutionLimits(new LimitOptions
         {
-            IsOffline = true,
-            Server = "offline.invalid,1433",
-            Database = "OfflineDb",
-            CredentialTarget = "sqlserver-mcp/offline-test-never-read",
-            Limits = new LimitOptions
-            {
-                MaxResultMb = maxResultMb,
-                MaxLobMb = maxLobMb
-            }
-        };
-    }
+            MaxResultMb = maxResultMb, MaxLobMb = maxLobMb
+        }));
 
     private sealed class PatchControlFlowVisitor(string script) : TSqlFragmentVisitor
     {

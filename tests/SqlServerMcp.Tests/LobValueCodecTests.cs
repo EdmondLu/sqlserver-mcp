@@ -398,18 +398,10 @@ public sealed class LobValueCodecTests
     [Fact]
     public void ResponseLimit_CountsEscapingAndConnectionMetadataWithoutLeakingContents()
     {
-        var options = new SqlServerMcp.Configuration.SqlServerMcpOptions
-        {
-            Server = "localhost",
-            Database = "SampleDb",
-            CredentialTarget = "test",
-            Limits = new() { MaxResultMb = 1 }
-        };
-        QueryResults.EnsureLobResponseWithinLimit(new { chunk = new string('x', 200_000) }, options,
-            ToolResponse.GetSuccessPayloadLengthBytes);
+        var options = TestTarget.Create(limits: new() { MaxResultMb = 1 });
+        QueryResults.EnsureLobResponseWithinLimit(new { chunk = new string('x', 200_000) }, options, ToolResponse.GetSuccessPayloadLengthBytes);
         var error = Assert.Throws<SqlMcpException>(() => QueryResults.EnsureLobResponseWithinLimit(
-            new { chunk = new string('\u0001', 200_000), search = new { snippet = "sensitive-value" } }, options,
-                ToolResponse.GetSuccessPayloadLengthBytes));
+            new { chunk = new string('\u0001', 200_000), search = new { snippet = "sensitive-value" } }, options, ToolResponse.GetSuccessPayloadLengthBytes));
         Assert.Equal(ErrorCodes.ResultTooLarge, error.ErrorCode);
         Assert.DoesNotContain("sensitive-value", error.ToString());
     }

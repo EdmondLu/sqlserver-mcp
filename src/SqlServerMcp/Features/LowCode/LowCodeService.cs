@@ -33,8 +33,8 @@ internal sealed partial class LowCodeService(
         int limit, CancellationToken cancellationToken, string[]? fields = null, string? detailLevel = null)
     {
         var policy = _target.Policy;
-        var selection = PageSelection.Resolve(policy?.Extensions ?? [], framework, pageRef);
-        var analysis = new LowCodeAnalysis(_target.Limits, policy?.Has(SqlPermission.ViewDefinition) == true, Read);
+        var selection = PageSelection.Resolve(policy.Extensions, framework, pageRef);
+        var analysis = new LowCodeAnalysis(_target.Limits, policy.Has(SqlPermission.ViewDefinition), Read);
         var result = await analysis.RunAsync(selection, keyword, limit, cancellationToken, fields, detailLevel);
         _ensureBudget(result, keyword == null && result.Pages.Any(p => p.Framework == "dyncui")
             ? "Use fields to narrow the DyncUI bindings returned by inspect_lowcode_page."

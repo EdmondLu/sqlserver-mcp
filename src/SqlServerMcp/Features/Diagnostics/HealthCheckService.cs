@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Reflection;
 using System.Security.Cryptography;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.DataAccess;
 using SqlServerMcp.Infrastructure;
 
@@ -19,7 +20,7 @@ internal static class HealthCheckService
     private static string? StringValue(DbDataReader reader, string name) =>
         reader[name] is DBNull ? null : Convert.ToString(reader[name], CultureInfo.CurrentCulture);
 
-    internal static async Task<object> CheckAsync(SqlServerMcpOptions options, ISingleRowQuery target,
+    internal static async Task<object> CheckAsync(CompiledTarget options, TextSearchOptions textSearch, ISingleRowQuery target,
         Func<bool, CancellationToken, Task<object>> validateSearch, CancellationToken cancellationToken)
     {
         var stopwatch = Stopwatch.StartNew();
@@ -88,8 +89,8 @@ internal static class HealthCheckService
                 row.sqlServerProductVersion,
                 row.hasViewServerPerformanceState,
                 row.hasViewServerState,
-                options.Security.AllowDmvQueries,
-                options.Security.AllowServerLevelDmv);
+                options.Policy.AllowDmvQueries,
+                options.Policy.AllowServerLevelDmv);
             var permissionGuidance = BuildHealthPermissionGuidance(
                 row.databaseName,
                 row.loginName,
@@ -170,10 +171,10 @@ internal static class HealthCheckService
                 server = options.Server,
                 database = options.Database,
                 connection = options.ConnectionName,
-                profile = options.Policy?.ProfileId,
-                operations = DatabasePolicy.Names.Where(item => options.Policy?.Has(item.Value) == true)
+                profile = options.Policy.ProfileId,
+                operations = DatabasePolicy.Names.Where(item => options.Policy.Has(item.Value))
                     .Select(item => item.Key).ToArray(),
-                indirectWriteRisk = options.Policy?.IndirectWriteRisk,
+                indirectWriteRisk = options.Policy.IndirectWriteRisk,
                 runtime = new
                 {
                     logDirectory = options.Runtime.LogDirectory,
@@ -185,24 +186,29 @@ internal static class HealthCheckService
                 }
             },
             limits = options.Limits,
-            security = options.Security,
+            security = new
+            {
+                options.Policy.AllowDmvQueries,
+                options.Policy.AllowServerLevelDmv,
+                options.Policy.AllowCrossDatabase,
+                allowSystemDatabases = false
+            },
             deployment = new
             {
                 operations = DatabasePolicy.Names.Where(item => (item.Value & DatabasePolicy.DeploymentMask) != 0
-                    && options.Policy?.Has(item.Value) == true).Select(item => item.Key).ToArray(),
-                writableDatabases = options.Deployment.WritableDatabases,
-                allowedSchemas = options.Deployment.AllowedSchemas,
-                isCurrentDatabaseWritable = options.Deployment.IsEnabled
-                    && options.Deployment.WritableDatabases.Any(
-                        db => db.Equals(options.Database, StringComparison.OrdinalIgnoreCase)),
-                backupDirectory = options.Deployment.IsEnabled ? options.Deployment.ResolvedBackupDirectory : null
+                    && options.Policy.Has(item.Value)).Select(item => item.Key).ToArray(),
+                writableDatabases = options.Policy.HasAnyDeployment ? new[] { options.Database } : [],
+                allowedSchemas = options.Policy.AllowedSchemas.Length == 0 ? ["dbo"] :
+                    options.Policy.AllowedSchemas.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
+                isCurrentDatabaseWritable = options.Policy.HasAnyDeployment,
+                backupDirectory = options.Policy.HasAnyDeployment ? options.BackupDirectory : null
             },
             textSearch = new
             {
-                snippetLength = options.TextSearch.SnippetLength,
-                targetCount = options.TextSearch.Targets.Length,
-                enabledTargetCount = options.TextSearch.Targets.Count(target => target.Enabled),
-                profiles = options.TextSearch.Targets
+                snippetLength = textSearch.SnippetLength,
+                targetCount = textSearch.Targets.Length,
+                enabledTargetCount = textSearch.Targets.Count(target => target.Enabled),
+                profiles = textSearch.Targets
                     .Where(target => target.Enabled)
                     .Select(target => target.Profile)
                     .Where(profile => !string.IsNullOrWhiteSpace(profile))

@@ -230,7 +230,7 @@ internal sealed partial class LowCodeService
             NameColumn = Existing(target.NameColumn), KeyColumn = Existing(target.KeyColumn),
             CreatedAtColumn = Existing(target.CreatedAtColumn), CreatedByColumn = Existing(target.CreatedByColumn),
             UpdatedAtColumn = Existing(target.UpdatedAtColumn), UpdatedByColumn = Existing(target.UpdatedByColumn),
-            LabelColumns = target.LabelColumns.Where(column => Existing(column) != null).ToArray()
+            LabelColumns = [.. target.LabelColumns.Where(column => Existing(column) != null)]
         };
     }
 

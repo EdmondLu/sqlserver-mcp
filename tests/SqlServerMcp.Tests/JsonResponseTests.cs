@@ -51,11 +51,7 @@ public sealed class JsonResponseTests
     public void EarlyMeasurementMatchesSdkBytesIncludingEscapingAndNestedErrors(string format)
     {
         // An offline response has no timestamp, so measuring it twice has no timing variance.
-        var options = new SqlServerMcpOptions
-        {
-            IsOffline = true, Server = "offline", Database = "offline", CredentialTarget = "",
-            Response = new() { Format = format }
-        };
+        var options = new OfflineResponse(format, new ExecutionLimits(new LimitOptions()));
         var body = new
         {
             text = "中文 😀 \n \"quoted\" <x/>", id = long.MaxValue,
@@ -73,13 +69,7 @@ public sealed class JsonResponseTests
         var result = ToolResponse.SuccessResult(
             "probe",
             new { columns = new[] { "id" }, rows = new[] { new { id = 1 } } },
-            new SqlServerMcpOptions
-            {
-                Server = "server,1433",
-                Database = "SampleDb",
-                CredentialTarget = "credential",
-                Connection = new ConnectionOptions { ApplicationIntent = "ReadOnly" }
-            },
+            TestTarget.Create(server: "server,1433"),
             "reader",
             12);
 
@@ -101,12 +91,7 @@ public sealed class JsonResponseTests
         var result = ToolResponse.SuccessResult(
             "plan",
             new { summary = new { risks = Array.Empty<object>() } },
-            new SqlServerMcpOptions
-            {
-                Server = "server",
-                Database = "db",
-                CredentialTarget = "credential"
-            },
+            TestTarget.Create("db", server: "server"),
             null,
             1);
 
@@ -122,12 +107,7 @@ public sealed class JsonResponseTests
             "run_readonly_batch",
             ErrorCodes.SqlGuardRejected,
             "Rejected.",
-            new SqlServerMcpOptions
-            {
-                Server = "server",
-                Database = "db",
-                CredentialTarget = "credential"
-            },
+            TestTarget.Create("db", server: "server"),
             null,
             1,
             errorDetails: new { stage = "ast_validation", reasons = new[] { "permanent write" } });
@@ -157,12 +137,7 @@ public sealed class JsonResponseTests
                     }
                 }
             },
-            new SqlServerMcpOptions
-            {
-                Server = "server",
-                Database = "db",
-                CredentialTarget = "credential"
-            },
+            TestTarget.Create("db", server: "server"),
             null,
             1);
 
@@ -182,7 +157,7 @@ public sealed class JsonResponseTests
             hasMore = true,
             nextCursor = "opaque-cursor",
             resultInfo = new { truncated = true }
-        }, new SqlServerMcpOptions { Server = "server", Database = "db", CredentialTarget = "credential" }, null, 1);
+        }, TestTarget.Create("db", server: "server"), null, 1);
 
         using var json = ParseContent(result);
         var row = json.RootElement.GetProperty("rows")[0];
@@ -198,8 +173,7 @@ public sealed class JsonResponseTests
     public void ErrorResult_RedactsSecretsInFullTextPayload()
     {
         var result = ToolResponse.ErrorResult("probe", ErrorCodes.UnknownError,
-            "Password=message-secret", new SqlServerMcpOptions
-            { Server = "server", Database = "db", CredentialTarget = "credential" }, null, 1,
+            "Password=message-secret", TestTarget.Create("db", server: "server"), null, 1,
             detail: "Password=detail-secret", hint: "Password=hint-secret",
             errorDetails: new { nested = "Password=nested-secret" });
 
@@ -214,26 +188,14 @@ public sealed class JsonResponseTests
     [Fact]
     public void SuccessResult_SupportsStructuredOnlyAndDualResponseModes()
     {
-        var structuredOptions = new SqlServerMcpOptions
-        {
-            Server = "server",
-            Database = "db",
-            CredentialTarget = "credential",
-            Response = new ResponseOptions { Format = ResponseOptions.StructuredOnly }
-        };
+        var structuredOptions = TestTarget.Create("db", server: "server", format: ResponseOptions.StructuredOnly);
         var structured = ToolResponse.SuccessResult("probe", new { count = 2 }, structuredOptions, "reader", 5);
         Assert.Empty(structured.Content);
         Assert.NotNull(structured.StructuredContent);
         Assert.Equal(2, structured.StructuredContent.Value.GetProperty("count").GetInt32());
         Assert.False(structured.IsError);
 
-        var dualOptions = new SqlServerMcpOptions
-        {
-            Server = "server",
-            Database = "db",
-            CredentialTarget = "credential",
-            Response = new ResponseOptions { Format = ResponseOptions.Dual }
-        };
+        var dualOptions = TestTarget.Create("db", server: "server", format: ResponseOptions.Dual);
         var dual = ToolResponse.SuccessResult("probe", new { count = 3 }, dualOptions, "reader", 5);
         Assert.NotNull(dual.StructuredContent);
         Assert.Equal(3, dual.StructuredContent.Value.GetProperty("count").GetInt32());

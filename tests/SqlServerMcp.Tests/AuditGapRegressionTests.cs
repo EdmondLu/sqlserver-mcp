@@ -6,6 +6,7 @@ using SqlServerMcp.Features.Diagnostics;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
+using SqlServerMcp.Runtime;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -13,24 +14,24 @@ namespace SqlServerMcp.Tests;
 public sealed class AuditGapRegressionTests
 {
     [Fact]
-    public void ReadonlySqlGuard_CrossDatabaseHintUsesDynamicCurrentDatabase()
+    public void ReadonlySqlGuard_CrossDatabaseHintUsesBoundDatabase()
     {
-        var options = CreateOptions(database: "MainDb", allowedDatabases: ["MainDb", "AltDb"], allowCrossDatabase: false);
+        var options = CreateOptions(database: "AltDb", siblings: ["MainDb"], allowCrossDatabase: false);
         var guard = new ReadonlySqlGuard(options);
 
         var queryEx = Assert.Throws<SqlMcpException>(() =>
-            guard.ValidateReadonlyQuery("SELECT * FROM AltDb.dbo.Orders;", "AltDb"));
+            guard.ValidateReadonlyQuery("SELECT * FROM AltDb.dbo.Orders;"));
         Assert.Equal(ErrorCodes.SqlGuardRejected, queryEx.ErrorCode);
         Assert.Contains("matches current database 'AltDb'", queryEx.Detail, StringComparison.Ordinal);
         Assert.DoesNotContain("MainDb", queryEx.Detail, StringComparison.Ordinal);
 
         var showplanEx = Assert.Throws<SqlMcpException>(() =>
-            guard.ValidateShowplanQuery("SELECT * FROM AltDb.dbo.Orders;", "AltDb"));
+            guard.ValidateShowplanQuery("SELECT * FROM AltDb.dbo.Orders;"));
         Assert.Equal(ErrorCodes.SqlGuardRejected, showplanEx.ErrorCode);
         Assert.Contains("matches current database 'AltDb'", showplanEx.Detail, StringComparison.Ordinal);
 
         var batchWrongDbEx = Assert.Throws<SqlMcpException>(() =>
-            guard.ValidateReadonlyBatch("SELECT * FROM MainDb.dbo.Orders;", "AltDb"));
+            guard.ValidateReadonlyBatch("SELECT * FROM MainDb.dbo.Orders;"));
         Assert.Equal(ErrorCodes.SqlGuardRejected, batchWrongDbEx.ErrorCode);
         Assert.DoesNotContain("matches current database", batchWrongDbEx.Detail, StringComparison.Ordinal);
         Assert.Contains("当前库请去掉库名前缀", batchWrongDbEx.Hint, StringComparison.Ordinal);
@@ -106,19 +107,19 @@ public sealed class AuditGapRegressionTests
     [Fact]
     public void Options_ResolveOptionalQualifiedObject_ThrowsOnExplicitNonDefaultSchemaConflict()
     {
-        var options = CreateOptions(database: "MainDb", allowedDatabases: ["MainDb", "AltDb"]);
+        var options = CreateOptions(database: "MainDb", siblings: ["AltDb"]);
 
-        Assert.Equal(("MainDb", "sales", "Orders"), options.ResolveOptionalQualifiedObject(null, "dbo", "sales.Orders", "MainDb"));
-        Assert.Equal(("MainDb", "sales", "Orders"), options.ResolveOptionalQualifiedObject(null, "[dbo]", "[sales].[Orders]", "MainDb"));
-        Assert.Equal(("MainDb", "sales", "Orders"), options.ResolveOptionalQualifiedObject(null, null, "MainDb.sales.Orders", "MainDb"));
-        Assert.Equal(("MainDb", "sales", "Orders"), options.ResolveOptionalQualifiedObject(null, "sales", "sales.Orders", "MainDb"));
+        Assert.Equal(("MainDb", "sales", "Orders"), options.ResolveOptionalQualifiedObject(null, "dbo", "sales.Orders"));
+        Assert.Equal(("MainDb", "sales", "Orders"), options.ResolveOptionalQualifiedObject(null, "[dbo]", "[sales].[Orders]"));
+        Assert.Equal(("MainDb", "sales", "Orders"), options.ResolveOptionalQualifiedObject(null, null, "MainDb.sales.Orders"));
+        Assert.Equal(("MainDb", "sales", "Orders"), options.ResolveOptionalQualifiedObject(null, "sales", "sales.Orders"));
 
         var twoPartConflict = Assert.Throws<SqlMcpException>(() =>
-            options.ResolveOptionalQualifiedObject(null, "hr", "sales.Orders", "MainDb"));
+            options.ResolveOptionalQualifiedObject(null, "hr", "sales.Orders"));
         Assert.Equal(ErrorCodes.ConfigInvalid, twoPartConflict.ErrorCode);
 
         var threePartConflict = Assert.Throws<SqlMcpException>(() =>
-            options.ResolveOptionalQualifiedObject(null, "hr", "AltDb.sales.Orders", "MainDb"));
+            options.ResolveOptionalQualifiedObject(null, "hr", "AltDb.sales.Orders"));
         Assert.Equal(ErrorCodes.ConfigInvalid, threePartConflict.ErrorCode);
     }
 
@@ -243,23 +244,14 @@ public sealed class AuditGapRegressionTests
         Assert.True(contentJsonBytes > 1024L * 1024L, $"Expected content_json > 1MB, got {contentJsonBytes}");
         Assert.True(dualBytes > contentJsonBytes, $"Expected dual ({dualBytes}) > content_json ({contentJsonBytes})");
 
-        var structuredService = new SqlMetadataService(
-            structuredOptions,
-            new SqlConnectionFactory(structuredOptions, new V4ToolTestHost.MissingCredentialReader()),
-            new ReadonlySqlGuard(structuredOptions), ToolResponse.GetSuccessPayloadLengthBytes);
+        var structuredService = new SqlBackend(structuredOptions, new V4ToolTestHost.MissingCredentialReader(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
         structuredService.EnsureQueryResultBudget(heavyEscapePayload);
 
-        var contentJsonService = new SqlMetadataService(
-            contentJsonOptions,
-            new SqlConnectionFactory(contentJsonOptions, new V4ToolTestHost.MissingCredentialReader()),
-            new ReadonlySqlGuard(contentJsonOptions), ToolResponse.GetSuccessPayloadLengthBytes);
+        var contentJsonService = new SqlBackend(contentJsonOptions, new V4ToolTestHost.MissingCredentialReader(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
         var contentEx = Assert.Throws<SqlMcpException>(() => contentJsonService.EnsureQueryResultBudget(heavyEscapePayload));
         Assert.Equal(ErrorCodes.ResultTooLarge, contentEx.ErrorCode);
 
-        var dualService = new SqlMetadataService(
-            dualOptions,
-            new SqlConnectionFactory(dualOptions, new V4ToolTestHost.MissingCredentialReader()),
-            new ReadonlySqlGuard(dualOptions), ToolResponse.GetSuccessPayloadLengthBytes);
+        var dualService = new SqlBackend(dualOptions, new V4ToolTestHost.MissingCredentialReader(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
         var dualEx = Assert.Throws<SqlMcpException>(() => dualService.EnsureQueryResultBudget(heavyEscapePayload));
         Assert.Equal(ErrorCodes.ResultTooLarge, dualEx.ErrorCode);
     }
@@ -368,7 +360,7 @@ public sealed class AuditGapRegressionTests
     [Fact]
     public void ReadonlySqlGuard_BlocksLinkedServers_CrossDbScalarUdfs_AndUnlistedCrossDb_WhileAllowingXmlMethods()
     {
-        var singleDbGuard = new ReadonlySqlGuard(CreateOptions(database: "MainDb", allowedDatabases: ["MainDb", "AltDb"], allowCrossDatabase: false));
+        var singleDbGuard = new ReadonlySqlGuard(CreateOptions(database: "MainDb", siblings: ["AltDb"], allowCrossDatabase: false));
 
         foreach (var blockedSql in new[]
         {
@@ -379,26 +371,33 @@ public sealed class AuditGapRegressionTests
             "SELECT Srv.MainDb.dbo.ufn_Secret(1) AS x;"
         })
         {
-            var ex = Assert.Throws<SqlMcpException>(() => singleDbGuard.ValidateReadonlyQuery(blockedSql, "MainDb"));
+            var ex = Assert.Throws<SqlMcpException>(() => singleDbGuard.ValidateReadonlyQuery(blockedSql));
             Assert.Equal(ErrorCodes.SqlGuardRejected, ex.ErrorCode);
         }
 
-        var linkedEx = Assert.Throws<SqlMcpException>(() => singleDbGuard.ValidateReadonlyQuery("SELECT * FROM Srv.MainDb.dbo.Orders;", "MainDb"));
+        var linkedEx = Assert.Throws<SqlMcpException>(() => singleDbGuard.ValidateReadonlyQuery("SELECT * FROM Srv.MainDb.dbo.Orders;"));
         Assert.DoesNotContain("当前库请去掉库名前缀", linkedEx.Hint, StringComparison.Ordinal);
 
-        // XML column methods on aliased, bare, and two-part tables remain allowed.
-        singleDbGuard.ValidateReadonlyQuery("SELECT t.XmlCol.value('(/Root/@id)[1]', 'int') FROM dbo.Orders AS t;");
-        singleDbGuard.ValidateReadonlyQuery("SELECT dbo.Orders.XmlCol.value('(/Root/@id)[1]', 'int') FROM dbo.Orders;");
+        // V4 needs parentheses when an XML method could be a qualified function.
+        foreach (var column in new[] { "t.XmlCol", "dbo.Orders.XmlCol" })
+        {
+            var from = column.StartsWith("t.") ? "dbo.Orders AS t" : "dbo.Orders";
+            var ambiguous = $"SELECT {column}.value('(/Root/@id)[1]', 'int') FROM {from};";
+            var rejected = Assert.Throws<SqlMcpException>(() => singleDbGuard.ValidateReadonlyQuery(ambiguous));
+            if (column.StartsWith("t.")) Assert.Contains("XML", rejected.Hint);
+            else Assert.Contains("Server-qualified", rejected.Detail);
+            singleDbGuard.ValidateReadonlyQuery($"SELECT ({column}).value('(/Root/@id)[1]', 'int') FROM {from};");
+        }
         singleDbGuard.ValidateReadonlyQuery("SELECT XmlCol.query('/Root/Item'), XmlCol.exist('/Root/Item') FROM dbo.Orders;");
 
-        // Multi-DB instance with allowCrossDatabase=true allows only listed same-instance databases,
+        // Cross-database SQL requires a policy on the same logical connection,
         // while blocking system DBs and 4-part linked-server names.
-        var multiDbGuard = new ReadonlySqlGuard(CreateOptions(database: "MainDb", allowedDatabases: ["MainDb", "AltDb"], allowCrossDatabase: true));
-        multiDbGuard.ValidateReadonlyQuery("SELECT * FROM AltDb.dbo.Orders;");
-        multiDbGuard.ValidateReadonlyQuery("SELECT * FROM AltDb..Orders;");
-        multiDbGuard.ValidateReadonlyQuery("SELECT AltDb.dbo.ufn_Calc(1);");
-        Assert.Throws<SqlMcpException>(() => multiDbGuard.ValidateReadonlyQuery("SELECT * FROM AnalyticsDb.dbo.dw_snapshot_orders;"));
-        Assert.Throws<SqlMcpException>(() => multiDbGuard.ValidateReadonlyQuery("SELECT AnalyticsDb.dbo.ufn_Calc(1);"));
+        var crossDbGuard = new ReadonlySqlGuard(CreateOptions(database: "MainDb", siblings: ["AltDb"], allowCrossDatabase: true));
+        crossDbGuard.ValidateReadonlyQuery("SELECT * FROM AltDb.dbo.Orders;");
+        crossDbGuard.ValidateReadonlyQuery("SELECT * FROM AltDb..Orders;");
+        crossDbGuard.ValidateReadonlyQuery("SELECT AltDb.dbo.ufn_Calc(1);");
+        Assert.Throws<SqlMcpException>(() => crossDbGuard.ValidateReadonlyQuery("SELECT * FROM AnalyticsDb.dbo.dw_snapshot_orders;"));
+        Assert.Throws<SqlMcpException>(() => crossDbGuard.ValidateReadonlyQuery("SELECT AnalyticsDb.dbo.ufn_Calc(1);"));
 
         foreach (var blockedMultiSql in new[]
         {
@@ -408,7 +407,7 @@ public sealed class AuditGapRegressionTests
             "SELECT master.sys.fn_varbintohexstr(0x01);"
         })
         {
-            var ex = Assert.Throws<SqlMcpException>(() => multiDbGuard.ValidateReadonlyQuery(blockedMultiSql, "MainDb"));
+            var ex = Assert.Throws<SqlMcpException>(() => crossDbGuard.ValidateReadonlyQuery(blockedMultiSql));
             Assert.Equal(ErrorCodes.SqlGuardRejected, ex.ErrorCode);
         }
     }
@@ -605,11 +604,11 @@ public sealed class AuditGapRegressionTests
             + new string('\n', 35) + "SELECT missing FROM dbo.smSysConfigLogs;";
         var requested = new List<string>();
         var suggestions = await ColumnSuggestions.GetReferencedColumnSuggestionsAsync(
-            ["missing"], sql, 38, "MainDb", CreateOptions(), batch =>
+            ["missing"], sql, 38, CreateOptions(), objects =>
             {
-                requested.AddRange(batch.Objects.Select(o => o.Name));
+                requested.AddRange(objects.Select(o => o.Name));
                 return Task.FromResult(Enumerable.Range(1, 15)
-                    .Select(i => ((string?)batch.Database, "dbo", "smSysConfigLogs", $"col{i}")).ToList());
+                    .Select(i => ((string?)"MainDb", "dbo", "smSysConfigLogs", $"col{i}")).ToList());
             }, CancellationToken.None);
         Assert.Equal(["smSysConfigLogs"], requested);
         Assert.StartsWith("dbo.smSysConfigLogs columns (15):", Assert.Single(Assert.IsType<string[]>(suggestions)));
@@ -624,12 +623,11 @@ public sealed class AuditGapRegressionTests
     {
         var calls = 0;
         var suggestions = await ColumnSuggestions.GetReferencedColumnSuggestionsAsync(
-            ["bad"], "SELECT id FROM dbo.Visible;\n" + statement, 2, "MainDb", CreateOptions(), batch =>
+            ["bad"], "SELECT id FROM dbo.Visible;\n" + statement, 2, CreateOptions(), objects =>
             {
-                Assert.Equal("MainDb", batch.Database);
                 calls++;
                 var rows = new List<(string?, string, string, string)>();
-                if (batch.Objects.Any(o => o.Name == "Visible"))
+                if (objects.Any(o => o.Name == "Visible"))
                 {
                     rows.Add(("MainDb", "dbo", "Visible", "id"));
                 }
@@ -776,7 +774,7 @@ public sealed class AuditGapRegressionTests
     }
 
     [Fact]
-    public void Sql207_CrossDatabaseThreePartNames_ExtractsRespectsAllowedDatabases_AndFormatsDatabasePrefix()
+    public void Sql207_CrossDatabaseThreePartNames_ExtractsAndSkipsNonLocalReferences_AndFormatsDatabasePrefix()
     {
         var refs = ErrorReferences.ExtractReferencedObjectNames(
             """
@@ -807,10 +805,10 @@ public sealed class AuditGapRegressionTests
             ],
             fallbackRefs);
 
-        // Enforce allowedDatabases and allowSystemDatabases boundary when allowCrossDatabase=true.
+        // Even with SELECT on the sibling targets, suggestions are confined to the bound database.
         var crossDbOptions = CreateOptions(
             database: "AppDb",
-            allowedDatabases: ["AppDb", "IntegrationDb", "AuditLogDb"],
+            siblings: ["IntegrationDb", "AuditLogDb"],
             allowCrossDatabase: true);
         var scope = ReferenceScope.ResolveReferencedObjectScope(
             [
@@ -820,28 +818,28 @@ public sealed class AuditGapRegressionTests
                 ("UnlistedDb", "dbo", "SecretTable"),
                 ("master", "dbo", "spt_values")
             ],
-            currentDatabase: "AppDb",
             crossDbOptions);
 
-        Assert.Equal(["AppDb", "IntegrationDb", "AuditLogDb"], scope.AllowedBatches.Select(b => b.Database).ToArray());
-        Assert.Equal(2, scope.SkippedNotes.Count);
-        Assert.Contains(scope.SkippedNotes, n => n.Contains("UnlistedDb.dbo.SecretTable", StringComparison.Ordinal) && n.Contains("allowedDatabases", StringComparison.Ordinal));
+        Assert.Equal(("dbo", "LocalOrders"), Assert.Single(scope.Objects));
+        Assert.Equal(("AppDb", "dbo", "LocalOrders"), Assert.Single(scope.AllowedReferences));
+        Assert.Equal(4, scope.SkippedNotes.Count);
+        foreach (var blocked in new[] { "IntegrationDb.dbo.SyncTask", "AuditLogDb.dbo.ApiAudit", "UnlistedDb.dbo.SecretTable" })
+            Assert.Contains(scope.SkippedNotes, n => n.Contains(blocked, StringComparison.Ordinal) && n.Contains("bound target", StringComparison.Ordinal));
         Assert.Contains(scope.SkippedNotes, n => n.Contains("master.dbo.spt_values", StringComparison.Ordinal) && n.Contains("allowSystemDatabases=false", StringComparison.Ordinal));
 
         // When allowCrossDatabase=false, same-DB 3-part is allowed while sibling DB is blocked.
         var singleDbOptions = CreateOptions(
             database: "AppDb",
-            allowedDatabases: ["AppDb", "IntegrationDb"],
+            siblings: ["IntegrationDb"],
             allowCrossDatabase: false);
         var singleScope = ReferenceScope.ResolveReferencedObjectScope(
             [
                 ("AppDb", "dbo", "LocalOrders"),
                 ("IntegrationDb", "dbo", "SyncTask")
             ],
-            currentDatabase: "AppDb",
             singleDbOptions);
-        Assert.Equal(["AppDb"], singleScope.AllowedBatches.Select(b => b.Database).ToArray());
-        Assert.Contains(singleScope.SkippedNotes, n => n.Contains("IntegrationDb.dbo.SyncTask", StringComparison.Ordinal) && n.Contains("allowCrossDatabase=false", StringComparison.Ordinal));
+        Assert.Equal(("AppDb", "dbo", "LocalOrders"), Assert.Single(singleScope.AllowedReferences));
+        Assert.Contains(singleScope.SkippedNotes, n => n.Contains("IntegrationDb.dbo.SyncTask", StringComparison.Ordinal) && n.Contains("bound target", StringComparison.Ordinal));
 
         // Ranking keeps same-named tables isolated by database and prefixes cross-DB objects with Database.Schema.Object.
         var crossDbRanked = ColumnSuggestions.RankColumnSuggestions(
@@ -894,20 +892,21 @@ public sealed class AuditGapRegressionTests
     [Fact]
     public async Task Options_ResolveOptionalQualifiedObject_HandlesOmittedSchema_BracketedDots_FourPartRejection_AndRegexFindUsage()
     {
-        var options = CreateOptions(database: "MainDb", allowedDatabases: ["MainDb", "AltDb"]);
+        var options = CreateOptions(database: "MainDb", siblings: ["AltDb"]);
 
-        Assert.Equal(("AltDb", "dbo", "Orders"), options.ResolveOptionalQualifiedObject(null, "dbo", "AltDb..Orders", "MainDb"));
-        Assert.Equal(("AltDb", "dbo", "Orders"), options.ResolveQualifiedObject(null, null, "AltDb..Orders", "dbo", "MainDb"));
-        Assert.Equal(("MainDb", "dbo", "My.Table"), options.ResolveOptionalQualifiedObject(null, "dbo", "dbo.[My.Table]", "MainDb"));
-        Assert.Equal(("MainDb", "dbo", "My]Table"), options.ResolveOptionalQualifiedObject(null, "dbo", "[My]]Table]", "MainDb"));
+        Assert.Equal(("MainDb", "dbo", "Orders"), options.ResolveOptionalQualifiedObject(null, "dbo", "MainDb..Orders"));
+        Assert.Equal(("MainDb", "dbo", "Orders"), options.ResolveQualifiedObject(null, null, "MainDb..Orders", "dbo"));
+        Assert.Throws<SqlMcpException>(() => options.ResolveQualifiedObject(null, null, "AltDb..Orders"));
+        Assert.Equal(("MainDb", "dbo", "My.Table"), options.ResolveOptionalQualifiedObject(null, "dbo", "dbo.[My.Table]"));
+        Assert.Equal(("MainDb", "dbo", "My]Table"), options.ResolveOptionalQualifiedObject(null, "dbo", "[My]]Table]"));
 
         foreach (var malformed in new[] { "Srv.AltDb.dbo.Orders", ".Orders", "dbo.", "..Orders", "[unclosed.Orders" })
         {
-            var ex = Assert.Throws<SqlMcpException>(() => options.ResolveOptionalQualifiedObject(null, "dbo", malformed, "MainDb"));
+            var ex = Assert.Throws<SqlMcpException>(() => options.ResolveOptionalQualifiedObject(null, "dbo", malformed));
             Assert.Equal(ErrorCodes.ConfigInvalid, ex.ErrorCode);
         }
 
-        var badSchemaEx = Assert.Throws<SqlMcpException>(() => options.ResolveOptionalQualifiedObject(null, "a.b.c", "Orders", "MainDb"));
+        var badSchemaEx = Assert.Throws<SqlMcpException>(() => options.ResolveOptionalQualifiedObject(null, "a.b.c", "Orders"));
         Assert.Equal(ErrorCodes.ConfigInvalid, badSchemaEx.ErrorCode);
 
         // find_usage in regex/exact_text/contains mode must not parse pattern dots/brackets as object qualifiers.
@@ -989,31 +988,10 @@ public sealed class AuditGapRegressionTests
         Assert.Equal(ErrorCodes.ConfigInvalid, items[1].GetProperty("errorCode").GetString());
     }
 
-    private static SqlServerMcpOptions CreateOptions(
-        string database = "MainDb",
-        string[]? allowedDatabases = null,
-        bool allowCrossDatabase = false,
-        int maxResultMb = 5,
-        string responseFormat = ResponseOptions.ContentJson)
-    {
-        return new SqlServerMcpOptions
-        {
-            Server = "lab.invalid",
-            Database = database,
-            AllowedDatabases = allowedDatabases ?? [database],
-            CredentialTarget = "missing-cred",
-            Security = new SecurityOptions
-            {
-                AllowCrossDatabase = allowCrossDatabase
-            },
-            Limits = new LimitOptions
-            {
-                MaxResultMb = maxResultMb
-            },
-            Response = new ResponseOptions
-            {
-                Format = responseFormat
-            }
-        };
-    }
+    private static CompiledTarget CreateOptions(
+        string database = "MainDb", string[]? siblings = null, bool allowCrossDatabase = false,
+        int maxResultMb = 5, string responseFormat = ResponseOptions.ContentJson) =>
+        TestTarget.Create(database, server: "lab.invalid", siblings: siblings,
+            profile: new() { Permissions = ["SELECT", "VIEW DEFINITION"], AllowCrossDatabase = allowCrossDatabase },
+            limits: new() { MaxResultMb = maxResultMb }, format: responseFormat);
 }

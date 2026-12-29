@@ -101,33 +101,21 @@ public sealed class OptionsDefaultsTests
     }
 
     [Fact]
-    public void DeploymentOptions_AreDisabledByDefaultAndEnforceDatabaseWhitelist()
+    public void DeploymentRequiresAPolicyOnTheExactBoundTarget()
     {
-        var defaults = new DeploymentOptions();
-        Assert.False(defaults.AllowModuleDeployment);
-        Assert.False(defaults.AllowAdditiveTableDdl);
-        Assert.Empty(defaults.WritableDatabases);
-        Assert.False(defaults.IsEnabled);
+        var defaults = TestTarget.Create("AppDb_Archive");
+        Assert.False(defaults.Policy.HasAnyDeployment);
+        Assert.False(defaults.Policy.HasTableDeployment);
+        Assert.True(defaults.Policy.ReadOnly);
+        Assert.Equal(ErrorCodes.DeploymentNotAllowed, Assert.Throws<SqlMcpException>(() =>
+            defaults.RequireDeployment("AppDb_Archive")).ErrorCode);
 
-        var options = new SqlServerMcpOptions
-        {
-            Server = "localhost,1433",
-            Database = "AppDb_Dev",
-            AllowedDatabases = ["AppDb_Dev", "AppDb_Archive", "AppDb_Test"],
-            CredentialTarget = "sqlserver-mcp/AppDb_Dev",
-            Deployment = new DeploymentOptions
-            {
-                AllowModuleDeployment = true,
-                WritableDatabases = ["[AppDb_Dev]", "AppDb_Test"]
-            }
-        };
-        options.Deployment.NormalizeAndValidate(Path.GetTempPath(), options.GetEffectiveAllowedDatabases(), false);
-
-        Assert.Equal("AppDb_Dev", options.ResolveWritableDatabase("AppDb_Dev"));
-        Assert.Equal("AppDb_Test", options.ResolveWritableDatabase("[appdb_test]"));
-        var exSnap = Assert.Throws<SqlMcpException>(() => options.ResolveWritableDatabase("AppDb_Archive"));
-        Assert.Equal(ErrorCodes.DeploymentNotAllowed, exSnap.ErrorCode);
-        Assert.Throws<SqlMcpException>(() => options.ResolveWritableDatabase(null));
+        var options = TestTarget.Create("AppDb_Dev", profile: PermissionProfile.Builtins()["module-deploy"],
+            siblings: ["AppDb_Test", "AppDb_Archive"]);
+        Assert.Equal("AppDb_Dev", options.RequireDeployment("AppDb_Dev"));
+        Assert.Equal("AppDb_Dev", options.RequireDeployment("[appdb_dev]"));
+        Assert.Throws<SqlMcpException>(() => options.RequireDeployment("AppDb_Test"));
+        Assert.Throws<SqlMcpException>(() => options.RequireDeployment(null));
     }
 
     [Fact]

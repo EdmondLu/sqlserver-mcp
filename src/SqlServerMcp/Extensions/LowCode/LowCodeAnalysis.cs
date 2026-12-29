@@ -1,7 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Infrastructure;
 
 namespace SqlServerMcp.Extensions.LowCode;
@@ -74,7 +74,7 @@ internal sealed record LowCodeResult(string Status, string? PageRef, string? Key
 
 // A new analysis is allocated for each call. It never caches a database layout,
 // a permission decision, or an incomplete result across bound connections.
-internal sealed class LowCodeAnalysis(LimitOptions limits, bool canReadDependencies,
+internal sealed class LowCodeAnalysis(ExecutionLimits limits, bool canReadDependencies,
     Func<LowCodeCommand, CancellationToken, Task<List<LowCodeRow>>> read)
 {
     private readonly List<SourceCoverage> _coverage = [];

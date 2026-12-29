@@ -1,5 +1,4 @@
 using System.Data.Common;
-using SqlServerMcp.Configuration;
 using SqlServerMcp.DataAccess;
 using SqlServerMcp.Infrastructure;
 
@@ -8,15 +7,8 @@ namespace SqlServerMcp.Sql;
 internal delegate Task<(object? ReturnCode, object[] ResultSets)> ProcedureRpc(
     DbConnection connection, DbTransaction transaction, GuardedDataProcedure call, CancellationToken token);
 
-public sealed partial class SqlMetadataService : IWriteConnections
+public sealed partial class SqlMetadataService
 {
-    internal SqlServerMcpOptions WriteOptions => _options;
-
-    async Task<DbConnection> IWriteConnections.OpenDataAsync(SqlPermission required, CancellationToken token) =>
-        await _connectionFactory.OpenDataConnectionAsync(required, token);
-
-    void IWriteConnections.RetireDataPool(DbConnection connection) => WriteCommands.ClearPool(connection);
-
     internal async Task<(object? ReturnCode, object[] ResultSets)> ExecuteProcedureRpcAsync(
         DbConnection connection, DbTransaction transaction, GuardedDataProcedure call, CancellationToken token)
     {

@@ -143,7 +143,7 @@ public sealed class FocusedLowCodeTests(ITestOutputHelper output)
     public async Task AutoPreservesDepFormSqlEvenWithFields()
     {
         var selection = PageSelection.Resolve(["dep", "dyncui"], null, "dep:form:id:p");
-        var analysis = new LowCodeAnalysis(new LimitOptions(), true, (command, _) =>
+        var analysis = new LowCodeAnalysis(new ExecutionLimits(new LimitOptions()), true, (command, _) =>
         {
             if (command.Sql.Contains("sys.tables"))
                 return Task.FromResult(new[] { "id", "list_sql" }.Select(c =>
@@ -162,7 +162,7 @@ public sealed class FocusedLowCodeTests(ITestOutputHelper output)
         bool clipped = false, string usable = "1", bool overload = false, int maxRows = 500,
         LowCodeRow? extraControl = null)
     {
-        var analysis = new LowCodeAnalysis(new LimitOptions { MaxTextLength = 4096, MaxRows = maxRows }, true,
+        var analysis = new LowCodeAnalysis(new ExecutionLimits(new LimitOptions { MaxTextLength = 4096, MaxRows = maxRows }), true,
             (command, _) => Task.FromResult(Read(command.Sql)));
         var selection = PageSelection.Resolve(["dyncui"], null, "dyncui:page:id:p");
         return analysis.RunAsync(selection, null, 1, default, fields, detailLevel);

@@ -6,23 +6,25 @@ using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.DataAccess;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Runtime;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Mcp;
 
 // This is a request-local view of the existing lease. It never owns a second catalog or pool.
-internal sealed class ToolInvocation(ToolPolicy policy, RuntimeCatalog.RequestLease lease, SqlBackend target,
+internal sealed class ToolInvocation(ToolPolicy policy, RuntimeCatalog.RequestLease lease, SqlBackend? target,
     SqlBackend? other, string? connection, ILogger logger)
 {
     private const string Key = "SqlServerMcp.AuthorizedDatabase";
     internal ToolPolicy Policy => policy;
     internal RuntimeCatalog.RequestLease Lease => lease;
-    internal SqlBackend Target => target;
+    internal SqlBackend Target => target ?? throw V4Config.Invalid("Missing database target.");
+    internal IResponseContext Response => target is null ? lease.Registry.Offline : target.Options;
     internal SqlBackend Other => other ?? throw V4Config.Invalid("Missing comparison target.");
     internal string Connection => connection ?? throw V4Config.Invalid("Missing connection.");
 
     internal static void Bind(RequestContext<CallToolRequestParams> context, ToolPolicy policy,
-        RuntimeCatalog.RequestLease lease, SqlBackend target, SqlBackend? other, ILogger logger)
+        RuntimeCatalog.RequestLease lease, SqlBackend? target, SqlBackend? other, ILogger logger)
     {
         var connection = policy.Target == TargetKind.Connection
             ? context.Params!.Arguments!["connection"].GetString() : null;
@@ -41,13 +43,13 @@ internal sealed class ToolInvocation(ToolPolicy policy, RuntimeCatalog.RequestLe
 
     // Discovery and refresh stay synchronous so their task-support hints remain unchanged.
     internal CallToolResult OfflineResult(object body) =>
-        ToolResponse.SuccessResult(policy.Name, body, target.Options, null, 0);
+        ToolResponse.SuccessResult(policy.Name, body, lease.Registry.Offline, null, 0);
 
     internal Task<CallToolResult> RunObjectAsync(string schema, string name,
         Func<string, string, Task<object>> action, string? auditName = null) =>
         RunAsync(() =>
         {
-            var options = target.Options;
+            var options = Target.Options;
             var (_, s, n) = options.ResolveQualifiedObject(options.Database, schema, name);
             return action(s, n);
         }, schema, name, auditName: auditName);
@@ -57,9 +59,9 @@ internal sealed class ToolInvocation(ToolPolicy policy, RuntimeCatalog.RequestLe
         Func<string?>? resolvedSql = null, string? auditName = null, string? procedure = null,
         bool deploymentPreview = false) where TResult : notnull
     {
-        var options = target.Options;
+        var options = Response;
         var log = logger.ForContext("tool_name", auditName ?? policy.Name);
-        if (policy.HasDatabase) log = log.ForContext("database", options.Database);
+        if (policy.HasDatabase) log = log.ForContext("database", Target.Options.Database);
         var write = policy.WriteOperation;
         bool? readOnlyOverride = write == null || deploymentPreview ? null : false;
         if (write != null)
@@ -70,7 +72,7 @@ internal sealed class ToolInvocation(ToolPolicy policy, RuntimeCatalog.RequestLe
             {
                 try
                 {
-                    var safe = GuardedDataProcedure.Authorize(procedure, null, options.Policy);
+                    var safe = GuardedDataProcedure.Authorize(procedure, null, Target.Options.Policy);
                     log = log.ForContext("procedure", $"{safe.Schema}.{safe.Name}");
                 }
                 catch (SqlMcpException) { /* The guarded operation reports the validation error. */ }
@@ -79,7 +81,7 @@ internal sealed class ToolInvocation(ToolPolicy policy, RuntimeCatalog.RequestLe
         else
         {
             if (objectName != null) log = log.ForContext("schema", schema).ForContext("object", objectName);
-            if (options.Logging.LogSql && sql != null) log = log.ForContext("sql", SensitiveDataRedactor.Redact(sql));
+            if (lease.Registry.Config.Logging.LogSql && sql != null) log = log.ForContext("sql", SensitiveDataRedactor.Redact(sql));
         }
         var timer = Stopwatch.StartNew();
         try
@@ -87,7 +89,7 @@ internal sealed class ToolInvocation(ToolPolicy policy, RuntimeCatalog.RequestLe
             var body = await action();
             timer.Stop();
             var result = ToolResponse.SuccessResult(policy.Name, body, options,
-                target.Connections.CachedUserName, timer.ElapsedMilliseconds, options.Database, readOnlyOverride);
+                target?.Executor.CachedUserName, timer.ElapsedMilliseconds, readOnlyOverride);
             // Guarded changes check their response before commit. A new post-commit size
             // error would hide a successful write or an unconfirmed deployment inspection.
             if (write == null)
@@ -106,7 +108,7 @@ internal sealed class ToolInvocation(ToolPolicy policy, RuntimeCatalog.RequestLe
                 .ForContext("error_code", failure.ErrorCode);
             if (write == null) failed = failed.ForContext("error_message", SensitiveDataRedactor.Redact(failure.Message));
             failed.Warning("MCP tool failed");
-            return await ToolFailureMapper.FromInvocationAsync(policy, target, failure, logger,
+            return await ToolFailureMapper.FromInvocationAsync(policy, target, options, failure, logger,
                 resolvedSql?.Invoke() ?? sql, timer.ElapsedMilliseconds, readOnlyOverride);
         }
     }

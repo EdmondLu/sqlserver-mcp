@@ -1,5 +1,6 @@
 using System.Data;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using static SqlServerMcp.Sql.ErrorReferences;
 using static SqlServerMcp.Sql.ObjectNames;
 using static SqlServerMcp.Sql.ReferenceScope;
@@ -22,28 +23,29 @@ internal static class ColumnSuggestions
 
     internal const int MaxInvalidColumnsForErrorSuggestions = 10;
 
+
     internal static async Task<string[]?> GetReferencedColumnSuggestionsAsync(
-        IReadOnlyList<string> invalidColumns, string? sql, int? lineNumber, string currentDatabase,
-        SqlServerMcpOptions options,
-        Func<ReferencedDatabaseBatch, Task<List<(string? Database, string Schema, string ObjectName, string ColumnName)>>> lookup,
+        IReadOnlyList<string> invalidColumns, string? sql, int? lineNumber, CompiledTarget options,
+        Func<IReadOnlyList<(string? Schema, string Name)>,
+            Task<List<(string? Database, string Schema, string ObjectName, string ColumnName)>>> lookup,
         CancellationToken cancellationToken)
     {
         // Null requests an unscoped retry. An empty result suppresses both lookup paths.
-        if (options.Policy?.Has(SqlPermission.ViewDefinition) == false) return [];
+        if (!options.Policy.Has(SqlPermission.ViewDefinition)) return [];
         var references = ExtractReferencedObjectNames(sql, lineNumber, out var lineScoped);
         while (true)
         {
-            var scope = ResolveReferencedObjectScope(references, currentDatabase, options);
-            var rows = new List<(string? Database, string Schema, string ObjectName, string ColumnName)>();
-            foreach (var batch in scope.AllowedBatches)
+            var scope = ResolveReferencedObjectScope(references, options);
+            List<(string? Database, string Schema, string ObjectName, string ColumnName)> rows = [];
+            if (scope.Objects.Count > 0)
             {
                 try
                 {
-                    rows.AddRange(await lookup(batch));
+                    rows = await lookup(scope.Objects);
                 }
-                catch (Exception) when (!cancellationToken.IsCancellationRequested && (lineScoped || scope.AllowedBatches.Count > 1))
+                catch (Exception) when (!cancellationToken.IsCancellationRequested && lineScoped)
                 {
-                    // Try other accessible databases or the full script if the statement lookup failed.
+                    // A failed statement lookup can still fall back to local objects in the full script.
                 }
             }
 
@@ -51,7 +53,7 @@ internal static class ColumnSuggestions
             {
                 // Only a script without any references should use the existing unscoped column search.
                 return references.Count == 0 ? null : RankColumnSuggestions(
-                    invalidColumns, rows, scope.AllowedReferences, currentDatabase, scope.SkippedNotes);
+                    invalidColumns, rows, scope.AllowedReferences, options.Database, scope.SkippedNotes);
             }
 
             references = ExtractReferencedObjectNames(sql);

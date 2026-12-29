@@ -1,5 +1,6 @@
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 
 namespace SqlServerMcp.Sql;
 
@@ -24,23 +25,19 @@ internal sealed class ReadonlyReferenceChecker
         "sys.dm_tran_"
     ];
 
-    private readonly SecurityOptions _security;
-    private readonly IReadOnlyCollection<string> _allowedDatabases;
+    private readonly CompiledTarget _target;
+    private DatabasePolicy Policy => _target.Policy;
     private readonly bool _isRemote;
-    private readonly string? _currentDatabase;
     private readonly SqlPermission _crossDatabasePermissions;
     private bool _hasCrossDatabaseRejection;
     private bool _hasAmbiguousXmlCall;
 
     public ReadonlyReferenceChecker(
-        SecurityOptions security, IReadOnlyCollection<string> allowedDatabases, bool isRemote,
-        string? currentDatabase, SqlPermission crossDatabasePermissions, List<string> errors)
+        CompiledTarget target, bool isRemote, SqlPermission crossDatabasePermissions, List<string> errors)
     {
         _crossDatabasePermissions = crossDatabasePermissions;
-        _security = security;
-        _allowedDatabases = allowedDatabases;
+        _target = target;
         _isRemote = isRemote;
-        _currentDatabase = currentDatabase;
         Errors = errors;
     }
 
@@ -65,8 +62,8 @@ internal sealed class ReadonlyReferenceChecker
     {
         _hasCrossDatabaseRejection = true;
         // A table alias can also be a real database name. Keep the database hint for known targets.
-        if (xmlColumn && databaseName != _currentDatabase &&
-            _security.CrossDatabasePolicies is { } policies && !policies.ContainsKey(databaseName))
+        if (xmlColumn && databaseName != _target.Database &&
+            !_target.ConnectionPolicies.ContainsKey(databaseName))
             _hasAmbiguousXmlCall = true;
     }
 
@@ -104,19 +101,18 @@ internal sealed class ReadonlyReferenceChecker
 
             // An explicitly approved link has its own catalog and login mapping.
             // The local policy dictionary only describes the originating connection.
-            var linkedCatalog = _isRemote && _security.LinkedReadServers.Length != 0;
-            if ((_isRemote || !_security.AllowSystemDatabases) &&
-                SecurityOptions.SystemDatabases.Contains(databaseName.Trim()))
+            var linkedCatalog = _isRemote && Policy.LinkedReadServers.Length != 0;
+            if (DatabasePolicy.SystemDatabases.Contains(databaseName.Trim()))
             {
                 Errors.Add($"System database reference '{databaseName}' is not allowed.");
                 return;
             }
-            if (!linkedCatalog && !_security.AllowCrossDatabase)
+            if (!linkedCatalog && !Policy.AllowCrossDatabase)
             {
                 NoteCrossDatabaseRejection(databaseName, xmlColumn);
-                var isSameDb = string.Equals(databaseName, _currentDatabase, StringComparison.Ordinal);
+                var isSameDb = string.Equals(databaseName, _target.Database, StringComparison.Ordinal);
                 var sameDbNote = isSameDb
-                    ? $" (matches current database '{_currentDatabase}'; omit database prefix and use schema.object)"
+                    ? $" (matches current database '{_target.Database}'; omit database prefix and use schema.object)"
                     : string.Empty;
                 Errors.Add($"Cross-database object reference '{display}' is not allowed{sameDbNote}.");
                 return;
@@ -141,13 +137,11 @@ internal sealed class ReadonlyReferenceChecker
     }
 
     private bool HasDatabasePermission(string databaseName) =>
-        _security.CrossDatabasePolicies is { } policies
-            ? policies.TryGetValue(databaseName, out var other) && other.Has(_crossDatabasePermissions)
-            : _allowedDatabases.Contains(databaseName, StringComparer.Ordinal);
+        _target.ConnectionPolicies.TryGetValue(databaseName, out var other) && other.Has(_crossDatabasePermissions);
 
     private void ValidateDmv(string twoPartName)
     {
-        if (!_security.AllowDmvQueries)
+        if (!Policy.AllowDmvQueries)
         {
             Errors.Add($"DMV query '{twoPartName}' is not allowed by config.");
             return;
@@ -163,7 +157,7 @@ internal sealed class ReadonlyReferenceChecker
             return;
         }
 
-        if (!_security.AllowServerLevelDmv && ServerLevelDmvPrefixes.Any(prefix =>
+        if (!Policy.AllowServerLevelDmv && ServerLevelDmvPrefixes.Any(prefix =>
                 twoPartName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
         {
             Errors.Add($"Server-level DMV query '{twoPartName}' is not allowed by config.");

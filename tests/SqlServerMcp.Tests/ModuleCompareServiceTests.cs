@@ -6,6 +6,8 @@ using SqlServerMcp.Core;
 using SqlServerMcp.Features;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Mcp;
+using SqlServerMcp.Runtime;
 using SqlServerMcp.Sql;
 using Module = SqlServerMcp.Sql.ModuleDefinitionInfo;
 
@@ -198,17 +200,16 @@ public sealed class ModuleCompareServiceTests
     [Fact]
     public async Task BudgetsTheSerializedResponseIncludingBothCopiesInDualMode()
     {
-        var target = SqlServerRouterTests.Router().Lookup("dev", "Test");
-        target.Options.Limits.MaxResultMb = 1;
+        static SqlBackend Target(string format) => new(
+            TestTarget.Create("Test", "dev", limits: new() { MaxResultMb = 1 }, format: format),
+            new SqlServerRouterTests.Credentials(), ToolResponse.GetSuccessPayloadLengthBytes);
         var padding = new string('x', 270_000);
-        Task<object> Compare() => CompareWithReaderAsync(
+        Task<object> Compare(SqlBackend target) => CompareWithReaderAsync(
             target.ModuleComparison, target.ModuleComparison, "dbo", "P", "dbo", "Q",
             false, null, null, null, default, (_, schema, name, _) =>
                 Task.FromResult(Definition(schema, name, $"CREATE PROC dbo.{name} AS SELECT 1; --{padding}")));
-        target.Options.Response.Format = ResponseOptions.ContentJson;
-        await Compare();
-        target.Options.Response.Format = ResponseOptions.Dual;
-        var error = await Assert.ThrowsAsync<SqlMcpException>(Compare);
+        await Compare(Target(ResponseOptions.ContentJson));
+        var error = await Assert.ThrowsAsync<SqlMcpException>(() => Compare(Target(ResponseOptions.Dual)));
         Assert.Equal(ErrorCodes.ResultTooLarge, error.ErrorCode);
         Assert.Equal("Serialized query response exceeded maxResultMb.", error.Message);
     }

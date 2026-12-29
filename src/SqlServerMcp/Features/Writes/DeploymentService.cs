@@ -3,7 +3,6 @@ using System.Data.Common;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
-using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.DataAccess;
 using SqlServerMcp.Infrastructure;
@@ -12,10 +11,10 @@ using SqlServerMcp.Sql;
 namespace SqlServerMcp.Features.Writes;
 
 internal sealed class DeploymentService(
-    SqlServerMcpOptions options,
+    CompiledTarget options,
     IWriteConnections connections,
     DdlDeploymentSqlGuard guard,
-    Action<string> clearDatabaseMetadataCaches)
+    Action clearMetadataCaches)
 {
     private static readonly UTF8Encoding Utf8WithBom = new(encoderShouldEmitUTF8Identifier: true);
     private readonly DeploymentSnapshotReader _snapshots =
@@ -28,7 +27,7 @@ internal sealed class DeploymentService(
         bool dryRun,
         CancellationToken cancellationToken)
     {
-        var targetDatabase = options.ResolveWritableDatabase(database);
+        var targetDatabase = options.RequireDeployment(database);
         var hasFilePath = !string.IsNullOrWhiteSpace(filePath);
         var hasScript = !string.IsNullOrWhiteSpace(script);
         if (hasFilePath == hasScript)
@@ -205,7 +204,7 @@ internal sealed class DeploymentService(
         return await CommitAndInspectDeploymentAsync(transaction, targetDatabase, scriptSha256, backupFiles, async () =>
         {
             totalStopwatch.Stop();
-            clearDatabaseMetadataCaches(targetDatabase);
+            clearMetadataCaches();
             var updated = await ReadSnapshotsAsync(connection, transaction: null, plan, cancellationToken);
 
             var moduleResults = plan.ModulesToSnapshot.Select(target =>
@@ -369,7 +368,7 @@ internal sealed class DeploymentService(
 
         var now = DateTimeOffset.Now;
         var dayFolder = Path.Combine(
-            options.Deployment.ResolvedBackupDirectory,
+            options.BackupDirectory,
             SanitizeFileSegment(targetDatabase),
             now.ToString("yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture));
         Directory.CreateDirectory(dayFolder);

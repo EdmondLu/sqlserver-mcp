@@ -17,7 +17,7 @@ internal sealed record Source(
 
 internal sealed record PageSelection(PageType[] Types, string? Key, bool ById, bool ByMenu = false)
 {
-    internal static PageSelection Resolve(string[] extensions, string? framework, string? pageRef = null)
+    internal static PageSelection Resolve(IReadOnlyCollection<string> extensions, string? framework, string? pageRef = null)
     {
         var types = Frameworks.Enabled(extensions);
         if (!string.IsNullOrWhiteSpace(framework))
@@ -58,7 +58,7 @@ internal sealed record PageSelection(PageType[] Types, string? Key, bool ById, b
 
 internal static class Frameworks
 {
-    public static PageType[] Enabled(string[] extensions) =>
+    public static PageType[] Enabled(IReadOnlyCollection<string> extensions) =>
     [
         .. extensions.Contains("dep", StringComparer.Ordinal) ? DepAdapter.Types : [],
         .. extensions.Contains("dyncui", StringComparer.Ordinal) ? DyncUiAdapter.Types : []

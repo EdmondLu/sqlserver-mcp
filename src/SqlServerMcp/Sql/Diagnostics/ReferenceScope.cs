@@ -1,107 +1,51 @@
-using System.Data;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using static SqlServerMcp.Sql.ColumnSuggestions;
 
 namespace SqlServerMcp.Sql;
 
 internal static class ReferenceScope
 {
+
     internal static ReferencedObjectScopeResolution ResolveReferencedObjectScope(
         IReadOnlyList<(string? Database, string? Schema, string Name)> referencedObjects,
-        string currentDatabase,
-        SqlServerMcpOptions options)
+        CompiledTarget options)
     {
-        var effectiveCurrentDb = string.IsNullOrWhiteSpace(currentDatabase)
-            ? SqlServerMcpOptions.NormalizeIdentifier(options.Database)
-            : SqlServerMcpOptions.NormalizeIdentifier(currentDatabase);
-        var allowedDatabases = options.GetEffectiveAllowedDatabases();
-        var batchOrder = new List<string>();
-        var objectsByDb = new Dictionary<string, List<(string? Schema, string Name)>>(StringComparer.OrdinalIgnoreCase);
-        var seenPerDb = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        // Cross-database SELECT never authorizes a metadata lookup on a sibling target.
+        var objects = new List<(string? Schema, string Name)>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var allowedReferences = new List<(string? Database, string? Schema, string Name)>();
         var skippedNotes = new List<string>();
         var seenSkippedNotes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var obj in referencedObjects.Take(MaxReferencedObjectsForErrorSuggestions))
         {
-            string targetDb;
-            if (string.IsNullOrWhiteSpace(obj.Database))
+            if (!string.IsNullOrWhiteSpace(obj.Database))
             {
-                targetDb = effectiveCurrentDb;
-            }
-            else
-            {
-                var requestedDb = SqlServerMcpOptions.NormalizeIdentifier(obj.Database);
-                if (requestedDb.Equals(effectiveCurrentDb, StringComparison.OrdinalIgnoreCase))
+                var requestedDb = MetadataIdentifier.NormalizeIdentifier(obj.Database);
+                if (!requestedDb.Equals(options.Database, StringComparison.OrdinalIgnoreCase))
                 {
-                    targetDb = effectiveCurrentDb;
-                }
-                else
-                {
-                    var display = FormatObjectDisplayName(requestedDb, obj.Schema, obj.Name, effectiveCurrentDb);
-                    if (!options.Security.AllowSystemDatabases && SecurityOptions.SystemDatabases.Contains(requestedDb))
-                    {
-                        var note = $"Skipped column lookup for {display}: database '{requestedDb}' is blocked by allowSystemDatabases=false.";
-                        if (seenSkippedNotes.Add(note))
-                        {
-                            skippedNotes.Add(note);
-                        }
-
-                        continue;
-                    }
-
-                    var matchedAllowedDb = allowedDatabases.FirstOrDefault(
-                        db => db.Equals(requestedDb, StringComparison.OrdinalIgnoreCase));
-                    if (matchedAllowedDb is null)
-                    {
-                        var note = $"Skipped column lookup for {display}: database '{requestedDb}' is not in allowedDatabases.";
-                        if (seenSkippedNotes.Add(note))
-                        {
-                            skippedNotes.Add(note);
-                        }
-
-                        continue;
-                    }
-
-                    if (!options.Security.AllowCrossDatabase)
-                    {
-                        var note = $"Skipped column lookup for {display}: cross-database lookup is disabled (allowCrossDatabase=false).";
-                        if (seenSkippedNotes.Add(note))
-                        {
-                            skippedNotes.Add(note);
-                        }
-
-                        continue;
-                    }
-
-                    targetDb = matchedAllowedDb;
+                    var display = FormatObjectDisplayName(requestedDb, obj.Schema, obj.Name, options.Database);
+                    var reason = DatabasePolicy.SystemDatabases.Contains(requestedDb)
+                        ? "is blocked by allowSystemDatabases=false" : "is outside the bound target";
+                    var note = $"Skipped column lookup for {display}: database '{requestedDb}' {reason}.";
+                    if (seenSkippedNotes.Add(note)) skippedNotes.Add(note);
+                    continue;
                 }
             }
 
-            if (!objectsByDb.TryGetValue(targetDb, out var dbObjects))
+            if (seen.Add($"{obj.Schema ?? "*"}.{obj.Name}"))
             {
-                dbObjects = [];
-                objectsByDb[targetDb] = dbObjects;
-                seenPerDb[targetDb] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                batchOrder.Add(targetDb);
-            }
-
-            var objectKey = $"{obj.Schema ?? "*"}.{obj.Name}";
-            if (seenPerDb[targetDb].Add(objectKey))
-            {
-                dbObjects.Add((obj.Schema, obj.Name));
-                allowedReferences.Add((targetDb, obj.Schema, obj.Name));
+                objects.Add((obj.Schema, obj.Name));
+                allowedReferences.Add((options.Database, obj.Schema, obj.Name));
             }
         }
 
-        var batches = batchOrder
-            .Select(db => new ReferencedDatabaseBatch(db, objectsByDb[db]))
-            .ToArray();
-        return new ReferencedObjectScopeResolution(batches, allowedReferences, skippedNotes);
+        return new ReferencedObjectScopeResolution(objects, allowedReferences, skippedNotes);
     }
 }
 
 internal sealed record ReferencedObjectScopeResolution(
-    IReadOnlyList<ReferencedDatabaseBatch> AllowedBatches,
+    IReadOnlyList<(string? Schema, string Name)> Objects,
     IReadOnlyList<(string? Database, string? Schema, string Name)> AllowedReferences,
     IReadOnlyList<string> SkippedNotes);

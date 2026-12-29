@@ -1,5 +1,6 @@
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Infrastructure;
 
 namespace SqlServerMcp.Sql;
@@ -8,32 +9,31 @@ public sealed class ReadonlySqlGuard
 {
     private const int MaxBatchStatements = 150;
 
-    private readonly SqlServerMcpOptions _options;
+    private readonly CompiledTarget _target;
 
-    public ReadonlySqlGuard(SqlServerMcpOptions options)
+    internal ReadonlySqlGuard(CompiledTarget target)
     {
-        _options = options;
+        _target = target;
     }
 
-    public void ValidateReadonlyQuery(string sql, string? currentDatabase = null)
+    public void ValidateReadonlyQuery(string sql)
     {
         ValidateReadonlySelect(
             sql,
             "Only one read-only SELECT or WITH CTE query is supported.",
-            isRemote: false,
-            currentDatabase);
+            isRemote: false);
     }
 
-    public void ValidateShowplanQuery(string sql, string? currentDatabase = null)
+    public void ValidateShowplanQuery(string sql)
     {
         ValidateReadonlySelect(
             sql,
             "Only one read-only SELECT or WITH CTE query can be explained.",
             isRemote: false,
-            currentDatabase, SqlPermission.Select | SqlPermission.Showplan);
+            SqlPermission.Select | SqlPermission.Showplan);
     }
 
-    public void ValidateReadonlyBatch(string sql, string? currentDatabase = null)
+    public void ValidateReadonlyBatch(string sql)
     {
         var script = ReadonlySqlParser.ParseBatch(sql);
 
@@ -60,13 +60,7 @@ public sealed class ReadonlySqlGuard
             batchVisitor.Errors.Add("At least one SELECT result set is required.");
         }
 
-        var effectiveDatabase = string.IsNullOrWhiteSpace(currentDatabase)
-            ? _options.Database
-            : currentDatabase;
-        var objectVisitor = new GuardVisitor(
-            _options.Security, _options.GetEffectiveAllowedDatabases(),
-            isRemote: false,
-            currentDatabase: effectiveDatabase);
+        var objectVisitor = new GuardVisitor(_target, isRemote: false);
         script.Accept(objectVisitor);
         var allErrors = batchVisitor.Errors.Concat(objectVisitor.Errors).Distinct().ToArray();
         if (allErrors.Length > 0)
@@ -99,7 +93,7 @@ public sealed class ReadonlySqlGuard
     }
 
     private void ValidateReadonlySelect(string sql, string parseHint, bool isRemote,
-        string? currentDatabase = null, SqlPermission crossDatabasePermissions = SqlPermission.Select)
+        SqlPermission crossDatabasePermissions = SqlPermission.Select)
     {
         var script = ReadonlySqlParser.ParseSelect(sql, parseHint);
 
@@ -132,18 +126,15 @@ public sealed class ReadonlySqlGuard
                 "Remove INTO and return rows directly.");
         }
 
-        var effectiveDatabase = string.IsNullOrWhiteSpace(currentDatabase)
-            ? _options.Database
-            : currentDatabase;
         var visitor = new GuardVisitor(
-            _options.Security, _options.GetEffectiveAllowedDatabases(),
+            _target,
             isRemote,
             remoteSql => ValidateReadonlySelect(
                 remoteSql,
                 "The OPENQUERY text must contain one read-only SELECT or WITH CTE query.",
                 isRemote: true,
-                effectiveDatabase, crossDatabasePermissions),
-            effectiveDatabase, crossDatabasePermissions);
+                crossDatabasePermissions),
+            crossDatabasePermissions);
         selectStatement.Accept(visitor);
 
         if (visitor.Errors.Count > 0)

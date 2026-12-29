@@ -1,4 +1,5 @@
-using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Core;
+using SqlServerMcp.Runtime;
 using SqlServerMcp.Sql;
 using ModuleDefinitionInfo = SqlServerMcp.Sql.ModuleDefinitionInfo;
 
@@ -60,7 +61,7 @@ internal static class ObjectReaders
 
     private sealed class MetadataReader(SqlMetadataService source) : ILocalComparisonSource
     {
-        public string Database => source.ComparisonDatabase;
+        public string Database => source.CurrentDatabase;
         public Task<ModuleDefinitionInfo> ReadModuleAsync(string schema, string name, CancellationToken cancellationToken) =>
             source.GetModuleDefinitionCoreAsync(schema, name, cancellationToken);
 

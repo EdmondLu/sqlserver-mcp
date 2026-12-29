@@ -1,7 +1,7 @@
 using Microsoft.Extensions.DependencyInjection;
 using ModelContextProtocol.Server;
 using SqlServerMcp.Core;
-using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Runtime;
 
 namespace SqlServerMcp.Mcp;
 
@@ -24,7 +24,7 @@ internal static class ToolCatalog
             "Read known procedure/view logic with get_module_definition. Combine independent metadata reads in batch_metadata. " +
             "Use run_readonly_query for data or exact counts. ";
         var pages = registry.Config.ToolGroups.Contains("lowcode") &&
-            registry.Backends.Any(b => b.Options.Policy?.Extensions.Length > 0);
+            registry.Backends.Any(b => b.Options.Policy.Extensions.Length > 0);
         return common + (pages
             ? "For page logic use inspect_lowcode_page with fields for specific DyncUI columns. For a known configuration row, a targeted SELECT may suffice. " +
               "Use trace_lowcode_references to find affected pages. "

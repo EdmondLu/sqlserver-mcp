@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Text.Json;
-using SqlServerMcp.Configuration;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 
@@ -8,15 +7,16 @@ namespace SqlServerMcp.Tests;
 
 public sealed class DeploymentGuardCorpusTests
 {
-    private const string All = "PROCEDURE|FUNCTION|VIEW|TRIGGER|TYPE|CREATE TABLE|ALTER TABLE|MANAGE INDEX|DROP INDEX";
+    private const string Modules = "PROCEDURE|FUNCTION|VIEW|TRIGGER|TYPE";
+    private const string All = Modules + "|CREATE TABLE|ALTER TABLE|MANAGE INDEX|DROP INDEX";
     private const string Index = "CREATE INDEX IX ON dbo.T(Id)";
     private const string Property = "EXEC sys.sp_addextendedproperty N'Note', 1, N'SCHEMA', N'dbo', ";
 
     private sealed record Example(string Id, string Sql, string Expected,
-        string? Grants = All, bool Additive = true, string Schemas = "dbo");
+        string Grants = All, string Schemas = "dbo");
 
-    // Snapshots from 7ca41b9. Statement, target and diagnostic order are significant.
-    // B<batch>@<start line>[start..end] uses UTF-16 offsets in Sql. Null Grants exercises the no-policy path.
+    // Snapshots from 7ca41b9 with compiled V4 profiles. Statement, target and diagnostic order are significant.
+    // B<batch>@<start line>[start..end] uses UTF-16 offsets in Sql.
     private static readonly Example[] Corpus =
     [
         new("empty", " \t\n ",
@@ -164,23 +164,25 @@ public sealed class DeploymentGuardCorpusTests
         new("old-drop-index", "DROP INDEX dbo.T.IX;",
             "deployment_ast_guard[1]: Line 1, Column 12: Use standard DROP INDEX <index_name> ON <schema.table> syntax."),
         new("disabled", "CREATE TABLE dbo.T (Id int); ALTER TABLE dbo.T ADD Label int; " + Index + "; ALTER INDEX IX ON dbo.T REBUILD; DROP INDEX IX ON dbo.T;",
-            "deployment_ast_guard[1]: Line 1, Column 1: CREATE TABLE is disabled because deployment.allowAdditiveTableDdl=false.; " +
-                "Line 1, Column 30: ALTER TABLE is disabled because deployment.allowAdditiveTableDdl=false.; " +
-                "Line 1, Column 63: CREATE INDEX is disabled because deployment.allowAdditiveTableDdl=false.; " +
-                "Line 1, Column 93: ALTER INDEX is disabled because deployment.allowAdditiveTableDdl=false.; " +
-                "Line 1, Column 126: DROP INDEX is disabled because deployment.allowAdditiveTableDdl=false.", Additive: false),
+            "deployment_ast_guard[1]: Line 1, Column 1: Deployment profile lacks CREATE TABLE.; " +
+                "Line 1, Column 30: Deployment profile lacks ALTER TABLE.; " +
+                "Line 1, Column 63: Deployment profile lacks MANAGE INDEX.; " +
+                "Line 1, Column 93: Deployment profile lacks MANAGE INDEX.; " +
+                "Line 1, Column 126: Deployment profile lacks DROP INDEX.", Modules),
         new("schema-required", "CREATE TABLE T (Id int);",
             "deployment_ast_guard[1]: Line 1, Column 1: Use an explicit schema.object deployment target."),
         new("schema-case", "CREATE TABLE DBO.T (Id int);",
             "deployment_ast_guard[1]: Line 1, Column 14: Target schema 'DBO' is not in deployment.allowedSchemas (dbo)."),
         new("schema-fallback", "CREATE TABLE T (Id int); EXEC sp_refreshview 'V';",
-            "B1@1[0..49] CREATE TABLE, EXEC sp_refreshview Table:app.T,View:app.V | modules=View:app.V | tables=Table:app.T", null, Schemas: "app|sales"),
+            "deployment_ast_guard[1]: Line 1, Column 1: Use an explicit schema.object deployment target.; " +
+                "Line 1, Column 26: Object literal for sp_refreshview must be schema.view with no empty parts.", Schemas: "app|sales"),
         new("schema-dbo", "CREATE TABLE T (Id int); EXEC sp_refreshview 'V';",
-            "B1@1[0..49] CREATE TABLE, EXEC sp_refreshview Table:dbo.T,View:dbo.V | modules=View:dbo.V | tables=Table:dbo.T", null, Schemas: "app|DBO"),
+            "deployment_ast_guard[1]: Line 1, Column 1: Use an explicit schema.object deployment target.; " +
+                "Line 1, Column 26: Object literal for sp_refreshview must be schema.view with no empty parts.", Schemas: "app|DBO"),
         new("legacy-case", "CREATE TABLE DBO.T (Id int);",
-            "B1@1[0..28] CREATE TABLE Table:DBO.T | tables=Table:DBO.T", null),
+            "deployment_ast_guard[1]: Line 1, Column 14: Target schema 'DBO' is not in deployment.allowedSchemas (dbo).", "CREATE TABLE"),
         new("temp", "CREATE TABLE #T (Id int);",
-            "deployment_ast_guard[1]: Line 1, Column 14: Top-level temporary object '#T' is not allowed in deploy_tsql_script.", null),
+            "deployment_ast_guard[1]: Line 1, Column 1: Use an explicit schema.object deployment target."),
         new("qualified", "CREATE TABLE X.dbo.T (Id int);",
             "deployment_ast_guard[1]: Line 1, Column 14: Cross-database or server-qualified target 'X.dbo.T' is not allowed; use schema.object and specify target 'database' explicitly."),
         new("dml", "USE Sample; INSERT dbo.T VALUES (1);\nUPDATE dbo.T SET Id=2; DELETE dbo.T; GRANT SELECT ON dbo.T TO public;",
@@ -199,7 +201,7 @@ public sealed class DeploymentGuardCorpusTests
             "deployment_ast_guard[2]: Line 1, Column 1: Deployment profile lacks FUNCTION.; " +
                 "Line 3, Column 1: Deployment profile lacks TYPE.", "VIEW"),
         new("missing-create", "CREATE TABLE bad.T (Id int);",
-            "deployment_ast_guard[1]: Line 1, Column 1: Deployment profile lacks CREATE TABLE.", "VIEW", Additive: false),
+            "deployment_ast_guard[1]: Line 1, Column 1: Deployment profile lacks CREATE TABLE.", "VIEW"),
         new("missing-alter", "ALTER TABLE dbo.T DROP COLUMN Label;",
             "deployment_ast_guard[1]: Line 1, Column 1: Deployment profile lacks ALTER TABLE.", "CREATE TABLE"),
         new("missing-index", Index + " WITH (DROP_EXISTING=ON);",
@@ -288,24 +290,43 @@ public sealed class DeploymentGuardCorpusTests
 
     public static IEnumerable<object[]> Ids => Corpus.Select(item => new object[] { item.Id });
 
+    [Fact]
+    public void SchemaAuthorizationPreservesCaseWhileDiagnosticsGroupCaseVariants()
+    {
+        var guard = new DdlDeploymentSqlGuard(TestTarget.Create("Corpus", profile: new()
+        {
+            Permissions = ["CREATE TABLE"],
+            AllowedSchemas = ["dbo", "DBO", "app"]
+        }));
+        Assert.Equal("B1@1[0..28] CREATE TABLE Table:dbo.T | tables=Table:dbo.T",
+            Observe(guard, "CREATE TABLE dbo.T (Id int);"));
+        Assert.Equal("B1@1[0..28] CREATE TABLE Table:DBO.T | tables=Table:DBO.T",
+            Observe(guard, "CREATE TABLE DBO.T (Id int);"));
+        Assert.Equal("deployment_ast_guard[1]: Line 1, Column 14: Target schema 'Dbo' is not in deployment.allowedSchemas (dbo, app).",
+            Observe(guard, "CREATE TABLE Dbo.T (Id int);"));
+    }
+
+    [Fact]
+    public void ExplicitSchemaStillRejectsTemporaryDeploymentTargets()
+    {
+        var guard = new DdlDeploymentSqlGuard(TestTarget.Create("Corpus", profile: new()
+        {
+            Permissions = ["CREATE TABLE"]
+        }));
+        Assert.Equal("deployment_ast_guard[1]: Line 1, Column 14: Top-level temporary object '#T' is not allowed in deploy_tsql_script.",
+            Observe(guard, "CREATE TABLE dbo.#T (Id int);"));
+    }
+
     [Theory]
     [MemberData(nameof(Ids))]
     public void MatchesOriginalDeploymentDecision(string id)
     {
         var item = Corpus.Single(c => c.Id == id);
-        var schemas = item.Schemas.Split('|');
-        var guard = new DdlDeploymentSqlGuard(new SqlServerMcpOptions
+        var guard = new DdlDeploymentSqlGuard(TestTarget.Create("Corpus", profile: new()
         {
-            Server = "offline.invalid",
-            Database = "Corpus",
-            CredentialTarget = "unused",
-            Policy = item.Grants is null ? null : new DatabasePolicy("corpus", new PermissionProfile
-            {
-                Permissions = item.Grants.Split('|'),
-                AllowedSchemas = schemas
-            }, []),
-            Deployment = new DeploymentOptions { AllowedSchemas = schemas, AllowAdditiveTableDdl = item.Additive }
-        });
+            Permissions = item.Grants.Split('|'),
+            AllowedSchemas = item.Schemas.Split('|')
+        }));
 
         var originalCulture = CultureInfo.CurrentUICulture;
         try

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Extensions.LowCode;
 
 namespace SqlServerMcp.Tests;
@@ -43,7 +44,7 @@ public sealed class LowCodeMenuStorageTests
         var lookups = 0;
         var reverse = 0;
         var selection = PageSelection.Resolve(["dep", "dyncui"], null, "menu:" + lookup);
-        var analysis = new LowCodeAnalysis(new LimitOptions(), false, (cmd, _) => Task.FromResult(Read(cmd)));
+        var analysis = new LowCodeAnalysis(new ExecutionLimits(new LimitOptions()), false, (cmd, _) => Task.FromResult(Read(cmd)));
         var result = await analysis.RunAsync(selection, null, 1, CancellationToken.None);
         Assert.Equal("resolved", result.Status);
         Assert.Equal(1, lookups);
@@ -212,7 +213,7 @@ public sealed class LowCodeMenuStorageTests
     public async Task DifferentNumbersOnOneMenuRemainAmbiguousBeforeReadingEvidence()
     {
         var selection = PageSelection.Resolve(["dep"], null, "menu:Example");
-        var analysis = new LowCodeAnalysis(new LimitOptions(), false, (cmd, _) => Task.FromResult(Read(cmd)));
+        var analysis = new LowCodeAnalysis(new ExecutionLimits(new LimitOptions()), false, (cmd, _) => Task.FromResult(Read(cmd)));
         var result = await analysis.RunAsync(selection, null, 1, CancellationToken.None);
         Assert.Equal("ambiguous", result.Status);
         Assert.Null(result.PageRef);

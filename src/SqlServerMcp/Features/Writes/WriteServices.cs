@@ -7,10 +7,10 @@ internal static class WriteServices
 {
     extension(SqlMetadataService source)
     {
-        internal GuardedDataService GuardedData => new(source.WriteOptions, source,
+        internal GuardedDataService GuardedData => new(source.Options, source.Executor,
             source.ExecuteProcedureRpcAsync, source.EnsureQueryResultBudget);
 
-        internal DeploymentService Deployment => new(source.WriteOptions, source,
-            source.DeploymentGuard, source.ClearDatabaseMetadataCaches);
+        internal DeploymentService Deployment => new(source.Options, source.Executor,
+            source.DeploymentGuard, source.ClearMetadataCaches);
     }
 }

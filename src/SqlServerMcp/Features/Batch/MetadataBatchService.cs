@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Features.Catalog;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
@@ -231,7 +232,7 @@ internal sealed class MetadataBatchService(SqlMetadataService source, IConfigPat
 
         if (op == "verify_config_patch_file")
         {
-            if (source.Options.Policy is { } policy) ConnectionRegistry.RequireLowCode(policy);
+            source.Options.Policy.RequireLowCode();
             return new(op, item);
         }
         if (op == "find_column")

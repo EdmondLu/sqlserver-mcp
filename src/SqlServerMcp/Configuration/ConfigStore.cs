@@ -1,10 +1,16 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
-using SqlServerMcp.Configuration;
 using SqlServerMcp.Infrastructure;
 
-namespace SqlServerMcp.Management;
+namespace SqlServerMcp.Configuration;
+
+internal static class ManagementConflict
+{
+    internal const string Code = "MANAGEMENT_CONFLICT";
+    internal const string Message = "配置或凭据状态已变化，请刷新后核对并重试。";
+    internal static SqlMcpException Create() => new(Code, Message);
+}
 
 /// <summary>Single file, optimistic revisions, and a cross-process lock for administrative writes.</summary>
 internal sealed class ConfigStore(string path)

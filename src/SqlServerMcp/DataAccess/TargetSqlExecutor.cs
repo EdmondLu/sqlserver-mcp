@@ -1,5 +1,6 @@
 using System.Data.Common;
 using Microsoft.Data.SqlClient;
+using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Infrastructure;
 
@@ -13,18 +14,50 @@ internal interface ISingleRowQuery
 
 // One catalog for the lifetime of a target. Ordinary reads honor the configured
 // ApplicationIntent. Only the guarded write paths request the separate write pool.
-internal sealed class TargetSqlExecutor(SqlEndpoint endpoint, IWindowsCredentialReader reader) : ISingleRowQuery
+internal sealed class TargetSqlExecutor(CompiledTarget target, IWindowsCredentialReader reader)
+    : ISingleRowQuery, IWriteConnections
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
     private WindowsCredential? _credential;
     private volatile string? _read;
     private volatile string? _write;
 
-    public SqlEndpoint Endpoint { get; } = endpoint;
+    public CompiledTarget Target { get; } = target;
+    public SqlEndpoint Endpoint => Target.Endpoint;
     public string? CachedUserName => _credential?.UserName;
     public int CredentialReadCount { get; private set; }
 
-    internal async Task<string> ConnectionStringAsync(bool write, CancellationToken cancellationToken)
+    internal Task<string> ReadConnectionStringAsync(CancellationToken token) => ConnectionStringAsync(false, token);
+
+    internal Task<string> DeploymentConnectionStringAsync(string database, CancellationToken token)
+    {
+        Target.RequireDeployment(database);
+        return ConnectionStringAsync(true, token);
+    }
+
+    internal async Task<SqlConnection> OpenReadAsync(CancellationToken token) =>
+        await OpenAsync(await ReadConnectionStringAsync(token), token);
+
+    async Task<DbConnection> IWriteConnections.OpenInspectionAsync(string database, CancellationToken token)
+    {
+        Target.RequireDeployment(database);
+        return await OpenReadAsync(token);
+    }
+
+    async Task<DbConnection> IWriteConnections.OpenDeploymentAsync(string database, CancellationToken token) =>
+        await OpenAsync(await DeploymentConnectionStringAsync(database, token), token);
+
+    async Task<DbConnection> IWriteConnections.OpenDataAsync(SqlPermission required, CancellationToken token)
+    {
+        if ((required & DatabasePolicy.DataMask) == 0 ||
+            (required & ~(DatabasePolicy.DataMask | SqlPermission.Select)) != 0 || !Target.Policy.Has(required))
+            throw new SqlMcpException(ErrorCodes.SqlGuardRejected, "Data operation is not allowed by this profile.");
+        return await OpenAsync(await ConnectionStringAsync(true, token), token);
+    }
+
+    void IWriteConnections.RetireDataPool(DbConnection connection) => WriteCommands.ClearPool(connection);
+
+    private async Task<string> ConnectionStringAsync(bool write, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if ((write ? _write : _read) is { } cached) return cached;
@@ -37,8 +70,7 @@ internal sealed class TargetSqlExecutor(SqlEndpoint endpoint, IWindowsCredential
                 _credential = reader.ReadGenericCredential(Endpoint.CredentialId);
                 CredentialReadCount++;
             }
-            var name = Endpoint.Id.Connection;
-            var application = name.Length == 0 ? "Codex SqlServerMcp" : $"SqlServerMcp:{name}";
+            var application = $"SqlServerMcp:{Endpoint.Id.Connection}";
             var builder = new SqlConnectionStringBuilder
             {
                 DataSource = Endpoint.Server,
@@ -65,9 +97,9 @@ internal sealed class TargetSqlExecutor(SqlEndpoint endpoint, IWindowsCredential
         }
     }
 
-    internal async Task<SqlConnection> OpenAsync(bool write, CancellationToken cancellationToken)
+    private static async Task<SqlConnection> OpenAsync(string connectionString, CancellationToken cancellationToken)
     {
-        var connection = new SqlConnection(await ConnectionStringAsync(write, cancellationToken));
+        var connection = new SqlConnection(connectionString);
         try
         {
             await connection.OpenAsync(cancellationToken);
@@ -86,7 +118,7 @@ internal sealed class TargetSqlExecutor(SqlEndpoint endpoint, IWindowsCredential
         CancellationToken cancellationToken) where T : class
     {
         // Open failures already carry a connection-stage diagnosis. Only map command failures here.
-        await using var connection = await OpenAsync(false, cancellationToken);
+        await using var connection = await OpenReadAsync(cancellationToken);
         try
         {
             await using var command = new SqlCommand(sql, connection) { CommandTimeout = Endpoint.CommandTimeoutSeconds };

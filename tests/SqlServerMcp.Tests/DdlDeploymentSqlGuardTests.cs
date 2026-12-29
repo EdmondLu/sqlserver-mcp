@@ -10,7 +10,7 @@ public sealed class DdlDeploymentSqlGuardTests
     [Fact]
     public void ValidateAndBuildPlan_AllowsDomainTableTypeAndProcedurePattern()
     {
-        var guard = CreateGuard(allowAdditiveTableDdl: true);
+        var guard = CreateGuard(allowTables: true);
         const string script = """
                               IF OBJECT_ID('sp_domain_PlanningJob_Run','P') IS NOT NULL
                                   DROP PROCEDURE [dbo].sp_domain_PlanningJob_Run
@@ -18,7 +18,7 @@ public sealed class DdlDeploymentSqlGuardTests
                               IF EXISTS(SELECT TOP 1 1 FROM sys.types WHERE name = 'TableChangeLog_Query' AND is_table_type = 1)
                                   DROP TYPE dbo.TableChangeLog_Query
                               GO
-                              CREATE TYPE TableChangeLog_Query AS TABLE(
+                              CREATE TYPE dbo.TableChangeLog_Query AS TABLE(
                                   _id INT IDENTITY(1,1) PRIMARY KEY,
                                   primary_value NVARCHAR(50) NOT NULL DEFAULT ''
                               )
@@ -48,7 +48,7 @@ public sealed class DdlDeploymentSqlGuardTests
     [Fact]
     public void ValidateAndBuildPlan_AllowsAdditiveTableTriggerViewIndexAndMetadataProcs()
     {
-        var guard = CreateGuard(allowAdditiveTableDdl: true);
+        var guard = CreateGuard(allowTables: true);
         const string script = """
                               SET ANSI_NULLS ON;
                               SET QUOTED_IDENTIFIER ON;
@@ -98,11 +98,11 @@ public sealed class DdlDeploymentSqlGuardTests
     }
 
     [Theory]
-    [InlineData("V")]
+    [InlineData("dbo.V")]
     [InlineData("[dbo].[V]")]
-    public void RefreshViewWithoutPolicy_AllowsOneOrTwoPartNames(string target)
+    public void RefreshView_AllowsExplicitSchema(string target)
     {
-        var guard = CreateGuard(allowAdditiveTableDdl: true);
+        var guard = CreateGuard(allowTables: true);
         var plan = guard.ValidateAndBuildPlan($"EXEC sys.sp_refreshview N'{target}';");
         var view = Assert.Single(plan.ModulesToSnapshot);
         Assert.Equal(("dbo", "V"), (view.Schema, view.Name));
@@ -111,7 +111,7 @@ public sealed class DdlDeploymentSqlGuardTests
     [Fact]
     public void ValidateAndBuildPlan_AllowsTopLevelSetNocountOnAndStillRejectsDangerousSetOptions()
     {
-        var guard = CreateGuard(allowAdditiveTableDdl: true);
+        var guard = CreateGuard(allowTables: true);
         const string validScript = """
                                     SET NOCOUNT ON;
                                     GO
@@ -163,6 +163,8 @@ public sealed class DdlDeploymentSqlGuardTests
     [InlineData("DELETE FROM dbo.ExternalAppConfig;", "DeleteStatement")]
     [InlineData("EXEC dbo.sp_ExternalApi_Save @sAppCode = 'AppDb';", "forbidden")]
     [InlineData("EXEC(N'DROP TABLE dbo.ExternalAppConfig');", "forbidden")]
+    [InlineData("CREATE TYPE TableChangeLog_Query AS TABLE(Id int);", "explicit schema")]
+    [InlineData("EXEC sys.sp_refreshview N'V';", "Object literal")]
     [InlineData("EXEC sys.sp_refreshview N'.V';", "Object literal")]
     [InlineData("EXEC sys.sp_refreshview N'V.';", "Object literal")]
     [InlineData("EXEC sys.sp_refreshview N'dbo. .V';", "Object literal")]
@@ -176,7 +178,7 @@ public sealed class DdlDeploymentSqlGuardTests
     [InlineData("IF EXISTS(SELECT 1 FROM dbo.ExternalAppConfig) DROP PROCEDURE dbo.sp_x;\r\nGO\r\nCREATE PROCEDURE dbo.sp_x AS SELECT 1;", "metadata views")]
     public void ValidateAndBuildPlan_RejectsDangerousOrInvalidTopLevelConstructs(string badSql, string expectedReasonSubstring)
     {
-        var guard = CreateGuard(allowAdditiveTableDdl: true);
+        var guard = CreateGuard(allowTables: true);
 
         var ex = Assert.Throws<SqlMcpException>(() => guard.ValidateAndBuildPlan(badSql));
 
@@ -189,7 +191,7 @@ public sealed class DdlDeploymentSqlGuardTests
     [InlineData("CREATE OR ALTER VIEW dbo.vw_repeat AS SELECT 1 AS a;\r\nGO 2")]
     public void ValidateAndBuildPlan_RejectsSyntaxLevelThreePartProcAndBatchRepeatCount(string invalidSyntaxSql)
     {
-        var guard = CreateGuard(allowAdditiveTableDdl: true);
+        var guard = CreateGuard(allowTables: true);
 
         var ex = Assert.Throws<SqlMcpException>(() => guard.ValidateAndBuildPlan(invalidSyntaxSql));
 
@@ -197,15 +199,15 @@ public sealed class DdlDeploymentSqlGuardTests
     }
 
     [Fact]
-    public void ValidateAndBuildPlan_BlocksTableDdlWhenAllowAdditiveTableDdlIsFalse()
+    public void ValidateAndBuildPlan_RequiresExplicitCreateTablePermission()
     {
-        var moduleOnlyGuard = CreateGuard(allowAdditiveTableDdl: false);
+        var moduleOnlyGuard = CreateGuard(allowTables: false);
 
         var ex = Assert.Throws<SqlMcpException>(() =>
             moduleOnlyGuard.ValidateAndBuildPlan("CREATE TABLE dbo.NewTbl (id INT PRIMARY KEY);"));
 
         Assert.Equal(ErrorCodes.DeploymentGuardRejected, ex.ErrorCode);
-        Assert.Contains("allowAdditiveTableDdl=false", ex.Detail ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("lacks CREATE TABLE", ex.Detail ?? string.Empty, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -250,23 +252,6 @@ public sealed class DdlDeploymentSqlGuardTests
         }
     }
 
-    private static DdlDeploymentSqlGuard CreateGuard(bool allowAdditiveTableDdl)
-    {
-        var options = new SqlServerMcpOptions
-        {
-            Server = "dev-sql.example,1433",
-            Database = "AppDb_Dev",
-            AllowedDatabases = ["AppDb_Dev", "AppDb_Archive", "AppDb_Test"],
-            CredentialTarget = "sqlserver-mcp/AppDb_Dev",
-            Deployment = new DeploymentOptions
-            {
-                AllowModuleDeployment = true,
-                AllowAdditiveTableDdl = allowAdditiveTableDdl,
-                WritableDatabases = ["AppDb_Dev", "AppDb_Test"],
-                AllowedSchemas = ["dbo"]
-            }
-        };
-        options.Deployment.NormalizeAndValidate(Path.GetTempPath(), options.GetEffectiveAllowedDatabases(), false);
-        return new DdlDeploymentSqlGuard(options);
-    }
+    private static DdlDeploymentSqlGuard CreateGuard(bool allowTables) =>
+        new(TestTarget.Create("AppDb_Dev", profile: PermissionProfile.Builtins()[allowTables ? "guarded-deploy" : "module-deploy"]));
 }

@@ -342,7 +342,3 @@ internal static class ErrorReferences
         }
     }
 }
-
-internal sealed record ReferencedDatabaseBatch(
-    string Database,
-    IReadOnlyList<(string? Schema, string Name)> Objects);

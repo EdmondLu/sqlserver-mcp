@@ -14,6 +14,7 @@ using SqlServerMcp.Features.Catalog;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
+using SqlServerMcp.Runtime;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -45,17 +46,20 @@ public sealed class ToolContractFixTests : IDisposable
     public ToolContractFixTests()
     {
         _logger = new LoggerConfiguration().MinimumLevel.Debug().WriteTo.Sink(_events).CreateLogger();
-        _backend = new SqlBackend(new SqlServerMcpOptions
-        {
-            ConnectionName = "lab", Database = "SampleDb", Server = "lab.invalid", CredentialTarget = "unused",
-            Logging = new() { LogSql = true },
-            TextSearch = new() { Targets = [new() { Table = "Sample", TextColumn = "Body" }] },
-            Policy = new DatabasePolicy("sample", new PermissionProfile
+        var config = SqlServerRouterTests.Parse("""
             {
-                Permissions = ["SELECT", "EXECUTE", "INSERT"], AllowedProcedures = ["demo.Seed"]
-            }, [])
-        }, _reader, ToolResponse.GetSuccessPayloadLengthBytes);
-        _service = new(_backend, _logger);
+              "configVersion": 1, "toolGroups": ["core", "lowcode"],
+              "logging": { "logSql": true }, "limits": { "maxResultMb": 1 },
+              "profiles": { "sample": { "permissions": ["SELECT", "EXECUTE", "INSERT"], "allowedProcedures": ["demo.Seed"] } },
+              "connections": {
+                "lab": { "server": "lab.invalid", "credentialId": "unused",
+                    "databases": { "SampleDb": { "profile": "sample", "extensions": ["dep"] } } }
+              }
+            }
+            """);
+        var registry = new ConnectionRegistry(config, "test.json", _reader, ToolResponse.GetSuccessPayloadLengthBytes);
+        _backend = registry.Lookup("lab", "SampleDb");
+        _service = new(_backend, _logger, registry);
     }
 
     public void Dispose() => _logger.Dispose();
@@ -69,7 +73,7 @@ public sealed class ToolContractFixTests : IDisposable
     [InlineData("Both", "get_dependencies")]
     public async Task DirectionSelectsCatalogOrModuleAnalysis(string direction, string tool)
     {
-        await new BoundTool(_backend, _logger).InvokeAsync("get_dependencies", ctx =>
+        await _service.InvokeAsync("get_dependencies", ctx =>
             CatalogTools.GetDependencies(ctx, "Sample", direction: direction));
         Assert.Equal(tool, ((ScalarValue)Assert.Single(_events.Items).Properties["tool_name"]).Value);
     }
@@ -77,7 +81,7 @@ public sealed class ToolContractFixTests : IDisposable
     [Fact]
     public async Task OutgoingDepthKeepsGraphTraversal()
     {
-        await new BoundTool(_backend, _logger).InvokeAsync("get_dependencies", ctx =>
+        await _service.InvokeAsync("get_dependencies", ctx =>
             CatalogTools.GetDependencies(ctx, "Sample", direction: "OUTGOING", maxDepth: 2));
         Assert.Equal("get_dependency_graph", ((ScalarValue)Assert.Single(_events.Items).Properties["tool_name"]).Value);
         Assert.Equal(1, _reader.Reads);
@@ -90,6 +94,36 @@ public sealed class ToolContractFixTests : IDisposable
     {
         Assert.Empty(await _backend.Metadata.GetSqlErrorSuggestionsAsync(number, message, "SELECT X FROM dbo.T", default));
         Assert.Equal(0, _reader.Reads);
+    }
+
+    [Fact]
+    public async Task ErrorSuggestionsNeverFollowCrossDatabaseSelectPermissions()
+    {
+        var config = SqlServerRouterTests.Parse(SqlServerRouterTests.Fixture);
+        var registry = new ConnectionRegistry(config, "test.json", _reader, ToolResponse.GetSuccessPayloadLengthBytes);
+        var backend = registry.Lookup("dev", "Main");
+        var metadata = backend.Metadata;
+        Assert.True(backend.Options.Policy.AllowCrossDatabase);
+        Assert.True(backend.Options.ConnectionPolicies["Test"].Has(SqlPermission.Select | SqlPermission.ViewDefinition));
+
+        var columns = await metadata.GetSqlErrorSuggestionsAsync(207, "Invalid column name 'Bad'.",
+            "SELECT Bad FROM Test.dbo.Items", default);
+        Assert.Contains("Skipped column lookup for Test.dbo.Items", Assert.Single(columns));
+
+        var service = new BoundTool(backend, _logger, registry);
+        var failure = await service.SimulateAsync("run_readonly_query", () =>
+            throw new SqlMcpException(ErrorCodes.SqlInvalidObject, "Invalid object name 'Test.dbo.Missing'.",
+                sqlErrorNumber: 208));
+        var json = JsonElement.Parse(Assert.IsType<TextContentBlock>(Assert.Single(failure.Content)).Text!);
+        Assert.Equal(ErrorCodes.SqlInvalidObject, json.GetProperty("errorCode").GetString());
+        Assert.Contains("find_objects", json.GetProperty("suggestions")[0].GetString());
+        Assert.Equal(0, _reader.Reads);
+        Assert.False(registry.Lookup("dev", "Test").HasMetadata);
+
+        var local = await Assert.ThrowsAsync<SqlMcpException>(() =>
+            metadata.GetSqlErrorSuggestionsAsync(208, "Invalid object name '[Main].[dbo].[Missing]'.", null, default));
+        Assert.Equal(ErrorCodes.CredentialNotFound, local.ErrorCode);
+        Assert.Equal(1, _reader.Reads);
     }
 
     [Fact]
@@ -157,7 +191,6 @@ public sealed class ToolContractFixTests : IDisposable
     public async Task DeploymentSchemaRejectsLegacyTargetsBeforeBinding()
     {
         var services = new ServiceCollection();
-        services.AddSingleton(_backend.Options);
         await using var provider = services.BuildServiceProvider();
         const string name = "verify_deployment_set";
         var tool = ValidationTools.Definitions.Single(d => d.Policy.Name == name).Create(["lab"]);
@@ -258,7 +291,6 @@ public sealed class ToolContractFixTests : IDisposable
     [Fact]
     public async Task CompletedWriteIsNeverReclassifiedAsAnOversizeRead()
     {
-        _backend.Options.Limits.MaxResultMb = 1;
         var text = new string('x', 600 * 1024);
         var body = new { transactionCommitted = true, items = new[] { text, text } };
         var result = await _service.SimulateAsync("deploy_tsql_script", () => Task.FromResult<object>(body));

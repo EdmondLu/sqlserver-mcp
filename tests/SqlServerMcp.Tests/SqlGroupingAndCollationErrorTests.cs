@@ -1,9 +1,9 @@
 using System.Text.Json;
 using ModelContextProtocol.Protocol;
 using Serilog;
-using SqlServerMcp.Configuration;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
+using SqlServerMcp.Runtime;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -53,10 +53,7 @@ public sealed class SqlGroupingAndCollationErrorTests
     private static async Task<JsonElement> ReportAsync(int number, bool rollbackFailed = false)
     {
         using var logger = new LoggerConfiguration().CreateLogger();
-        var backend = new SqlBackend(new SqlServerMcpOptions
-        {
-            Server = "offline.invalid", Database = "Sample", CredentialTarget = "unused"
-        }, new OfflineReader(), ToolResponse.GetSuccessPayloadLengthBytes);
+        var backend = new SqlBackend(TestTarget.Create(database: "Sample"), new OfflineReader(), ToolResponse.GetSuccessPayloadLengthBytes);
         var service = new BoundTool(backend, logger);
         var failure = new SqlMcpException(Core.SqlErrorCatalog.ClassifySqlError(number),
             "Failure Pwd=synthetic-value", "Password=synthetic-value", sqlErrorNumber: number, lineNumber: 7);
@@ -66,7 +63,7 @@ public sealed class SqlGroupingAndCollationErrorTests
         var reply = await service.SimulateAsync(rollbackFailed ? "execute_dml" : "run_readonly_query",
             () => throw failure);
         Assert.True(reply.IsError);
-        Assert.Equal(0, backend.Connections.CredentialReadCount);
+        Assert.Equal(0, backend.Executor.CredentialReadCount);
         var text = Assert.IsType<TextContentBlock>(Assert.Single(reply.Content)).Text!;
         Assert.DoesNotContain("synthetic-value", text);
         Assert.Contains("<redacted>", text);

@@ -1,6 +1,6 @@
 using System.Data.Common;
 using System.Text;
-using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Runtime;
 using static SqlServerMcp.Core.SearchPaging;
@@ -215,7 +215,7 @@ internal static class QueryResults
         };
     }
 
-    internal static void EnsureLobResponseWithinLimit(object response, SqlServerMcpOptions options,
+    internal static void EnsureLobResponseWithinLimit(object response, CompiledTarget options,
         MeasureResponse measureResponse, string? login = null, long elapsedMs = 0)
     {
         if (measureResponse(response, options, login, elapsedMs)

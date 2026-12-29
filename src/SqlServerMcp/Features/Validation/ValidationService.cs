@@ -63,7 +63,7 @@ internal sealed class ValidationService(
         var script = decoded.Text;
         var analysis = TsqlScriptAnalyzer.Analyze(script);
         if (analysis.Module is { } module)
-            LocalCompareService.ValidateDeclaration(script, source.ComparisonDatabase, module.Schema, module.Name, "module");
+            LocalCompareService.ValidateDeclaration(script, source.CurrentDatabase, module.Schema, module.Name, "module");
         var validation = await ValidateTsqlScriptCoreAsync(
             script,
             file.FullName,
@@ -431,7 +431,7 @@ internal sealed class ValidationService(
                 continue;
             }
 
-            string moduleDatabase = source.ComparisonDatabase;
+            string moduleDatabase = source.CurrentDatabase;
             string moduleSchema = moduleInput.Schema;
             string moduleName = moduleInput.Name;
             FileInfo file;
@@ -670,7 +670,7 @@ internal sealed class ValidationService(
             }
 
             object result;
-            string tableDatabase = source.ComparisonDatabase;
+            string tableDatabase = source.CurrentDatabase;
             string tableSchema = table.Schema;
             string tableName = table.Name;
             try
@@ -754,7 +754,7 @@ internal sealed class ValidationService(
             }
 
             object result;
-            string patchDatabase = source.ComparisonDatabase;
+            string patchDatabase = source.CurrentDatabase;
             try
             {
                 result = await patches.VerifyConfigPatchFileAsync(

@@ -6,6 +6,7 @@ using SqlServerMcp.Features;
 using SqlServerMcp.Features.Batch;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
+using SqlServerMcp.Runtime;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -37,8 +38,7 @@ public sealed class SqlServerRouterTests
         """;
 
     internal static ConnectionRegistry Router(Credentials? reader = null) =>
-        new(Parse(Fixture), Path.GetFullPath("test.json"), reader ?? new Credentials(),
-            ToolResponse.GetSuccessPayloadLengthBytes);
+        new(Parse(Fixture), Path.GetFullPath("test.json"), reader ?? new Credentials(), ToolResponse.GetSuccessPayloadLengthBytes);
 
     internal static V4Config Parse(string json) => V4Config.Parse(System.Text.Encoding.UTF8.GetBytes(json));
     private static Dictionary<string, JsonElement> Args(object args)
@@ -69,9 +69,9 @@ public sealed class SqlServerRouterTests
         Assert.NotEqual(writable.Metadata.CursorDatabase, readOnly.Metadata.CursorDatabase);
         Assert.Throws<SqlMcpException>(() => registry.Authorize("deploy_tsql_script",
             Args(new { connection = "mirror", database = "Test", dryRun = true })));
-        await Assert.ThrowsAsync<SqlMcpException>(() => readOnly.Connections.GetReadWriteConnectionStringAsync("Test", default));
+        await Assert.ThrowsAsync<SqlMcpException>(() => readOnly.Executor.DeploymentConnectionStringAsync("Test", default));
         Assert.Equal(0, reader.Reads);
-        var strings = await Task.WhenAll(new[] { writable, readOnly }.Select(b => b.Connections.GetConnectionStringAsync(default)));
+        var strings = await Task.WhenAll(new[] { writable, readOnly }.Select(b => b.Executor.ReadConnectionStringAsync(default)));
         Assert.NotEqual(new SqlConnectionStringBuilder(strings[0]).ApplicationName,
             new SqlConnectionStringBuilder(strings[1]).ApplicationName);
         Assert.Equal(1, reader.Reads);
@@ -84,6 +84,7 @@ public sealed class SqlServerRouterTests
         var router = Router();
         var (left, right) = router.Authorize("compare_modules",
             Args(new { connection = "dev", database = "Test", otherConnection = "live", otherDatabase = "Test" }));
+        Assert.NotNull(left);
         Assert.NotNull(right);
         var calls = new List<string>();
         var result = await ModuleCompareServiceTests.CompareWithReaderAsync(
@@ -113,11 +114,12 @@ public sealed class SqlServerRouterTests
             var name = i % 2 == 0 ? "dev" : "live";
             var (backend, _) = registry.Authorize("test_connection", Args(new { connection = name, database = "Test" }));
             await Task.Yield();
-            var cs = new SqlConnectionStringBuilder(await backend.Connections.GetConnectionStringAsync(default));
+            Assert.NotNull(backend);
+            var cs = new SqlConnectionStringBuilder(await backend.Executor.ReadConnectionStringAsync(default));
             Assert.Equal("Test", cs.InitialCatalog);
             Assert.Equal(name == "dev" ? "shared" : "reader", cs.UserID);
             Assert.Equal(name + ".invalid", cs.DataSource);
-            Assert.Throws<SqlMcpException>(() => backend.Connections.UseDatabase("History"));
+            Assert.Throws<SqlMcpException>(() => backend.Options.ResolveQualifiedObject(null, null, "History.dbo.P"));
         }));
         Assert.Equal(2, reader.Reads);
     }

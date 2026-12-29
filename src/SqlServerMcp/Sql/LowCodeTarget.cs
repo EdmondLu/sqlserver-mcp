@@ -4,7 +4,7 @@ using SqlServerMcp.Core;
 namespace SqlServerMcp.Sql;
 
 internal sealed record LowCodeTarget(string ConnectionName, string Database, SearchPaging Paging,
-    TextSearchOptions TextSearch, LimitOptions Limits, DatabasePolicy? Policy);
+    TextSearchOptions TextSearch, ExecutionLimits Limits, DatabasePolicy Policy);
 
 internal interface IConfigPatchVerifier
 {

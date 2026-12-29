@@ -78,7 +78,7 @@ internal sealed class DdlMetadataProcedureValidator(DdlDeploymentPolicy policy, 
                 return;
             }
 
-            var parsedView = policy.ParseOneOrTwoPartLiteral(viewLiteral.Value, statement, plan.Rejections);
+            var parsedView = policy.ParseViewLiteral(viewLiteral.Value, statement, plan.Rejections);
             if (parsedView is null)
             {
                 return;

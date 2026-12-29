@@ -71,7 +71,7 @@ internal static class TsqlValidation
                 && reference.Name.Equals(module.Target.Name, StringComparison.OrdinalIgnoreCase)))
             .Where(reference => string.IsNullOrWhiteSpace(reference.Server))
             .Where(reference => string.IsNullOrWhiteSpace(reference.Database)
-                                || reference.Database.Equals(source.ComparisonDatabase, StringComparison.OrdinalIgnoreCase))
+                                || reference.Database.Equals(source.CurrentDatabase, StringComparison.OrdinalIgnoreCase))
             .GroupBy(reference => new { reference.Schema, reference.Name })
             .Select(group => group.First())
             .Take(500)
@@ -79,7 +79,7 @@ internal static class TsqlValidation
         var externalReferences = analysis.ObjectReferences
             .Where(reference => !string.IsNullOrWhiteSpace(reference.Server)
                                 || (!string.IsNullOrWhiteSpace(reference.Database)
-                                    && !reference.Database.Equals(source.ComparisonDatabase, StringComparison.OrdinalIgnoreCase)))
+                                    && !reference.Database.Equals(source.CurrentDatabase, StringComparison.OrdinalIgnoreCase)))
             .ToArray();
         foreach (var reference in externalReferences)
         {

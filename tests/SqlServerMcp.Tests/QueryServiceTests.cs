@@ -1,15 +1,15 @@
-using SqlServerMcp.DataAccess;
 using System.Data;
 using System.Data.Common;
 using System.Text;
 using System.Text.Json;
-using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
+using SqlServerMcp.DataAccess;
 using SqlServerMcp.Features;
 using SqlServerMcp.Features.Queries;
 using SqlServerMcp.Features.QueryStore;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
+using SqlServerMcp.Runtime;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -18,14 +18,8 @@ public sealed class QueryServiceTests
 {
     private static SqlMetadataService Target(string connection = "dev")
     {
-        var options = new SqlServerMcpOptions
-        {
-            Server = "offline.invalid", Database = "SampleDb", ConnectionName = connection,
-            CredentialTarget = "unused", Policy = new("readonly", PermissionProfile.Builtins()["readonly"], []),
-            Limits = new() { MaxRows = 5, MaxTextLength = 100, MaxResultMb = 1, LockTimeoutMs = 1234, CommandTimeoutSeconds = 23 }
-        };
-        return new(options, new SqlConnectionFactory(options, new RejectCredentials()),
-            new ReadonlySqlGuard(options), ToolResponse.GetSuccessPayloadLengthBytes);
+        var options = TestTarget.Create(connection: connection, limits: new() { MaxRows = 5, MaxTextLength = 100, MaxResultMb = 1, LockTimeoutMs = 1234, CommandTimeoutSeconds = 23 });
+        return new SqlBackend(options, new RejectCredentials(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
     }
 
     [Fact]

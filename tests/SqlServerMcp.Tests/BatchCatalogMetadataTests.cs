@@ -1,11 +1,12 @@
-using SqlServerMcp.Mcp;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 using Serilog;
+using SqlServerMcp.Configuration;
 using SqlServerMcp.Infrastructure;
-using SqlServerMcp.Management;
+using SqlServerMcp.Mcp;
+using SqlServerMcp.Runtime;
 
 namespace SqlServerMcp.Tests;
 

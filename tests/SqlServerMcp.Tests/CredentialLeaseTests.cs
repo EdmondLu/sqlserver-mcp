@@ -1,8 +1,10 @@
 using Microsoft.Data.SqlClient;
+using SqlServerMcp.Configuration;
 using SqlServerMcp.Credentials;
 using SqlServerMcp.Infrastructure;
-using SqlServerMcp.Mcp;
 using SqlServerMcp.Management;
+using SqlServerMcp.Mcp;
+using SqlServerMcp.Runtime;
 
 namespace SqlServerMcp.Tests;
 
@@ -48,24 +50,24 @@ public sealed class CredentialLeaseTests : IDisposable
         var runtime = new RuntimeCatalog(store, ToolResponse.GetSuccessPayloadLengthBytes, reader);
         using var first = runtime.Acquire();
         using var second = runtime.Acquire();
-        var dev = first.Registry.Lookup("dev", "Test").Connections;
-        var mirror = second.Registry.Lookup("mirror", "Test").Connections;
+        var dev = first.Registry.Lookup("dev", "Test").Executor;
+        var mirror = second.Registry.Lookup("mirror", "Test").Executor;
         Assert.Equal(0, reader.Reads);
-        if (prewarm) AssertPassword(await dev.GetConnectionStringAsync(default), before);
+        if (prewarm) AssertPassword(await dev.ReadConnectionStringAsync(default), before);
 
         manager.SetCredential("shared", "demo", after);
         using var current = runtime.Acquire();
-        var currentDev = current.Registry.Lookup("dev", "Test").Connections;
-        var currentMirror = current.Registry.Lookup("mirror", "Test").Connections;
+        var currentDev = current.Registry.Lookup("dev", "Test").Executor;
+        var currentMirror = current.Registry.Lookup("mirror", "Test").Executor;
         Assert.Equal(prewarm ? 1 : 0, reader.Reads);
-        AssertPassword(await currentDev.GetConnectionStringAsync(default), after);
-        AssertPassword(await currentMirror.GetConnectionStringAsync(default), after);
+        AssertPassword(await currentDev.ReadConnectionStringAsync(default), after);
+        AssertPassword(await currentMirror.ReadConnectionStringAsync(default), after);
         Assert.Equal(prewarm ? 2 : 1, reader.Reads);
 
         // Only dev could have primed the old generation's shared credential.
         var expected = prewarm ? before : after;
-        AssertPassword(await dev.GetConnectionStringAsync(default), expected);
-        AssertPassword(await mirror.GetConnectionStringAsync(default), expected);
+        AssertPassword(await dev.ReadConnectionStringAsync(default), expected);
+        AssertPassword(await mirror.ReadConnectionStringAsync(default), expected);
         Assert.Equal(2, reader.Reads);
         first.Dispose();
         Assert.Equal(1, second.Registry.CachedCredentialCount);

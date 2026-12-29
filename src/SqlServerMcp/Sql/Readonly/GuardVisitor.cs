@@ -1,5 +1,6 @@
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Infrastructure;
 using static SqlServerMcp.Sql.ReadonlyTableSources;
 
@@ -7,23 +8,22 @@ namespace SqlServerMcp.Sql;
 
 internal sealed class GuardVisitor : TSqlFragmentVisitor
 {
-    private readonly SecurityOptions _security;
+    private readonly DatabasePolicy _policy;
     private readonly bool _isRemote;
     private readonly Action<string>? _validateOpenQuery;
     private readonly ReadonlyReferenceChecker _references;
     private FromClause? _from;
 
     public GuardVisitor(
-        SecurityOptions security, IReadOnlyCollection<string> allowedDatabases,
+        CompiledTarget target,
         bool isRemote,
         Action<string>? validateOpenQuery = null,
-        string? currentDatabase = null, SqlPermission crossDatabasePermissions = SqlPermission.Select)
+        SqlPermission crossDatabasePermissions = SqlPermission.Select)
     {
-        _security = security;
+        _policy = target.Policy;
         _isRemote = isRemote;
         _validateOpenQuery = validateOpenQuery;
-        _references = new ReadonlyReferenceChecker(
-            security, allowedDatabases, isRemote, currentDatabase, crossDatabasePermissions, Errors);
+        _references = new ReadonlyReferenceChecker(target, isRemote, crossDatabasePermissions, Errors);
     }
 
     public List<string> Errors { get; } = [];
@@ -128,10 +128,9 @@ internal sealed class GuardVisitor : TSqlFragmentVisitor
         if (node.CallTarget is MultiPartIdentifierCallTarget target &&
             target.MultiPartIdentifier.Identifiers is { Count: > 0 } ids)
         {
-            // Only the standalone validator exempts scoped XML calls. V4 still checks the qualified name.
+            // An apparent XML column can also be a qualified database function.
             var xmlColumn = !_isRemote && MatchesXmlColumnMethod(node, ids);
-            if (_security.CrossDatabasePolicies is not null || !xmlColumn)
-                _references.ValidateMultipartReference([.. ids.Select(i => i.Value), node.FunctionName.Value], xmlColumn);
+            _references.ValidateMultipartReference([.. ids.Select(i => i.Value), node.FunctionName.Value], xmlColumn);
         }
         else if (node.CallTarget is ExpressionCallTarget &&
                  node.FunctionName.Value is not ("value" or "query" or "exist"))
@@ -167,9 +166,8 @@ internal sealed class GuardVisitor : TSqlFragmentVisitor
             Errors.Add("OPENQUERY is allowed only in a single local SELECT or WITH CTE query.");
             return;
         }
-        // V4 always supplies a policy map, even when the link allow-list is empty.
-        if ((_security.CrossDatabasePolicies is not null || _security.LinkedReadServers.Length != 0) &&
-            !_security.LinkedReadServers.Contains(node.LinkedServer?.Value, StringComparer.Ordinal))
+        if (node.LinkedServer?.Value is not { } server ||
+            !_policy.LinkedReadServers.Contains(server, StringComparer.Ordinal))
         {
             Errors.Add("OPENQUERY server is not in linkedReadServers.");
             return;

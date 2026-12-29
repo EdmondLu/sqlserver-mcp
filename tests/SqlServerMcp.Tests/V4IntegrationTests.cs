@@ -11,6 +11,7 @@ using SqlServerMcp.Features.Diagnostics;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Management;
 using SqlServerMcp.Mcp;
+using SqlServerMcp.Runtime;
 
 namespace SqlServerMcp.Tests;
 
@@ -154,7 +155,7 @@ public sealed partial class V4IntegrationTests : IDisposable
         var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var definition = DatabaseTools.Probe(async (executor, ct) =>
         {
-            Assert.Same(first.Connections.Executor, executor);
+            Assert.Same(first.Executor, executor);
             entered.TrySetResult();
             await resume.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
             return await ConnectionProbeService.ProbeAsync(new CompiledTargetTests.ProbeRows(), ct);
@@ -169,8 +170,8 @@ public sealed partial class V4IntegrationTests : IDisposable
             _management.SaveConfig(state.Config, state.Revision);
             using var lease = _runtime.Acquire();
             var current = lease.Registry.Lookup("dev", "Test");
-            Assert.NotSame(first.Connections.Executor, current.Connections.Executor);
-            Assert.True(current.Options.Policy!.ReadOnly);
+            Assert.NotSame(first.Executor, current.Executor);
+            Assert.True(current.Options.Policy.ReadOnly);
         }
         finally { resume.TrySetResult(); }
 
@@ -389,14 +390,14 @@ public sealed partial class V4IntegrationTests : IDisposable
         var reader = new SqlServerRouterTests.Credentials();
         var registry = SqlServerRouterTests.Router(reader);
         foreach(var name in registry.Names)
-            await registry.Lookup(name, "Test").Connections.GetConnectionStringAsync(default);
+            await registry.Lookup(name, "Test").Executor.ReadConnectionStringAsync(default);
         Assert.Equal(2, reader.Reads);
         Assert.Equal(new[] {"dev","mirror"},registry.RefreshCredential("mirror"));
-        Assert.NotNull(registry.Lookup("live","Test").Connections.CachedUserName);
-        Assert.Null(registry.Lookup("dev","Test").Connections.CachedUserName);
-        Assert.Null(registry.Lookup("mirror","Test").Connections.CachedUserName);
+        Assert.NotNull(registry.Lookup("live","Test").Executor.CachedUserName);
+        Assert.Null(registry.Lookup("dev","Test").Executor.CachedUserName);
+        Assert.Null(registry.Lookup("mirror","Test").Executor.CachedUserName);
         foreach(var name in registry.Names)
-            await registry.Lookup(name, "Test").Connections.GetConnectionStringAsync(default);
+            await registry.Lookup(name, "Test").Executor.ReadConnectionStringAsync(default);
         Assert.Equal(3, reader.Reads);
     }
 
@@ -487,7 +488,7 @@ public sealed partial class V4IntegrationTests : IDisposable
         Assert.Throws<SqlMcpException>(() => _management.SaveConfig(state.Config, state.Revision));
         var res = await Call("deploy_tsql_script", new { connection = "dev", database = "Test", script = "CREATE TABLE dbo.T(id int)" }, true);
         Assert.Equal(ErrorCodes.DeploymentNotAllowed, res.GetProperty("errorCode").GetString());
-        Assert.True(prior.Lookup("dev", "Test").Options.Policy!.HasAnyDeployment);
+        Assert.True(prior.Lookup("dev", "Test").Options.Policy.HasAnyDeployment);
         Assert.Equal(0, _reader.Count);
         File.WriteAllText(_store.FilePath, "{}");
         Assert.Throws<SqlMcpException>(() => _runtime.Snapshot());
@@ -505,7 +506,7 @@ public sealed partial class V4IntegrationTests : IDisposable
         File.SetLastWriteTimeUtc(_store.FilePath, time);
         var current = _runtime.Snapshot();
         Assert.NotEqual(before.Revision, current.Revision);
-        Assert.False(current.Lookup("dev", "Test").Options.Policy!.Has(SqlPermission.Trigger));
+        Assert.False(current.Lookup("dev", "Test").Options.Policy.Has(SqlPermission.Trigger));
     }
 
     [Fact]
@@ -525,10 +526,10 @@ public sealed partial class V4IntegrationTests : IDisposable
         manager.SetCredential("shared", "demo", "synthetic-one");
         var runtime = new RuntimeCatalog(_store, ToolResponse.GetSuccessPayloadLengthBytes, vault);
         foreach (var name in new[] { "dev", "mirror" })
-            Assert.Contains("synthetic-one", await runtime.Snapshot().Lookup(name, "Test").Connections.GetConnectionStringAsync(default));
+            Assert.Contains("synthetic-one", await runtime.Snapshot().Lookup(name, "Test").Executor.ReadConnectionStringAsync(default));
         manager.SetCredential("shared", "demo", "synthetic-new-value");
         foreach (var name in new[] { "dev", "mirror" })
-            Assert.Contains("synthetic-new-value", await runtime.Snapshot().Lookup(name, "Test").Connections.GetConnectionStringAsync(default));
+            Assert.Contains("synthetic-new-value", await runtime.Snapshot().Lookup(name, "Test").Executor.ReadConnectionStringAsync(default));
         Assert.Throws<SqlMcpException>(() => manager.RemoveCredential("shared"));
         Assert.DoesNotContain("synthetic", File.ReadAllText(_store.FilePath));
         Assert.DoesNotContain("synthetic", JsonSerializer.Serialize(manager.GetState()));
@@ -574,7 +575,7 @@ public sealed partial class V4IntegrationTests : IDisposable
         var runtime = new RuntimeCatalog(_store, ToolResponse.GetSuccessPayloadLengthBytes, vault);
         var old = runtime.Snapshot();
         foreach (var name in new[] { "dev", "mirror" })
-            Assert.Contains("example-A", await old.Lookup(name, "Test").Connections.GetConnectionStringAsync(default));
+            Assert.Contains("example-A", await old.Lookup(name, "Test").Executor.ReadConnectionStringAsync(default));
         File.WriteAllBytes(_store.VaultPath, newBytes);
         File.SetLastWriteTimeUtc(_store.VaultPath, modified);
         Assert.Equal(modified, File.GetLastWriteTimeUtc(_store.VaultPath));
@@ -582,7 +583,7 @@ public sealed partial class V4IntegrationTests : IDisposable
             Assert.Equal(created, File.GetCreationTimeUtc(_store.VaultPath));
         var current = runtime.Snapshot();
         foreach (var name in new[] { "dev", "mirror" })
-            Assert.Contains("example-B", await current.Lookup(name, "Test").Connections.GetConnectionStringAsync(default));
+            Assert.Contains("example-B", await current.Lookup(name, "Test").Executor.ReadConnectionStringAsync(default));
     }
 
     [Fact]
@@ -629,15 +630,15 @@ public sealed partial class V4IntegrationTests : IDisposable
         var runtime = new RuntimeCatalog(_store, ToolResponse.GetSuccessPayloadLengthBytes, reader);
         using var first = runtime.Acquire();
         using var second = runtime.Acquire();
-        var connections = first.Registry.Lookup("dev","Test").Connections;
-        await connections.GetConnectionStringAsync(default);
+        var connections = first.Registry.Lookup("dev","Test").Executor;
+        await connections.ReadConnectionStringAsync(default);
         var state = _management.GetState();
         state.Config.Connections["dev"].Databases["Test"] = new DatabaseBinding();
         _management.SaveConfig(state.Config, state.Revision);
 
         using var next = runtime.Acquire();
         Assert.NotSame(first.Registry, next.Registry);
-        Assert.True(next.Registry.Lookup("dev","Test").Options.Policy!.ReadOnly);
+        Assert.True(next.Registry.Lookup("dev","Test").Options.Policy.ReadOnly);
         Assert.NotNull(connections.CachedUserName);
         first.Dispose();
         Assert.NotNull(connections.CachedUserName);

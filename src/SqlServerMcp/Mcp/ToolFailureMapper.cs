@@ -5,6 +5,7 @@ using Serilog;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Runtime;
 
 namespace SqlServerMcp.Mcp;
 
@@ -13,8 +14,7 @@ internal static class ToolFailureMapper
     // A rejected call may have neither a selected target nor an active lease. Do not
     // look up another target or open a connection just to enrich this error.
     internal static CallToolResult FromFilter(string toolName, Exception error, JsonElement schema,
-        SqlServerMcpOptions? options, SqlConnectionFactory? connectionFactory,
-        IDictionary<string, JsonElement>? arguments, long elapsedMs, ILogger? logger)
+        IResponseContext options, string? login, long elapsedMs, ILogger? logger)
     {
         var failure = error as SqlMcpException ?? InvocationError(toolName, schema, error);
         var message = error is SqlMcpException ? failure.Message : failure.Detail;
@@ -24,34 +24,11 @@ internal static class ToolFailureMapper
             .ForContext("error_message", SensitiveDataRedactor.Redact(message))
             .Warning("MCP tool call blocked or failed in call filter");
 
-        var effectiveOptions = options ?? new SqlServerMcpOptions
-        {
-            Server = "", Database = "", CredentialTarget = "", IsOffline = true
-        };
-
-        string? database = null;
-        if (arguments is not null
-            && arguments.TryGetValue("database", out var dbElem)
-            && dbElem.ValueKind == JsonValueKind.String)
-        {
-            database = dbElem.GetString()!;
-        }
-
-        string? effectiveDb;
-        try
-        {
-            effectiveDb = effectiveOptions.ResolveAllowedDatabase(database, connectionFactory?.CurrentDatabase);
-        }
-        catch
-        {
-            effectiveDb = effectiveOptions.Database;
-        }
-
-        return ToolResponse.ErrorResult(toolName, failure.ErrorCode, failure.Message, effectiveOptions,
-            connectionFactory?.CachedUserName, elapsedMs, failure.Detail,
+        return ToolResponse.ErrorResult(toolName, failure.ErrorCode, failure.Message, options,
+            login, elapsedMs, failure.Detail,
             failure.Hint ?? (failure.ErrorCode == ErrorCodes.SqlConnectionFailed
-                ? SqlConnectionFactory.ConnectionFailedHint : null),
-            failure.SqlErrorNumber, failure.LineNumber, failure.Suggestions, failure.ErrorDetails, effectiveDb);
+                ? SqlConnectionFailure.Stop + SqlConnectionFailure.UnknownAdvice : null),
+            failure.SqlErrorNumber, failure.LineNumber, failure.Suggestions, failure.ErrorDetails);
     }
 
     private static SqlMcpException InvocationError(string toolName, JsonElement schema, Exception error)
@@ -74,27 +51,26 @@ internal static class ToolFailureMapper
         });
     }
 
-    internal static async Task<CallToolResult> FromInvocationAsync(ToolPolicy policy, SqlBackend target,
+    internal static async Task<CallToolResult> FromInvocationAsync(ToolPolicy policy, SqlBackend? target, IResponseContext options,
         SqlMcpException failure, ILogger logger, string? sql, long elapsedMs, bool? readOnlyOverride)
     {
-        var options = target.Options;
         var suggestions = await SuggestionsAsync(policy, target, logger, failure, sql);
         return ToolResponse.ErrorResult(policy.Name, failure.ErrorCode, failure.Message, options,
-            target.Connections.CachedUserName, elapsedMs, failure.Detail,
+            target?.Executor.CachedUserName, elapsedMs, failure.Detail,
             failure.Hint ?? SqlErrorCatalog.BuildSqlErrorHint(failure.ErrorCode),
             failure.SqlErrorNumber, failure.LineNumber, suggestions.Count > 0
                 ? suggestions
                 : SqlErrorCatalog.BuildSqlErrorSuggestions(failure.ErrorCode, options.Limits.MaxCommandTimeoutSeconds),
-            failure.ErrorDetails, options.Database, readOnlyOverride);
+            failure.ErrorDetails, readOnlyOverride);
     }
 
-    private static async Task<IReadOnlyList<string>> SuggestionsAsync(ToolPolicy policy, SqlBackend target,
+    private static async Task<IReadOnlyList<string>> SuggestionsAsync(ToolPolicy policy, SqlBackend? target,
         ILogger logger, SqlMcpException error, string? sql)
     {
         // Reuse only this authorized target for column and object suggestions.
         if (error.Suggestions.Count != 0 || error.SqlErrorNumber is not (207 or 208) ||
-            !policy.HasDatabase || !target.HasMetadata ||
-            target.Options.Policy?.Has(SqlPermission.ViewDefinition) != true)
+            !policy.HasDatabase || target is null || !target.HasMetadata ||
+            !target.Options.Policy.Has(SqlPermission.ViewDefinition))
             return error.Suggestions;
         try
         {

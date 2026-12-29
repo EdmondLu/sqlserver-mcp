@@ -1,13 +1,11 @@
-using SqlServerMcp.Extensions.LowCode;
+using SqlServerMcp.Configuration;
 
-namespace SqlServerMcp.Configuration;
+namespace SqlServerMcp.Extensions.LowCode;
 
 public static class LowCodeCatalog
 {
-    public static TextSearchOptions Build(string[] extensions)
+    public static TextSearchOptions Build(IReadOnlyCollection<string> extensions)
     {
-        // Each bound database owns its mutable options. In particular, normalizing
-        // labels for one connection cannot change the next connection's targets.
         var targets = new List<TextSearchTargetOptions>();
         foreach (var page in Frameworks.Enabled(extensions))
         foreach (var source in page.Sources)
@@ -24,7 +22,7 @@ public static class LowCodeCatalog
                 Table = source.Table,
                 KeyColumn = source.Key,
                 NameColumn = name,
-                LabelColumns = labels,
+                LabelColumns = [.. labels],
                 TextColumn = column,
                 ContentKind = column switch
                 {
@@ -35,7 +33,7 @@ public static class LowCodeCatalog
                 }
             });
         }
-        return new TextSearchOptions { Targets = targets.ToArray() };
+        return new TextSearchOptions { Targets = [.. targets] };
     }
 
     private static (string? Name, string[] Labels) Metadata(string table) => table switch

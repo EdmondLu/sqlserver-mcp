@@ -1,20 +1,12 @@
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 
 namespace SqlServerMcp.Sql;
 
-internal sealed class DdlDeploymentPolicy
+internal sealed class DdlDeploymentPolicy(DatabasePolicy policy)
 {
-    private readonly SqlServerMcpOptions _options;
-    private readonly string _defaultSchema;
-
-    internal DdlDeploymentPolicy(SqlServerMcpOptions options)
-    {
-        _options = options;
-        _defaultSchema = ResolveDefaultSchema();
-    }
-
-    internal bool AllowAdditiveTableDdl => _options.Deployment.AllowAdditiveTableDdl;
+    internal bool HasTableDeployment => policy.HasTableDeployment;
 
     internal bool Authorized(TSqlStatement statement, List<DdlRejection> rejections) =>
         Authorized(statement, RequiredOperation(statement), rejections);
@@ -23,7 +15,7 @@ internal sealed class DdlDeploymentPolicy
     // into a module body to infer authority to call it. IF children re-enter this check.
     internal bool Authorized(TSqlStatement statement, SqlPermission required, List<DdlRejection> rejections)
     {
-        if (_options.Policy is not { } policy || policy.Has(required)) return true;
+        if (policy.Has(required)) return true;
         var missing = DatabasePolicy.Names.Where(pair => (pair.Value & required) != 0 && !policy.Has(pair.Value))
             .Select(pair => pair.Key);
         rejections.Add(new DdlRejection(statement.StartLine, statement.StartColumn,
@@ -52,7 +44,7 @@ internal sealed class DdlDeploymentPolicy
     };
 
     internal bool IsPermittedSchema(string schema) =>
-        _options.Policy?.AllowedSchemas.Contains(schema, StringComparer.Ordinal) ?? _options.Deployment.IsSchemaAllowed(schema);
+        policy.AllowedSchemas.Contains(schema, StringComparer.Ordinal);
 
     internal DdlTargetIdentity? ResolveTargetObject(
         SchemaObjectName? name,
@@ -77,7 +69,8 @@ internal sealed class DdlDeploymentPolicy
         }
 
         // The login's default schema may differ from the configured schema.
-        if (_options.Policy != null && string.IsNullOrWhiteSpace(name.SchemaIdentifier?.Value))
+        var schema = name.SchemaIdentifier?.Value;
+        if (string.IsNullOrWhiteSpace(schema))
         {
             rejections.Add(new DdlRejection(node.StartLine, node.StartColumn,
                 "Use an explicit schema.object deployment target."));
@@ -93,43 +86,39 @@ internal sealed class DdlDeploymentPolicy
             return null;
         }
 
-        var schema = string.IsNullOrWhiteSpace(name.SchemaIdentifier?.Value)
-            ? _defaultSchema
-            : name.SchemaIdentifier!.Value;
         if (!IsPermittedSchema(schema))
         {
+            // V4 folds case only in the displayed list. Authorization uses exact names.
+            var schemas = policy.AllowedSchemas.Distinct(StringComparer.OrdinalIgnoreCase);
             rejections.Add(new DdlRejection(
                 name.StartLine,
                 name.StartColumn,
-                $"Target schema '{schema}' is not in deployment.allowedSchemas ({string.Join(", ", _options.Deployment.AllowedSchemas)})."));
+                $"Target schema '{schema}' is not in deployment.allowedSchemas ({string.Join(", ", schemas)})."));
             return null;
         }
 
         return new DdlTargetIdentity(kind, schema, baseName);
     }
 
-    internal (string Schema, string Name)? ParseOneOrTwoPartLiteral(
+    internal (string Schema, string Name)? ParseViewLiteral(
         string rawName,
         TSqlFragment node,
         List<DdlRejection> rejections)
     {
         var parts = rawName
             .Split('.', StringSplitOptions.TrimEntries)
-            .Select(SqlServerMcpOptions.NormalizeIdentifier)
+            .Select(MetadataIdentifier.NormalizeIdentifier)
             .ToArray();
-        if (parts.Length > 2 || parts.Any(string.IsNullOrWhiteSpace) || (_options.Policy != null && parts.Length != 2))
+        if (parts.Length != 2 || parts.Any(string.IsNullOrWhiteSpace))
         {
             rejections.Add(new DdlRejection(
                 node.StartLine,
                 node.StartColumn,
-                _options.Policy is null
-                    ? "Object literal must be a view name or schema.view with no empty parts."
-                    : "Object literal for sp_refreshview must be schema.view with no empty parts."));
+                "Object literal for sp_refreshview must be schema.view with no empty parts."));
             return null;
         }
 
-        var schema = parts.Length == 2 ? parts[0] : _defaultSchema;
-        var name = parts[^1];
+        var schema = parts[0];
         if (!IsPermittedSchema(schema))
         {
             rejections.Add(new DdlRejection(
@@ -139,17 +128,6 @@ internal sealed class DdlDeploymentPolicy
             return null;
         }
 
-        return (schema, name);
-    }
-
-    private string ResolveDefaultSchema()
-    {
-        var schemas = _options.Deployment.AllowedSchemas;
-        if (schemas.Any(s => s.Equals("dbo", StringComparison.OrdinalIgnoreCase)))
-        {
-            return "dbo";
-        }
-
-        return schemas.Length > 0 ? schemas[0] : "dbo";
+        return (schema, parts[1]);
     }
 }

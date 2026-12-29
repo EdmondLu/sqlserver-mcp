@@ -3,12 +3,12 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
-using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Features;
 using SqlServerMcp.Features.Catalog;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
+using SqlServerMcp.Runtime;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -271,10 +271,8 @@ public sealed class CompactDescribeAndOutlineTests
     [Fact]
     public async Task FindObjects_PagesByObjectAndRejectsCursorWithChangedFilters()
     {
-        var options = new SqlServerMcpOptions { Database = "SampleDb", Server = "localhost", CredentialTarget = "stub" };
-        var factory = new SqlConnectionFactory(options, new MissingCredentialReader());
-        var service = new SqlMetadataService(options, factory,
-            new ReadonlySqlGuard(options), ToolResponse.GetSuccessPayloadLengthBytes);
+        var options = TestTarget.Create();
+        var service = new SqlBackend(options, new MissingCredentialReader(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
         var query = CatalogService.BuildFindObjectsFilter("order", ["trigger", "table"], "2026-12-21", "name");
         var trigger = new ObjectMatchRow(1, "dbo", "OrderAudit", "TR", "SQL_TRIGGER",
             null, "Orders", new DateTime(2026, 1, 1), new DateTime(2026, 12, 21), null,

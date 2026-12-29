@@ -7,7 +7,6 @@ using SqlServerMcp.Extensions.FastReport;
 using SqlServerMcp.Features;
 using SqlServerMcp.Features.Diagnostics;
 using SqlServerMcp.Features.Validation;
-using SqlServerMcp.Infrastructure;
 
 namespace SqlServerMcp.Mcp;
 
@@ -28,7 +27,7 @@ internal static class DatabaseTools
         Task<CallToolResult> Invoke(RequestContext<CallToolRequestParams> context, CancellationToken cancellationToken)
         {
             var call = ToolInvocation.Get(context, ToolPolicy.Probe);
-            return call.RunAsync(() => handler(call.Target.Connections.Executor, cancellationToken));
+            return call.RunAsync(() => handler(call.Target.Executor, cancellationToken));
         }
 
         return new(ToolPolicy.Probe, Invoke);
@@ -62,7 +61,7 @@ internal static class DatabaseTools
         [Description("Optional complete target contract. When supplied, nextRequest.arguments is directly callable as generate_guarded_report_patch; the generator still performs all identifier/type validation offline.")] GuardedReportPatchTarget? patchTarget = null)
     {
         var call = ToolInvocation.Get(context, ToolPolicy.ReplaceReport);
-        var options = call.Target.Options;
+        var options = call.Response;
         return call.RunAsync(() => Task.FromResult(ReportReplacementService.Replace(
             options.Limits.MaxLobMb, options.Limits.MaxResultMb,
             value => ToolResponse.GetSuccessPayloadLengthBytes(value, options),

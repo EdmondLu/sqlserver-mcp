@@ -29,7 +29,7 @@ internal sealed class SqlQueryReader(TargetSqlExecutor executor, int maxCommandT
     async Task<T> IReadonlyQueryReader.ReadAsync<T>(ReadonlyQueryCommand request, Func<DbDataReader, Task<T>> consume,
         CancellationToken cancellationToken)
     {
-        await using var connection = await executor.OpenAsync(false, cancellationToken);
+        await using var connection = await executor.OpenReadAsync(cancellationToken);
         await using var session = request.Mode == QueryReadMode.Lob ? null : new ReadonlySession(connection, request.TimeoutSeconds);
         if (session is not null)
         {
@@ -72,7 +72,7 @@ internal sealed class SqlQueryReader(TargetSqlExecutor executor, int maxCommandT
     {
         try
         {
-            await using var connection = await executor.OpenAsync(false, cancellationToken);
+            await using var connection = await executor.OpenReadAsync(cancellationToken);
             await using var session = sessionContext is null ? null
                 : new ReadonlySession(connection, commandTimeoutSeconds ?? executor.Endpoint.CommandTimeoutSeconds);
             if (session is not null)

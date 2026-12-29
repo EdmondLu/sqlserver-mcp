@@ -1,10 +1,10 @@
 using System.Data;
 using System.Data.Common;
 using System.Text.Json;
-using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
+using SqlServerMcp.Runtime;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -177,16 +177,8 @@ public sealed class QueryResultShapeTests
 
     private static SqlMetadataService CreateService()
     {
-        var options = new SqlServerMcpOptions
-        {
-            Server = "offline.invalid",
-            Database = "SampleDb",
-            CredentialTarget = "unused",
-            Limits = new LimitOptions { MaxTextLength = 100, MaxResultMb = 1 }
-        };
-        return new SqlMetadataService(options,
-            new SqlConnectionFactory(options, new OfflineReader()),
-            new ReadonlySqlGuard(options), ToolResponse.GetSuccessPayloadLengthBytes);
+        var options = TestTarget.Create(limits: new() { MaxTextLength = 100, MaxResultMb = 1 });
+        return new SqlBackend(options, new OfflineReader(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
     }
 
     private sealed class OfflineReader : IWindowsCredentialReader

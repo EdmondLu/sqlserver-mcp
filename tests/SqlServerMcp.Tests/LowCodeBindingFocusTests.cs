@@ -1,7 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
-using ModelContextProtocol.Server;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Extensions.LowCode;
@@ -319,7 +318,7 @@ public sealed class LowCodeBindingFocusTests
         string[][] invalid = [[], [null!], [" "], ["a\nb"], [new string('a', 257)], Enumerable.Repeat("x", 33).ToArray()];
         foreach (var fields in invalid)
         {
-            var analysis = new LowCodeAnalysis(new LimitOptions(), true, (_, _) => throw new InvalidOperationException());
+            var analysis = new LowCodeAnalysis(new ExecutionLimits(new LimitOptions()), true, (_, _) => throw new InvalidOperationException());
             var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
                 analysis.RunAsync(Selection(), null, 1, default, fields));
             Assert.Equal(ErrorCodes.ConfigInvalid, error.ErrorCode);
@@ -335,7 +334,7 @@ public sealed class LowCodeBindingFocusTests
         LowCodeRow[]? scripts = null, bool hasUsable = true, bool hasControlJson = true, int maxRows = 500,
         Action<LowCodeCommand>? check = null, string? detailLevel = null)
     {
-        var analysis = new LowCodeAnalysis(new LimitOptions { MaxRows = maxRows }, true,
+        var analysis = new LowCodeAnalysis(new ExecutionLimits(new LimitOptions { MaxRows = maxRows }), true,
             (command, _) => Task.FromResult(Read(command)));
         return analysis.RunAsync(Selection(), null, 1, default, fields, detailLevel);
 

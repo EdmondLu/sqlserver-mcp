@@ -36,7 +36,8 @@ public sealed class LowCodeServiceTests
             Permissions = viewDefinition ? ["SELECT", "VIEW DEFINITION"] : ["SELECT"]
         }, ["dyncui"]);
         var target = new LowCodeTarget("test", "Sample", new SearchPaging($"test\n{server}\nSample", JsonResponse.Options),
-            new TextSearchOptions { Targets = targets ?? [] }, new LimitOptions { MaxRows = 3, LockTimeoutMs = 927 }, policy);
+            new TextSearchOptions { Targets = [.. targets ?? []] },
+            new ExecutionLimits(new LimitOptions { MaxRows = 3, LockTimeoutMs = 927 }), policy);
         return new LowCodeService(target, new Reader(read), budget ?? ((_, _) => { }));
     }
 

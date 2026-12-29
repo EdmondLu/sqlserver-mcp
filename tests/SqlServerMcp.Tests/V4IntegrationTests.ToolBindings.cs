@@ -4,6 +4,7 @@ using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
+using SqlServerMcp.Runtime;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -57,7 +58,7 @@ public sealed partial class V4IntegrationTests
         // unless the cleanup path really invalidated this target.
         static async Task<string> Read(SqlMetadataService metadata, string definition)
         {
-            var modules = await metadata.MetadataCache.GetModulesAsync("Test",
+            var modules = await metadata.MetadataCache.GetModulesAsync(
                 _ => Task.FromResult<UsageModuleSource[]>(
                     [new("dbo", "Probe", "procedure", "SQL_STORED_PROCEDURE", definition, DateTime.UnixEpoch, 1)]),
                 _ => Task.FromResult(new Dictionary<int, DateTime> { [1] = DateTime.UnixEpoch }), default);
@@ -160,7 +161,10 @@ public sealed partial class V4IntegrationTests
         });
         Assert.False(patch.GetProperty("toolExecutedDatabaseWrite").GetBoolean());
         Assert.Equal("read_only_preflight", patch.GetProperty("defaultExecutionMode").GetString());
-        Assert.False(catalog.Offline.HasMetadata);
+        Assert.Null(catalog.Authorize("inspect_report_payload", null).Target);
+        Assert.Null(catalog.Authorize("list_connections", null).Target);
+        Assert.Null(catalog.Authorize("reload_connection",
+            new Dictionary<string, JsonElement> { ["connection"] = JsonSerializer.SerializeToElement("dev") }).Target);
         Assert.All(catalog.Backends, backend => Assert.False(backend.HasMetadata));
         Assert.Equal(0, _reader.Count);
     }

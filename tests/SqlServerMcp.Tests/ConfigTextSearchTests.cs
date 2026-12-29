@@ -239,10 +239,8 @@ public sealed class ConfigTextSearchTests
             ]
         };
 
-        options.Normalize();
-
         var target = Assert.Single(options.Targets);
-        Assert.Equal(["page_name", "control_name"], target.LabelColumns);
+        Assert.Equal<string>(["page_name", "control_name"], target.LabelColumns);
         Assert.Equal("sql", target.ContentKind);
     }
 

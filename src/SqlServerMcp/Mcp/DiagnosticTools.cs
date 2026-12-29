@@ -24,7 +24,7 @@ internal static class DiagnosticTools
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("health_check"));
         var target = call.Target;
-        return call.RunAsync(() => HealthCheckService.CheckAsync(target.Options, target.Connections.Executor,
+        return call.RunAsync(() => HealthCheckService.CheckAsync(target.Options, target.TextSearch, target.Executor,
             (canView, ct) => target.Metadata.ValidateTextSearchTargetsAsync(canView, ct), cancellationToken));
     }
 
@@ -37,7 +37,7 @@ internal static class DiagnosticTools
         [Description("Optional exact attribute value used with targetAttributeName.")] string? targetAttributeValue = null)
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("inspect_report_payload"));
-        var limits = call.Target.Options.Limits;
+        var limits = call.Response.Limits;
         var reports = new ReportService(limits.MaxLobMb, limits.MaxResultMb);
         return call.RunAsync(() => Task.FromResult(reports.InspectReportPayload(
             reportStringBase64,
@@ -58,7 +58,7 @@ internal static class DiagnosticTools
         [Description("Optional Base64 of the exact replacement decompressed byte fragment; must be supplied with originalFragmentBase64.")] string? replacementFragmentBase64 = null)
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("compare_report_payloads"));
-        var limits = call.Target.Options.Limits;
+        var limits = call.Response.Limits;
         var reports = new ReportService(limits.MaxLobMb, limits.MaxResultMb);
         return call.RunAsync(() => Task.FromResult(reports.CompareReportPayloads(
             originalReportStringBase64,
@@ -89,7 +89,7 @@ internal static class DiagnosticTools
         [Description("Optional exact attribute value used with targetAttributeName.")] string? targetAttributeValue = null)
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("generate_guarded_report_patch"));
-        var limits = call.Target.Options.Limits;
+        var limits = call.Response.Limits;
         var reports = new ReportService(limits.MaxLobMb, limits.MaxResultMb);
         return call.RunAsync(() => Task.FromResult(reports.GenerateGuardedReportPatch(
             schema,

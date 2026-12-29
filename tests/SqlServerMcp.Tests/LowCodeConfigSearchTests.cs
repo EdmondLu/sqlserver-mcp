@@ -25,7 +25,8 @@ public sealed class LowCodeConfigSearchTests
         Assert.Contains(dyn, t => t.Table == "pbWebDyncUISql" && t.TextColumn == "sql_text");
         Assert.Contains(dyn, t => t.Table == "pbWebDyncCode" && t.TextColumn == "script");
         Assert.Equal(2, dyn.Count(t => t.TextColumn == "json_config"));
-        both[0].LabelColumns[0] = "changed";
+        var labels = (IList<string>)both[0].LabelColumns;
+        Assert.Throws<NotSupportedException>(() => labels[0] = "changed");
         Assert.DoesNotContain("changed", dep[0].LabelColumns);
         Assert.DoesNotContain("changed", LowCodeCatalog.Build(["dep"]).Targets[0].LabelColumns);
     }
@@ -59,7 +60,7 @@ public sealed class LowCodeConfigSearchTests
             Assert.Null(target.NameColumn);
             Assert.Null(target.UpdatedAtColumn);
             Assert.Null(target.ContentKindColumn);
-            Assert.Equal(["area"], target.LabelColumns);
+            Assert.Equal<string>(["area"], target.LabelColumns);
             Assert.Equal("id", target.KeyColumn);
             var query = LowCodeService.ConfigMatchQuery(target, ["find"], 8, null, false, 240, 1000);
             Assert.DoesNotContain("[title]", query.Sql);
@@ -72,7 +73,7 @@ public sealed class LowCodeConfigSearchTests
             result.Coverage.Select(c => c.Status));
         Assert.Equal(2, result.Searched.Length);
         Assert.Equal("title", optional.NameColumn);
-        Assert.Equal(["area", "caption"], optional.LabelColumns);
+        Assert.Equal<string>(["area", "caption"], optional.LabelColumns);
         Assert.False(result.HasMore);
     }
 

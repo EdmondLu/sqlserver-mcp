@@ -1,12 +1,13 @@
-using ModelContextProtocol.Protocol;
 using System.Data;
 using System.Text.Json;
+using ModelContextProtocol.Protocol;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Features;
 using SqlServerMcp.Features.QueryStore;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
+using SqlServerMcp.Runtime;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -53,16 +54,13 @@ public sealed class QueryStoreTests
     public void QueryBudget_CountsEscapingAndJsonStructure()
     {
         var options = Options();
-        options.Limits.MaxResultMb = 1;
-        var factory = new SqlConnectionFactory(options, new RejectCredentials());
-        var service = new SqlMetadataService(options, factory,
-            new ReadonlySqlGuard(options), ToolResponse.GetSuccessPayloadLengthBytes);
+        var service = new SqlBackend(options, new RejectCredentials(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
         service.EnsureQueryResultBudget(new { rows = new[] { new { value = "small" } } });
         // Raw UTF-8 is below 1 MiB, but JSON must escape each newline.
         var error = Assert.Throws<SqlMcpException>(() => service.EnsureQueryResultBudget(
             new { rows = new[] { new { value = new string('\n', 600_000) } } }));
         Assert.Equal(ErrorCodes.ResultTooLarge, error.ErrorCode);
-        Assert.Equal(0, factory.CredentialReadCount);
+        Assert.Equal(0, service.Executor.CredentialReadCount);
     }
 
     [Fact]
@@ -70,28 +68,13 @@ public sealed class QueryStoreTests
     {
         var mediumPayload = new { rows = new[] { new { value = new string('x', 600_000) } } };
 
-        var contentOptions = Options();
-        contentOptions.Limits.MaxResultMb = 1;
-        contentOptions.Response.Format = ResponseOptions.ContentJson;
-        var contentService = new SqlMetadataService(contentOptions,
-            new SqlConnectionFactory(contentOptions, new RejectCredentials()),
-            new ReadonlySqlGuard(contentOptions), ToolResponse.GetSuccessPayloadLengthBytes);
+        var contentService = new SqlBackend(Options(ResponseOptions.ContentJson), new RejectCredentials(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
         contentService.EnsureQueryResultBudget(mediumPayload);
 
-        var structuredOptions = Options();
-        structuredOptions.Limits.MaxResultMb = 1;
-        structuredOptions.Response.Format = ResponseOptions.StructuredOnly;
-        var structuredService = new SqlMetadataService(structuredOptions,
-            new SqlConnectionFactory(structuredOptions, new RejectCredentials()),
-            new ReadonlySqlGuard(structuredOptions), ToolResponse.GetSuccessPayloadLengthBytes);
+        var structuredService = new SqlBackend(Options(ResponseOptions.StructuredOnly), new RejectCredentials(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
         structuredService.EnsureQueryResultBudget(mediumPayload);
 
-        var dualOptions = Options();
-        dualOptions.Limits.MaxResultMb = 1;
-        dualOptions.Response.Format = ResponseOptions.Dual;
-        var dualService = new SqlMetadataService(dualOptions,
-            new SqlConnectionFactory(dualOptions, new RejectCredentials()),
-            new ReadonlySqlGuard(dualOptions), ToolResponse.GetSuccessPayloadLengthBytes);
+        var dualService = new SqlBackend(Options(ResponseOptions.Dual), new RejectCredentials(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
         var dualError = Assert.Throws<SqlMcpException>(() => dualService.EnsureQueryResultBudget(mediumPayload));
         Assert.Equal(ErrorCodes.ResultTooLarge, dualError.ErrorCode);
     }
@@ -342,9 +325,7 @@ public sealed class QueryStoreTests
     public async Task InvalidRequests_NeverReadCredentials()
     {
         var options = Options();
-        var factory = new SqlConnectionFactory(options, new RejectCredentials());
-        var service = new SqlMetadataService(options, factory,
-            new ReadonlySqlGuard(options), ToolResponse.GetSuccessPayloadLengthBytes);
+        var service = new SqlBackend(options, new RejectCredentials(), ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
         foreach (var planId in new[] { "0", "-1", "1; SELECT 1", "9223372036854775808", "1e2" })
         {
             var error = await Assert.ThrowsAsync<SqlMcpException>(() => service.QueryStore.GetQueryStorePlanAsync(
@@ -358,7 +339,7 @@ public sealed class QueryStoreTests
         var badType = await Assert.ThrowsAsync<SqlMcpException>(() => service.QueryStore.GetQueryStoreSummaryAsync(
             "dbo", null, null, null, null, null, CancellationToken.None, executionType: "aborted; SELECT 1"));
         Assert.Equal(ErrorCodes.ConfigInvalid, badType.ErrorCode);
-        Assert.Equal(0, factory.CredentialReadCount);
+        Assert.Equal(0, service.Executor.CredentialReadCount);
     }
 
     [Theory]
@@ -379,13 +360,8 @@ public sealed class QueryStoreTests
         Assert.Equal(id, JsonSerializer.Deserialize<long>(value.GetRawText(), JsonResponse.Options));
     }
 
-    private static SqlServerMcpOptions Options() => new()
-    {
-        Server = "localhost",
-        Database = "SampleDb",
-        CredentialTarget = "fake",
-        Security = new SecurityOptions { AllowDmvQueries = false, AllowServerLevelDmv = false, AllowCrossDatabase = false }
-    };
+    private static CompiledTarget Options(string format = ResponseOptions.ContentJson) =>
+        TestTarget.Create(limits: new() { MaxResultMb = 1 }, format: format);
 
     private sealed class RejectCredentials : IWindowsCredentialReader
     {

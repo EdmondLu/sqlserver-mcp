@@ -4,12 +4,12 @@ using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using ModelContextProtocol.Protocol;
 using Serilog;
-using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Features;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
+using SqlServerMcp.Runtime;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -23,13 +23,7 @@ public sealed class SqlFileExecutionTests : IDisposable
 
     public SqlFileExecutionTests()
     {
-        var options = new SqlServerMcpOptions
-        {
-            Server = "offline.invalid",
-            Database = "SampleDb",
-            CredentialTarget = "unused",
-            Limits = new LimitOptions { CommandTimeoutSeconds = 15, MaxCommandTimeoutSeconds = 42 }
-        };
+        var options = TestTarget.Create(limits: new() { CommandTimeoutSeconds = 15, MaxCommandTimeoutSeconds = 42 });
         var backend = new SqlBackend(options, new OfflineReader(), ToolResponse.GetSuccessPayloadLengthBytes);
         _metadata = backend.Metadata;
         _service = new BoundTool(backend, _logger);
@@ -150,7 +144,7 @@ public sealed class SqlFileExecutionTests : IDisposable
         var cursor = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(new
         {
             offset = 1,
-            fingerprint = $"SampleDb\n{Convert.ToHexString(hash).ToLowerInvariant()}"
+            fingerprint = $"sample\noffline.invalid\nSampleDb\n{Convert.ToHexString(hash).ToLowerInvariant()}"
         }));
         const string sql = "SELECT :Page;";
         var values = new Dictionary<string, object?> { [":Page"] = 1 };
@@ -243,7 +237,7 @@ public sealed class SqlFileExecutionTests : IDisposable
         var cursor = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(new
         {
             offset = 1,
-            fingerprint = $"SampleDb\n{Convert.ToHexString(hash).ToLowerInvariant()}"
+            fingerprint = $"sample\noffline.invalid\nSampleDb\n{Convert.ToHexString(hash).ToLowerInvariant()}"
         }));
         await File.WriteAllTextAsync(_path, sql, Encoding.Unicode);
         // A matching cursor passes validation and reaches the offline stub.

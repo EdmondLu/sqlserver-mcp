@@ -2,6 +2,7 @@ using System.Data;
 using System.Data.Common;
 using System.Text.Json;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.DataAccess;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
@@ -9,7 +10,7 @@ using SqlServerMcp.Sql;
 namespace SqlServerMcp.Features.Writes;
 
 internal sealed class GuardedDataService(
-    SqlServerMcpOptions options,
+    CompiledTarget options,
     IWriteConnections connections,
     ProcedureRpc executeRpc,
     Action<object, string?> ensureBudget)
@@ -18,7 +19,7 @@ internal sealed class GuardedDataService(
     {
         cancellationToken.ThrowIfCancellationRequested();
         var plan = GuardedDataSql.Authorize(sql, options.Policy);
-        var limit = options.Policy!.MaxAffectedRows;
+        var limit = options.Policy.MaxAffectedRows;
         return await InDataTransactionAsync(plan.Required, dryRun, async (connection, transaction, token) =>
         {
             await using (var verify = CreateCommand(connection, transaction))

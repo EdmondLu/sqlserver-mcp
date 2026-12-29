@@ -1,4 +1,4 @@
-using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 
@@ -96,7 +96,7 @@ public sealed class ReadonlySqlGuardTests
     [InlineData("SELECT * FROM OPENQUERY(RemoteServer, 'EXEC dbo.ChangeItems;');")]
     [InlineData("SELECT * FROM OPENQUERY(RemoteServer, 'SELECT * INTO dbo.CopiedItems FROM dbo.Items;');")]
     [InlineData("SELECT * FROM OPENQUERY(RemoteServer, 'SELECT 1; SELECT 2;');")]
-    [InlineData("SELECT * FROM OPENQUERY(RemoteServer, 'SELECT * FROM OtherDb.dbo.Items;');")]
+    [InlineData("SELECT * FROM OPENQUERY(RemoteServer, 'SELECT * FROM master.dbo.Items;');")]
     [InlineData("SELECT * FROM OPENQUERY(RemoteServer, 'SELECT * FROM OPENQUERY(RemoteServer2, ''SELECT 1'');');")]
     [InlineData("SELECT * FROM OPENQUERY(RemoteServer, 'SELECT * FROM OPENROWSET(BULK ''C:\\secret.txt'', SINGLE_CLOB) AS contents;');")]
     public void ValidateReadonlyQuery_RejectsUnsafeOpenQueryText(string sql)
@@ -337,8 +337,7 @@ public sealed class ReadonlySqlGuardTests
     [Fact]
     public void Batch_GuardsSystemDatabaseInPredicateWhenCrossDatabaseIsAllowed()
     {
-        var options = CreateOptions();
-        options.Security.AllowCrossDatabase = true;
+        var options = CreateOptions(crossDatabase: true);
         var guard = new ReadonlySqlGuard(options);
         var error = Assert.Throws<SqlMcpException>(() => guard.ValidateReadonlyBatch(
             "IF EXISTS (SELECT 1 FROM master.sys.tables) SELECT 1;"));
@@ -395,20 +394,12 @@ public sealed class ReadonlySqlGuardTests
         Assert.Contains("Statement count 151", ex.Detail);
     }
 
-    private static SqlServerMcpOptions CreateOptions()
-    {
-        return new SqlServerMcpOptions
+    private static CompiledTarget CreateOptions(bool crossDatabase = false) =>
+        TestTarget.Create(profile: new()
         {
-            Server = "localhost,1433",
-            Database = "SampleDb",
-            CredentialTarget = "sqlserver-mcp/SampleDb",
-            Security = new SecurityOptions
-            {
-                AllowDmvQueries = true,
-                AllowServerLevelDmv = false,
-                AllowCrossDatabase = false,
-                AllowSystemDatabases = false
-            }
-        };
-    }
+            Permissions = ["SELECT", "VIEW DEFINITION", "SHOWPLAN"],
+            AllowDmvQueries = true,
+            AllowCrossDatabase = crossDatabase,
+            LinkedReadServers = ["RemoteSqlServer", "RemoteServer"]
+        });
 }

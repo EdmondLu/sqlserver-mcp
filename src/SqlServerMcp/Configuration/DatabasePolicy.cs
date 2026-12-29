@@ -1,3 +1,8 @@
+using System.Collections.Frozen;
+using System.Collections.Immutable;
+using System.Collections.ObjectModel;
+using SqlServerMcp.Infrastructure;
+
 namespace SqlServerMcp.Configuration;
 
 // Names describe operations requested through this server, not GRANTs on the SQL login.
@@ -47,6 +52,9 @@ public sealed class PermissionProfile
 
 public sealed class DatabasePolicy
 {
+    public static FrozenSet<string> SystemDatabases { get; } =
+        new[] { "master", "model", "msdb", "tempdb" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
     public const SqlPermission DeploymentMask = SqlPermission.Procedure | SqlPermission.Function |
         SqlPermission.View | SqlPermission.Trigger | SqlPermission.TableType | TableMask;
     public const SqlPermission TableMask = SqlPermission.CreateTable | SqlPermission.AlterTable |
@@ -54,7 +62,7 @@ public sealed class DatabasePolicy
     public const SqlPermission DataMask = SqlPermission.Insert | SqlPermission.Update |
         SqlPermission.Delete | SqlPermission.Execute;
     public static IReadOnlyDictionary<string, SqlPermission> Names { get; } =
-        new Dictionary<string, SqlPermission>(StringComparer.Ordinal)
+        new ReadOnlyDictionary<string, SqlPermission>(new Dictionary<string, SqlPermission>(StringComparer.Ordinal)
         {
             ["SELECT"] = SqlPermission.Select,
             ["VIEW DEFINITION"] = SqlPermission.ViewDefinition,
@@ -72,7 +80,7 @@ public sealed class DatabasePolicy
             ["ALTER TABLE"] = SqlPermission.AlterTable,
             ["MANAGE INDEX"] = SqlPermission.ManageIndex,
             ["DROP INDEX"] = SqlPermission.DropIndex
-        };
+        });
 
     public string ProfileId { get; }
     public SqlPermission Permissions { get; }
@@ -83,10 +91,15 @@ public sealed class DatabasePolicy
     public int MaxAffectedRows { get; }
     public bool RequireWhere { get; }
     public bool AllowTempBatch { get; }
-    public string[] AllowedSchemas { get; }
-    public string[] Extensions { get; }
-    public string[] AllowedProcedures { get; }
-    public string[] ProcedureSchemas { get; }
+    public bool AllowDmvQueries { get; }
+    public bool AllowServerLevelDmv { get; }
+    public bool AllowCrossDatabase { get; }
+    public bool HasTableDeployment => (Permissions & TableMask) != 0;
+    public ImmutableArray<string> LinkedReadServers { get; }
+    public ImmutableArray<string> AllowedSchemas { get; }
+    public ImmutableArray<string> Extensions { get; }
+    public ImmutableArray<string> AllowedProcedures { get; }
+    public ImmutableArray<string> ProcedureSchemas { get; }
 
     public DatabasePolicy(string id, PermissionProfile profile, string[] extensions)
     {
@@ -113,7 +126,18 @@ public sealed class DatabasePolicy
         MaxAffectedRows = profile.MaxAffectedRows;
         RequireWhere = profile.RequireWhere;
         AllowTempBatch = profile.AllowTempBatch;
-        Extensions = extensions.ToArray();
+        AllowDmvQueries = profile.AllowDmvQueries;
+        AllowServerLevelDmv = profile.AllowServerLevelDmv;
+        AllowCrossDatabase = profile.AllowCrossDatabase;
+        LinkedReadServers = [.. profile.LinkedReadServers];
+        Extensions = [.. extensions];
+    }
+
+    internal void RequireLowCode()
+    {
+        if (Extensions.Length == 0 || !Has(SqlPermission.Select | SqlPermission.ViewDefinition))
+            throw new SqlMcpException(ErrorCodes.SqlGuardRejected,
+                "Low-code access requires an enabled framework, SELECT and VIEW DEFINITION.");
     }
 
     public bool AllowsProcedure(string schema, string name) =>
@@ -121,11 +145,11 @@ public sealed class DatabasePolicy
         (ProcedureSchemas.Contains(schema, StringComparer.Ordinal) ||
          AllowedProcedures.Contains($"{schema}.{name}", StringComparer.Ordinal));
 
-    private static string[] Identifiers(string[] values, bool qualified)
+    private static ImmutableArray<string> Identifiers(string[] values, bool qualified)
     {
         if (values is null || values.Any(s => s is null || s.Split('.').Length != (qualified ? 2 : 1) ||
                 s.Split('.').Any(part => !V4Config.SimpleIdentifier(part))))
             throw V4Config.Invalid(qualified ? "Use schema.procedure in allowedProcedures." : "Invalid schema identifier.");
-        return values.Distinct(StringComparer.Ordinal).ToArray();
+        return [.. values.Distinct(StringComparer.Ordinal)];
     }
 }

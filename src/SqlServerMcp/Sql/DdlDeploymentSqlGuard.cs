@@ -1,6 +1,5 @@
-using SqlServerMcp.Core;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
-using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Infrastructure;
 
 namespace SqlServerMcp.Sql;
@@ -49,11 +48,11 @@ public sealed class DdlDeploymentSqlGuard
     private const int MaxBatches = 50;
     private const int MaxStatements = 200;
 
-    private readonly SqlServerMcpOptions _options;
+    private readonly DdlDeploymentPolicy _policy;
 
-    public DdlDeploymentSqlGuard(SqlServerMcpOptions options)
+    internal DdlDeploymentSqlGuard(CompiledTarget target)
     {
-        _options = options;
+        _policy = new DdlDeploymentPolicy(target.Policy);
     }
 
     internal DdlDeploymentPlan ValidateAndBuildPlan(string scriptText)
@@ -122,9 +121,8 @@ public sealed class DdlDeploymentSqlGuard
                 script.Batches.Count);
         }
 
-        var policy = new DdlDeploymentPolicy(_options);
         var plan = new DdlPlanBuilder(script.Batches.Count, rejections);
-        var validator = new DdlStatementValidator(policy, plan);
+        var validator = new DdlStatementValidator(_policy, plan);
 
         for (var batchIndex = 0; batchIndex < script.Batches.Count; batchIndex++)
         {

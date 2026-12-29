@@ -9,7 +9,7 @@ public sealed class ArchitectureTests
     private const string Product = "sqlserver_mcp";
 
     [Fact]
-    public void ProductionAddsNoForbiddenTypeDependencies()
+    public void ProductionHasNoForbiddenTypeDependencies()
     {
         // --artifacts-path can place test assemblies outside the checkout.
         static DirectoryInfo? Checkout(string path)
@@ -47,13 +47,7 @@ public sealed class ArchitectureTests
             global using System.Threading.Tasks;
             """)), OutputKind.ConsoleApplication);
 
-        // d3533fb is a ceiling. Delete obsolete pairs as their callers migrate.
-        var baseline = Path.Combine(root.FullName, "tests", "SqlServerMcp.Tests", "ArchitectureBaseline.txt");
-        var approved = File.ReadAllLines(baseline);
-        var extra = violations.Except(approved).Order(StringComparer.Ordinal).ToArray();
-        if (extra.Length > 0) Assert.Fail(string.Join(Environment.NewLine, extra));
-        var removed = approved.Except(violations).ToArray();
-        if (removed.Length > 0) Assert.Fail("Remove retired dependencies from the baseline:\n" + string.Join("\n", removed));
+        Assert.Empty(violations);
     }
 
     [Fact]
@@ -111,7 +105,6 @@ public sealed class ArchitectureTests
             """);
 
         var violations = Violations([sample], OutputKind.DynamicallyLinkedLibrary);
-        Assert.True(violations.Remove("SqlServerMcp.Sql.SqlMetadataService -> Microsoft.Data.SqlClient.SqlConnection"));
         Assert.Equal([
             "SqlServerMcp.Core.Nested.Body -> Microsoft.Data.SqlClient.SqlConnection",
             "SqlServerMcp.Core.Nested.Body -> Microsoft.Extensions.DependencyInjection.IMcpServerBuilder",
@@ -128,7 +121,8 @@ public sealed class ArchitectureTests
             "SqlServerMcp.Features.Diagnostics.Leak -> ModelContextProtocol.Protocol.CallToolResult",
             "SqlServerMcp.Features.Diagnostics.Leak -> SqlServerMcp.Infrastructure.IWindowsCredentialReader",
             "SqlServerMcp.Sql.Query -> SqlServerMcp.Tools.SqlServerToolService",
-            "SqlServerMcp.Sql.SqlMetadataService -> Microsoft.Data.SqlClient.SqlBulkCopy"
+            "SqlServerMcp.Sql.SqlMetadataService -> Microsoft.Data.SqlClient.SqlBulkCopy",
+            "SqlServerMcp.Sql.SqlMetadataService -> Microsoft.Data.SqlClient.SqlConnection"
         ], violations.Order(StringComparer.Ordinal));
     }
 
@@ -159,7 +153,7 @@ public sealed class ArchitectureTests
         var violations = new HashSet<string>(StringComparer.Ordinal);
         foreach (var node in root.DescendantNodes().Where(n => IsType(n) || n is GlobalStatementSyntax))
         {
-            // Partial declarations share a baseline, nested types get their own.
+            // Inspect each nested type independently of its containing class.
             var owner = node is GlobalStatementSyntax ? "Program" : model.GetDeclaredSymbol(node)!.ToDisplayString();
             var seen = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
             foreach (var name in node.DescendantNodes(n => n == node || !IsType(n)).OfType<SimpleNameSyntax>())
@@ -201,8 +195,6 @@ public sealed class ArchitectureTests
         "SqlServerMcp.Configuration.PermissionProfile" or "SqlServerMcp.Configuration.SqlPermission" or
         "SqlServerMcp.Configuration.LimitOptions" or "SqlServerMcp.Configuration.ConnectionOptions" or
         "SqlServerMcp.Configuration.LoggingOptions" or "SqlServerMcp.Configuration.ResponseOptions" or
-        "SqlServerMcp.Configuration.SecurityOptions" or "SqlServerMcp.Configuration.DeploymentOptions" or
-        "SqlServerMcp.Configuration.RuntimeOptions" or
         "SqlServerMcp.Configuration.TextSearchOptions" or "SqlServerMcp.Configuration.TextSearchTargetOptions";
 
     private static bool IsForbidden(string owner, string target, string assembly)
@@ -234,23 +226,17 @@ public sealed class ArchitectureTests
             return From("DataAccess") ? !credential : !To("Features.Diagnostics");
         }
 
-        // Only the composition root and existing protocol adapters may delegate to the new adapter.
-        if (owner == "Program" || From("Mcp") || error || target == "SqlServerMcp.Infrastructure.SensitiveDataRedactor")
-            return false;
-        if (To("Mcp"))
-            return owner is not ("SqlServerMcp.Infrastructure.McpToolCallFilter"
-                or "SqlServerMcp.Infrastructure.JsonResponse");
-
-        // Freeze reverse references between the existing modules, including the low-code
-        // implementation currently declared inside the configuration namespace.
+        // Only the composition root binds the protocol, and only Runtime assembles target services.
+        if (owner == "Program" || From("Mcp") || error) return false;
+        if (To("Mcp")) return true;
         if (To("Management")) return !From("Management");
-        if (From("Management") && target is "SqlServerMcp.Infrastructure.SqlBackend" or
-            "SqlServerMcp.Infrastructure.RuntimeCatalog" or "SqlServerMcp.Infrastructure.ConnectionRegistry")
-            return true;
+        // Local administration shares the stateless probe, never the live catalog or query features.
+        if (From("Management")) return To("Runtime") || To("Sql") || To("Extensions") ||
+            (To("Features") && !To("Features.Diagnostics"));
         if (To("Tools")) return !From("Tools");
         if (From("Configuration")) return !To("Configuration") || target == "SqlServerMcp.Configuration.LowCodeCatalog";
         if (From("Credentials")) return !To("Credentials") && !credential;
-        if (From("Infrastructure") || From("Management")) return To("Sql") || To("Extensions");
+        if (From("Infrastructure")) return To("Sql") || To("Extensions") || To("Features") || To("Runtime");
         if (From("Sql")) return To("Features") || To("Infrastructure") || To("Extensions");
         return From("Extensions") && (To("Features") || To("Infrastructure") || To("Sql"));
     }

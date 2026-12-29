@@ -6,7 +6,8 @@ using ModelContextProtocol.Server;
 using Serilog;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
-using SqlServerMcp.Infrastructure;
+using SqlServerMcp.DataAccess;
+using SqlServerMcp.Runtime;
 
 namespace SqlServerMcp.Mcp;
 
@@ -29,8 +30,8 @@ public static class McpToolCallFilter
 
             var stopwatch = Stopwatch.StartNew();
             var router = context.Services?.GetService<RuntimeCatalog>();
-            var options = router?.Current.Offline.Options ?? context.Services?.GetService<SqlServerMcpOptions>();
-            var connectionFactory = context.Services?.GetService<SqlConnectionFactory>();
+            IResponseContext options = router?.Current.Offline ?? OfflineResponse.Default;
+            TargetSqlExecutor? executor = null;
             var logger = context.Services?.GetService<ILogger>();
             var toolName = context.Params?.Name ?? tool.ProtocolTool.Name;
             var arguments = context.Params?.Arguments;
@@ -53,7 +54,7 @@ public static class McpToolCallFilter
                 {
                     stopwatch.Stop();
                     return ToolFailureMapper.FromFilter(toolName, validation.Failure, tool.ProtocolTool.InputSchema,
-                        options, connectionFactory, arguments, stopwatch.ElapsedMilliseconds, logger);
+                        options, executor?.CachedUserName, stopwatch.ElapsedMilliseconds, logger);
                 }
 
                 if (validation.SanitizedArguments is not null && context.Params is not null)
@@ -66,11 +67,11 @@ public static class McpToolCallFilter
                 var snapshot = lease.Registry;
                 var inputs = context.Params?.Arguments;
                 var (target, comparison) = snapshot.Authorize(policy!, inputs);
-                options = target.Options;
-                connectionFactory = target.Connections;
+                options = target is null ? snapshot.Offline : target.Options;
+                executor = target?.Executor;
                 var services = context.Services!;
                 var targetLogger = services.GetRequiredService<ILogger>()
-                    .ForContext("connection", options.ConnectionName);
+                    .ForContext("connection", target?.Options.ConnectionName);
                 ToolInvocation.Bind(context, policy!, lease, target, comparison, targetLogger);
                 try
                 {
@@ -79,7 +80,7 @@ public static class McpToolCallFilter
                 finally
                 {
                     ToolInvocation.Unbind(context);
-                    if (policy!.Invalidates(inputs))
+                    if (target is not null && policy!.Invalidates(inputs))
                     {
                         snapshot.InvalidateMetadata(target);
                         var current = router!.Current;
@@ -99,7 +100,7 @@ public static class McpToolCallFilter
             {
                 stopwatch.Stop();
                 return ToolFailureMapper.FromFilter(toolName, ex, tool.ProtocolTool.InputSchema,
-                    options, connectionFactory, context.Params?.Arguments, stopwatch.ElapsedMilliseconds, logger);
+                    options, executor?.CachedUserName, stopwatch.ElapsedMilliseconds, logger);
             }
         };
     }

@@ -88,10 +88,7 @@ public sealed class SqlTemplateValueTests
     {
         var application = SqlParameters.ApplySqlTemplateValues("SELECT :Value WHERE {0};",
             new Dictionary<string, object?> { [":Value"] = 1, ["0"] = "1=1; EXEC dbo.BusinessProcedure" });
-        var guard = new ReadonlySqlGuard(new Configuration.SqlServerMcpOptions
-        {
-            Server = "offline.invalid", Database = "SampleDb", CredentialTarget = "unused"
-        });
+        var guard = new ReadonlySqlGuard(TestTarget.Create());
         var ex = Assert.Throws<SqlMcpException>(() => guard.ValidateReadonlyBatch(application.Sql));
         Assert.Equal(ErrorCodes.SqlGuardRejected, ex.ErrorCode);
     }

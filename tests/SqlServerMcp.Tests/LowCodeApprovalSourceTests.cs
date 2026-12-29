@@ -1,4 +1,5 @@
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Extensions.LowCode;
 
 namespace SqlServerMcp.Tests;
@@ -93,7 +94,7 @@ public sealed class LowCodeApprovalSourceTests
     {
         var calls = 0;
         Task<LowCodeResult> Inspect(string number) =>
-            new LowCodeAnalysis(new LimitOptions(), true, (cmd, _) =>
+            new LowCodeAnalysis(new ExecutionLimits(new LimitOptions()), true, (cmd, _) =>
             {
                 LowCodeAnalysisTests.ParseSql(cmd.Sql);
                 if (cmd.Sql.Contains("sys.tables"))

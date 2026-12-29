@@ -1,7 +1,9 @@
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Features.Writes;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
+using SqlServerMcp.Runtime;
 using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
@@ -64,16 +66,16 @@ public sealed class DeploymentPermissionTests
     public void EachOperationNeedsOnlyItsOwnGrant(string grant, SqlPermission permission, string sql)
     {
         var options = Target(grant);
-        Assert.Equal(permission, options.Policy!.Permissions);
-        Assert.True(options.Deployment.IsEnabled);
-        Assert.Equal(options.Database, Assert.Single(options.Deployment.WritableDatabases));
+        Assert.Equal(permission, options.Policy.Permissions);
+        Assert.True(options.Policy.HasAnyDeployment);
+        Assert.Equal(options.Database, options.RequireDeployment(options.Database));
         var batch = Assert.Single(new DdlDeploymentSqlGuard(options).ValidateAndBuildPlan(sql).Batches);
         Assert.Single(batch.TouchedTargets);
 
-        // Both legacy switches stay on even when the specific grant is missing.
+        // Other deployment and table grants never imply the required operation.
         var others = Target(DeploymentPermissions.Where(name => name != grant).ToArray());
-        Assert.True(others.Deployment.IsEnabled);
-        Assert.True(others.Deployment.AllowAdditiveTableDdl);
+        Assert.True(others.Policy.HasAnyDeployment);
+        Assert.True(others.Policy.HasTableDeployment);
         AssertMissing(others, sql, grant);
     }
 
@@ -212,10 +214,11 @@ public sealed class DeploymentPermissionTests
     public async Task DataPermissionsDoNotEnableDeploymentOrPreview(bool dryRun)
     {
         var options = Target("INSERT", "UPDATE", "DELETE", "EXECUTE");
-        Assert.True(options.Policy!.AllowsProcedure("dbo", "SampleProc"));
+        Assert.True(options.Policy.AllowsProcedure("dbo", "SampleProc"));
         Assert.False(options.Policy.HasAnyDeployment);
-        Assert.False(options.Deployment.IsEnabled);
-        Assert.Empty(options.Deployment.WritableDatabases);
+        Assert.False(options.Policy.HasTableDeployment);
+        Assert.Equal(ErrorCodes.DeploymentNotAllowed,
+            Assert.Throws<SqlMcpException>(() => options.RequireDeployment(options.Database)).ErrorCode);
         AssertMissing(options, CreateProcedure, "PROCEDURE");
 
         var reader = new RejectingReader();
@@ -239,8 +242,7 @@ public sealed class DeploymentPermissionTests
         Assert.Equal(ErrorCodes.SqlGuardRejected, error.ErrorCode);
         Assert.Equal(0, reader.Attempts);
 
-        var allowed = new SqlBackend(Target("INSERT", "SELECT", "VIEW DEFINITION"), reader,
-            ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
+        var allowed = new SqlBackend(Target("INSERT", "SELECT", "VIEW DEFINITION"), reader, ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
         await Assert.ThrowsAsync<InvalidOperationException>(() => allowed.GuardedData.ExecuteDmlAsync(sql, dryRun, default));
         Assert.Equal(1, reader.Attempts);
     }
@@ -249,8 +251,8 @@ public sealed class DeploymentPermissionTests
     public async Task DeploymentAllowsModuleBodiesButGrantsNoDirectDataOperations()
     {
         var options = Target(DeploymentPermissions);
-        Assert.True(options.Deployment.IsEnabled);
-        Assert.False(options.Policy!.AllowsProcedure("dbo", "SampleProc"));
+        Assert.True(options.Policy.HasAnyDeployment);
+        Assert.False(options.Policy.AllowsProcedure("dbo", "SampleProc"));
         var reader = new RejectingReader();
         var service = new SqlBackend(options, reader, ToolResponse.GetSuccessPayloadLengthBytes).Metadata;
         var guard = new DdlDeploymentSqlGuard(options);
@@ -298,7 +300,7 @@ public sealed class DeploymentPermissionTests
         AssertRejected(options, sql);
     }
 
-    private static SqlServerMcpOptions Target(params string[] permissions)
+    private static CompiledTarget Target(params string[] permissions)
     {
         var config = new V4Config
         {
@@ -318,11 +320,11 @@ public sealed class DeploymentPermissionTests
             }
         };
 
-        return Assert.Single(Core.ConfigCompiler.Compile(config))
-            .ToOptions(config, Path.Combine(Path.GetTempPath(), "deployment-permissions.json"));
+        return Assert.Single(ConfigCompiler.Compile(config,
+            Path.Combine(Path.GetTempPath(), "deployment-permissions.json")).Targets);
     }
 
-    private static SqlMcpException AssertRejected(SqlServerMcpOptions options, string sql)
+    private static SqlMcpException AssertRejected(CompiledTarget options, string sql)
     {
         var guard = new DdlDeploymentSqlGuard(options);
         var error = Assert.Throws<SqlMcpException>(() => guard.ValidateAndBuildPlan(sql));
@@ -330,14 +332,14 @@ public sealed class DeploymentPermissionTests
         return error;
     }
 
-    private static void AssertMissing(SqlServerMcpOptions options, string sql, string grant, int line = 1)
+    private static void AssertMissing(CompiledTarget options, string sql, string grant, int line = 1)
     {
         var error = AssertRejected(options, sql);
         Assert.Equal(line, error.LineNumber);
         Assert.Contains(grant, error.Detail);
     }
 
-    private static void AssertUnpaired(SqlServerMcpOptions options, string sql)
+    private static void AssertUnpaired(CompiledTarget options, string sql)
         => Assert.Contains("Unpaired DROP", AssertRejected(options, sql).Detail);
 
     private sealed class RejectingReader : IWindowsCredentialReader
