@@ -529,6 +529,38 @@ public sealed class LocalManagementWebTests
     }
 
     [Fact]
+    public async Task ModuleImportsPreserveTheOriginalPageAndApiBudget()
+    {
+        await LoginAsync();
+        // One exchange and 44 loads at four original requests per load leave three requests.
+        for (var load = 0; load < 44; load++)
+        {
+            foreach (var path in LocalWebApi.Assets.Keys)
+                Assert.Equal(200, (await SendAsync(path)).StatusCode);
+            Assert.Equal(200, (await SendAsync("/api/state")).StatusCode);
+        }
+        CheckError(404, await SendAsync("/unknown.mjs"));
+        CheckError(404, await SendAsync("/management.mjs", "{}"));
+        Assert.Equal(200, (await SendAsync("/api/state")).StatusCode);
+        CheckError(429, await SendAsync("/api/state"));
+    }
+
+    [Fact]
+    public async Task ModuleRequestsAreBoundedIndependentlyOfAuthenticatedCalls()
+    {
+        await LoginAsync();
+        var modules = LocalWebApi.Assets.Keys.Where(path => path.EndsWith(".mjs", StringComparison.Ordinal)).ToArray();
+        Assert.NotEmpty(modules);
+        for (var load = 0; load < 60; load++)
+            foreach (var path in modules)
+                Assert.Equal(200, (await SendAsync(path)).StatusCode);
+        CheckError(429, await SendAsync(modules[0]));
+        Assert.Equal(200, (await SendAsync("/api/state")).StatusCode);
+        _clock.Ticks += TimeSpan.FromMinutes(1).Ticks;
+        Assert.Equal(200, (await SendAsync(modules[0])).StatusCode);
+    }
+
+    [Fact]
     public async Task RateLimitsResetWithoutSleepingOrBlockingAuthenticatedReads()
     {
         for (var attempt = 0; attempt < 10; attempt++)

@@ -12,7 +12,11 @@ namespace SqlServerMcp.Management;
 internal sealed class LocalWebApi(LocalManagementActions service, LocalSession session, TimeProvider clock)
 {
     private const string InvalidSession = "会话无效或已过期，请重新运行 manage。";
-    private readonly LocalRequestLimit _requests = new(clock, 180);
+    private const int RequestsPerMinute = 180;
+    private readonly LocalRequestLimit _requests = new(clock, RequestsPerMinute);
+    // A page still fetches the original HTML, CSS and bootstrap. Budget one full set of
+    // new imports for each possible page load without consuming any of the API window.
+    private readonly LocalRequestLimit _moduleRequests = new(clock, RequestsPerMinute / 3 * Assets.Keys.Count(IsModule));
     private readonly LocalRequestLimit _exchanges = new(clock, 10);
     private readonly LocalRequestLimit _tests = new(clock, 12);
 
@@ -58,7 +62,9 @@ internal sealed class LocalWebApi(LocalManagementActions service, LocalSession s
             await ErrorAsync(context, 400, "管理地址不接受查询参数。");
             return;
         }
-        if (!_requests.TryAcquire() || (path == "/api/session" && !_exchanges.TryAcquire()))
+        var requests = request.Method == HttpMethods.Get && IsModule(path) && Assets.ContainsKey(path)
+            ? _moduleRequests : _requests;
+        if (!requests.TryAcquire() || (path == "/api/session" && !_exchanges.TryAcquire()))
         {
             await RateLimitedAsync(context);
             return;
@@ -264,6 +270,8 @@ internal sealed class LocalWebApi(LocalManagementActions service, LocalSession s
                 "styles.css" => "text/css",
                 _ => "text/javascript"
             }), StringComparer.Ordinal);
+
+    private static bool IsModule(string path) => path.EndsWith(".mjs", StringComparison.Ordinal);
 
     private static async Task ServeAssetAsync(HttpContext context, string path)
     {
