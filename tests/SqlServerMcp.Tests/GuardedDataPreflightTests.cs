@@ -1,5 +1,6 @@
 using System.Text.Json;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Features.Writes;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 
@@ -40,9 +41,9 @@ public sealed class GuardedDataPreflightTests
     {
         var service = Service(null);
         var write = await Assert.ThrowsAsync<SqlMcpException>(() =>
-            service.ExecuteDmlAsync("INSERT dbo.Sample DEFAULT VALUES", preview, default));
+            service.GuardedData.ExecuteDmlAsync("INSERT dbo.Sample DEFAULT VALUES", preview, default));
         var call = await Assert.ThrowsAsync<SqlMcpException>(() =>
-            service.ExecuteProcedureAsync("demo.Seed", null, preview, default));
+            service.GuardedData.ExecuteProcedureAsync("demo.Seed", null, preview, default));
         Assert.Equal(ErrorCodes.SqlGuardRejected, write.ErrorCode);
         Assert.Equal(ErrorCodes.SqlGuardRejected, call.ErrorCode);
     }
@@ -55,7 +56,7 @@ public sealed class GuardedDataPreflightTests
     public async Task PreflightsEntireBatchBeforeOpeningConnection(string sql, bool dryRun)
     {
         var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
-            Service(Policy).ExecuteDmlAsync(sql, dryRun, default));
+            Service(Policy).GuardedData.ExecuteDmlAsync(sql, dryRun, default));
         Assert.Equal(ErrorCodes.SqlGuardRejected, error.ErrorCode);
     }
 
@@ -69,7 +70,7 @@ public sealed class GuardedDataPreflightTests
     {
         var parameters = JsonSerializer.Deserialize<JsonElement>(json);
         var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
-            Service(Policy).ExecuteProcedureAsync(procedure, parameters, rollbackOnly, default));
+            Service(Policy).GuardedData.ExecuteProcedureAsync(procedure, parameters, rollbackOnly, default));
         Assert.Equal(code, error.ErrorCode);
     }
 
@@ -82,7 +83,7 @@ public sealed class GuardedDataPreflightTests
 
         inputs.Add("extra", 0);
         var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
-            Service(Policy).ExecuteProcedureAsync("demo.Seed", JsonSerializer.SerializeToElement(inputs), false, default));
+            Service(Policy).GuardedData.ExecuteProcedureAsync("demo.Seed", JsonSerializer.SerializeToElement(inputs), false, default));
         Assert.Equal(ErrorCodes.SqlParameterMismatch, error.ErrorCode);
     }
 
@@ -91,7 +92,7 @@ public sealed class GuardedDataPreflightTests
     {
         const string sql = "INSERT dbo.Sample VALUES (1);\nINSERT dbo.Sample VALUES (N'sample-marker'";
         var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
-            Service(Policy).ExecuteDmlAsync(sql, true, default));
+            Service(Policy).GuardedData.ExecuteDmlAsync(sql, true, default));
         Assert.Equal(ErrorCodes.SqlParseFailed, error.ErrorCode);
         Assert.Equal(2, error.LineNumber);
         Assert.DoesNotContain("sample-marker", error.Message + error.Detail);
@@ -103,8 +104,8 @@ public sealed class GuardedDataPreflightTests
         var token = new CancellationToken(canceled: true);
         var service = Service(Policy);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            service.ExecuteDmlAsync("INSERT dbo.Sample VALUES (1)", false, token));
+            service.GuardedData.ExecuteDmlAsync("INSERT dbo.Sample VALUES (1)", false, token));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            service.ExecuteProcedureAsync("demo.Seed", null, false, token));
+            service.GuardedData.ExecuteProcedureAsync("demo.Seed", null, false, token));
     }
 }

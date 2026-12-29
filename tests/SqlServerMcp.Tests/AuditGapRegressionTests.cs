@@ -5,11 +5,9 @@ using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Features.Diagnostics;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
-using SqlServerMcp.Tools;
 
 namespace SqlServerMcp.Tests;
 
-[Collection(nameof(V4ToolTestHost))]
 public sealed class AuditGapRegressionTests
 {
     [Fact]

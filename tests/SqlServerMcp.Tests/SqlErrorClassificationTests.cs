@@ -1,7 +1,6 @@
 using System.Net.Sockets;
 using System.Security.Authentication;
 using SqlServerMcp.Infrastructure;
-using SqlServerMcp.Tools;
 
 namespace SqlServerMcp.Tests;
 

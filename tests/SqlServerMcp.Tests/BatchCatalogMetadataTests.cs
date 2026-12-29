@@ -1,3 +1,4 @@
+using SqlServerMcp.Mcp;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using ModelContextProtocol.Protocol;
@@ -5,7 +6,6 @@ using ModelContextProtocol.Server;
 using Serilog;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Management;
-using SqlServerMcp.Tools;
 
 namespace SqlServerMcp.Tests;
 
@@ -43,10 +43,8 @@ public sealed class BatchCatalogMetadataTests : IDisposable
         var runtime = new RuntimeCatalog(store, _reader);
         var services = new ServiceCollection();
         services.AddSingleton(runtime);
-        services.AddScoped<SqlRequestRoute>();
-        services.AddScoped(sp => sp.GetRequiredService<SqlRequestRoute>().Service);
         services.AddSingleton<ILogger>(_ => new LoggerConfiguration().CreateLogger());
-        V4Tools.Register(services.AddMcpServer().ConfigureToolCallFilter(), runtime.Snapshot());
+        ToolCatalog.Register(services.AddMcpServer().ConfigureToolCallFilter(), runtime.Snapshot());
         _provider = services.BuildServiceProvider();
         _tool = _provider.GetServices<McpServerTool>().Single(t => t.ProtocolTool.Name == "batch_metadata");
     }

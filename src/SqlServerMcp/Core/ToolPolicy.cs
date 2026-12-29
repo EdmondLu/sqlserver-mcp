@@ -9,11 +9,12 @@ internal enum TargetKind { Offline, Connection, Database, Pair }
 internal enum Preflight { None, Batch, DeploymentSet, Deployment, DataChange }
 internal enum MetadataInvalidation { None, Always, AppliedDeployment }
 
-// Shared by the SDK catalog, request authorization and both old and new dispatch paths.
+// Shared by the SDK catalog, request authorization, execution and cleanup.
 // Statement guards and per-item checks still run inside the authorized operation.
 internal sealed record ToolPolicy(
     string Name, TargetKind Target, SqlPermission Required, string Group = "core",
-    Preflight Check = Preflight.None, MetadataInvalidation Invalidation = MetadataInvalidation.None)
+    Preflight Check = Preflight.None, MetadataInvalidation Invalidation = MetadataInvalidation.None,
+    string? WriteOperation = null)
 {
     internal static readonly ToolPolicy List = new("list_connections", TargetKind.Offline, SqlPermission.None);
     internal static readonly ToolPolicy Reload = new("reload_connection", TargetKind.Connection, SqlPermission.None);
@@ -41,9 +42,9 @@ internal sealed record ToolPolicy(
         LowCode("inspect_lowcode_page"), LowCode("trace_lowcode_references"),
         Report("inspect_report_payload"), Report("compare_report_payloads"), Report("generate_guarded_report_patch"),
         new("deploy_tsql_script", TargetKind.Database, SqlPermission.None,
-            Check: Preflight.Deployment, Invalidation: MetadataInvalidation.AppliedDeployment),
-        new("execute_dml", TargetKind.Database, SqlPermission.None, Check: Preflight.DataChange),
-        new("execute_procedure", TargetKind.Database, SqlPermission.Execute, Invalidation: MetadataInvalidation.Always)
+            Check: Preflight.Deployment, Invalidation: MetadataInvalidation.AppliedDeployment, WriteOperation: "DDL"),
+        new("execute_dml", TargetKind.Database, SqlPermission.None, Check: Preflight.DataChange, WriteOperation: "DML"),
+        new("execute_procedure", TargetKind.Database, SqlPermission.Execute, Invalidation: MetadataInvalidation.Always, WriteOperation: "EXECUTE")
     }.ToFrozenDictionary(item => item.Name, StringComparer.Ordinal);
 
     private static ToolPolicy Read(string name, SqlPermission required, Preflight check = Preflight.None) =>

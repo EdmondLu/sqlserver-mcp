@@ -83,20 +83,14 @@ public static class McpToolCallFilter
                 var services = context.Services!;
                 var targetLogger = services.GetRequiredService<ILogger>()
                     .ForContext("connection", options.ConnectionName);
-                var migrated = tool.Metadata.Any(item => item is ToolDefinition);
-                if (migrated)
-                    ToolInvocation.Bind(context, policy!, lease, target, comparison, targetLogger);
-                else
-                    services.GetRequiredService<SqlRequestRoute>().Bind(target, targetLogger);
-
-                // Both paths must finish inside the same lease, including cancellation and post-commit errors.
+                ToolInvocation.Bind(context, policy!, lease, target, comparison, targetLogger);
                 try
                 {
                     return await next(context, cancellationToken);
                 }
                 finally
                 {
-                    if (migrated) ToolInvocation.Unbind(context);
+                    ToolInvocation.Unbind(context);
                     if (policy!.Invalidates(inputs))
                     {
                         snapshot.InvalidateMetadata(target);

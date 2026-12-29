@@ -14,7 +14,6 @@ using SqlServerMcp.Features.Batch;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
 using SqlServerMcp.Sql;
-using SqlServerMcp.Tools;
 
 namespace SqlServerMcp.Tests;
 
@@ -40,7 +39,7 @@ public sealed class ToolContractFixTests : IDisposable
     private readonly Logger _logger;
     private readonly OfflineReader _reader = new();
     private readonly SqlBackend _backend;
-    private readonly SqlServerToolService _service;
+    private readonly BoundTool _service;
 
     public ToolContractFixTests()
     {
@@ -55,7 +54,7 @@ public sealed class ToolContractFixTests : IDisposable
                 Permissions = ["SELECT", "EXECUTE", "INSERT"], AllowedProcedures = ["demo.Seed"]
             }, [])
         }, _reader);
-        _service = new(_backend.Options, _backend.Connections, _backend.Metadata, _logger);
+        _service = new(_backend, _logger);
     }
 
     public void Dispose() => _logger.Dispose();
@@ -157,7 +156,6 @@ public sealed class ToolContractFixTests : IDisposable
     public async Task DeploymentSchemaRejectsLegacyTargetsBeforeBinding()
     {
         var services = new ServiceCollection();
-        services.AddSingleton(_service);
         services.AddSingleton(_backend.Options);
         await using var provider = services.BuildServiceProvider();
         const string name = "verify_deployment_set";
@@ -241,7 +239,7 @@ public sealed class ToolContractFixTests : IDisposable
             new SqlMcpException(ErrorCodes.SqlGuardRejected, "failure Pwd=sample-private",
                 errorDetails: new { failedBatchIndex = 2, reason = "Password=sample-private" }),
             new InvalidOperationException("cleanup Pwd=sample-private"));
-        var reply = await _service.RunBound("execute_dml", _ => throw failure, write: true);
+        var reply = await _service.SimulateAsync("execute_dml", () => throw failure);
         Assert.True(reply.IsError);
         var text = Assert.IsType<TextContentBlock>(Assert.Single(reply.Content)).Text!;
         Assert.DoesNotContain("sample-private", text);
@@ -257,14 +255,33 @@ public sealed class ToolContractFixTests : IDisposable
     }
 
     [Fact]
+    public async Task CompletedWriteIsNeverReclassifiedAsAnOversizeRead()
+    {
+        _backend.Options.Limits.MaxResultMb = 1;
+        var text = new string('x', 600 * 1024);
+        var body = new { transactionCommitted = true, items = new[] { text, text } };
+        var result = await _service.SimulateAsync("deploy_tsql_script", () => Task.FromResult<object>(body));
+        Assert.False(result.IsError);
+        var value = JsonElement.Parse(Assert.IsType<TextContentBlock>(Assert.Single(result.Content)).Text!);
+        Assert.True(value.GetProperty("transactionCommitted").GetBoolean());
+        Assert.False(value.GetProperty("connectionContext").GetProperty("readOnly").GetBoolean());
+        var batch = await _service.SimulateAsync("batch_metadata", () => Task.FromResult<object>(body));
+        Assert.True(batch.IsError);
+        var failure = JsonElement.Parse(Assert.IsType<TextContentBlock>(Assert.Single(batch.Content)).Text!);
+        Assert.Equal(ErrorCodes.ResultTooLarge, failure.GetProperty("errorCode").GetString());
+        Assert.Contains("Split the batch", failure.GetProperty("hint").GetString());
+    }
+
+    [Fact]
     public async Task WriteAuditOmitsSqlParametersAndExceptionText()
     {
-        await V4Tools.ExecuteProcedure(_service, "[demo].[Seed]", JsonSerializer.SerializeToElement(new { input = "PRIVATE_VALUE" }));
-        await V4Tools.ExecuteProcedure(_service, "demo.Seed; PRIVATE_VALUE");
-        await V4Tools.ExecuteDml(_service, "INSERT INTO dbo.Sample(Body) VALUES ('PRIVATE_VALUE')");
-        await _service.RunBound("execute_dml", _ => throw new Exception("PRIVATE_VALUE"), write: true);
-        await _service.RunBound("execute_dml", _ => Task.FromResult<object>(new { value = "PRIVATE_VALUE" }), write: true);
-        await _service.DeployTsqlScriptAsync("SampleDb", null, "SELECT 'PRIVATE_VALUE'", true, default);
+        await _service.InvokeAsync("execute_procedure", ctx => WriteTools.ExecuteProcedure(ctx,
+            "[demo].[Seed]", JsonSerializer.SerializeToElement(new { input = "PRIVATE_VALUE" })));
+        await _service.InvokeAsync("execute_procedure", ctx => WriteTools.ExecuteProcedure(ctx, "demo.Seed; PRIVATE_VALUE"));
+        await _service.InvokeAsync("execute_dml", ctx => WriteTools.ExecuteDml(ctx, "INSERT INTO dbo.Sample(Body) VALUES ('PRIVATE_VALUE')"));
+        await _service.SimulateAsync("execute_dml", () => throw new Exception("PRIVATE_VALUE"));
+        await _service.SimulateAsync("execute_dml", () => Task.FromResult<object>(new { value = "PRIVATE_VALUE" }));
+        await _service.InvokeAsync("deploy_tsql_script", ctx => WriteTools.DeployTsqlScript(ctx, script: "SELECT 'PRIVATE_VALUE'"));
         var log = string.Join("\n", _events.Items.SelectMany(e => e.Properties).Select(p => p.ToString()));
         Assert.DoesNotContain("PRIVATE_VALUE", log);
         Assert.Contains("demo.Seed", log);

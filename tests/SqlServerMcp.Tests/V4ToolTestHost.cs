@@ -1,3 +1,4 @@
+using SqlServerMcp.Mcp;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
@@ -6,14 +7,8 @@ using ModelContextProtocol.Server;
 using Serilog;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Management;
-using SqlServerMcp.Tools;
 
 namespace SqlServerMcp.Tests;
-
-// Concurrent first-time SDK schema generation can expose the injected service as a required input.
-// Isolate these fixtures from other catalog builders while transitional bindings remain.
-[CollectionDefinition(nameof(V4ToolTestHost), DisableParallelization = true)]
-public sealed class V4ToolTestCollection;
 
 // Exercise the public catalog and its configured filter. Stop before opening a SQL connection.
 internal sealed class V4ToolTestHost : IDisposable
@@ -51,15 +46,13 @@ internal sealed class V4ToolTestHost : IDisposable
         var catalog = Runtime.Snapshot();
         var services = new ServiceCollection();
         services.AddSingleton(Runtime);
-        services.AddScoped<SqlRequestRoute>();
-        services.AddScoped(sp => sp.GetRequiredService<SqlRequestRoute>().Service);
         services.AddSingleton<ILogger>(_ => new LoggerConfiguration().CreateLogger());
         var builder = services.AddMcpServer(options =>
         {
             options.ScopeRequests = true;
-            options.ServerInstructions = V4Tools.Instructions(catalog);
+            options.ServerInstructions = ToolCatalog.Instructions(catalog);
         }).ConfigureToolCallFilter();
-        V4Tools.Register(builder, catalog);
+        ToolCatalog.Register(builder, catalog);
         _provider = services.BuildServiceProvider(validateScopes: true);
         Tools = _provider.GetServices<McpServerTool>().ToDictionary(tool => tool.ProtocolTool.Name);
     }

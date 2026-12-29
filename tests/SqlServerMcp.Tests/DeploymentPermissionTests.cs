@@ -1,4 +1,5 @@
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Features.Writes;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 
@@ -9,11 +10,11 @@ public sealed class DeploymentPermissionTests
     [Fact]
     public void DeploymentRequiresTheExactAuthorizedDatabaseAndWritableState()
     {
-        SqlMetadataService.VerifyDeploymentTarget("Sample", "Sample", "READ_WRITE");
+        DeploymentService.VerifyDeploymentTarget("Sample", "Sample", "READ_WRITE");
         foreach (var (database, state) in new[] { ("sample", "READ_WRITE"), ("Sample", "READ_ONLY"), ("Sample", "") })
         {
             var error = Assert.Throws<SqlMcpException>(() =>
-                SqlMetadataService.VerifyDeploymentTarget("Sample", database, state));
+                DeploymentService.VerifyDeploymentTarget("Sample", database, state));
             Assert.Equal(ErrorCodes.DeploymentNotAllowed, error.ErrorCode);
         }
     }
@@ -196,7 +197,7 @@ public sealed class DeploymentPermissionTests
         var service = new SqlBackend(options, reader).Metadata;
 
         var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
-            service.DeployTsqlScriptAsync(options.Database, null, MixedScript, dryRun, default));
+            service.Deployment.DeployTsqlScriptAsync(options.Database, null, MixedScript, dryRun, default));
 
         Assert.Equal(0, reader.Attempts);
         Assert.Equal(ErrorCodes.DeploymentGuardRejected, error.ErrorCode);
@@ -219,7 +220,7 @@ public sealed class DeploymentPermissionTests
         var reader = new RejectingReader();
         var service = new SqlBackend(options, reader).Metadata;
         var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
-            service.DeployTsqlScriptAsync(options.Database, null, CreateProcedure, dryRun, default));
+            service.Deployment.DeployTsqlScriptAsync(options.Database, null, CreateProcedure, dryRun, default));
 
         Assert.Equal(0, reader.Attempts);
         Assert.Equal(ErrorCodes.DeploymentNotAllowed, error.ErrorCode);
@@ -233,12 +234,12 @@ public sealed class DeploymentPermissionTests
         const string sql = "INSERT dbo.Sample VALUES (1); INSERT dbo.Sample SELECT TOP (1) object_id FROM sys.objects;";
         var reader = new RejectingReader();
         var limited = new SqlBackend(Target("INSERT", "SELECT"), reader).Metadata;
-        var error = await Assert.ThrowsAsync<SqlMcpException>(() => limited.ExecuteDmlAsync(sql, dryRun, default));
+        var error = await Assert.ThrowsAsync<SqlMcpException>(() => limited.GuardedData.ExecuteDmlAsync(sql, dryRun, default));
         Assert.Equal(ErrorCodes.SqlGuardRejected, error.ErrorCode);
         Assert.Equal(0, reader.Attempts);
 
         var allowed = new SqlBackend(Target("INSERT", "SELECT", "VIEW DEFINITION"), reader).Metadata;
-        await Assert.ThrowsAsync<InvalidOperationException>(() => allowed.ExecuteDmlAsync(sql, dryRun, default));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => allowed.GuardedData.ExecuteDmlAsync(sql, dryRun, default));
         Assert.Equal(1, reader.Attempts);
     }
 
@@ -262,11 +263,11 @@ public sealed class DeploymentPermissionTests
 
         foreach (var sql in writes)
         {
-            var error = await Assert.ThrowsAsync<SqlMcpException>(() => service.ExecuteDmlAsync(sql, false, default));
+            var error = await Assert.ThrowsAsync<SqlMcpException>(() => service.GuardedData.ExecuteDmlAsync(sql, false, default));
             Assert.Equal(ErrorCodes.SqlGuardRejected, error.ErrorCode);
         }
         var call = await Assert.ThrowsAsync<SqlMcpException>(() =>
-            service.ExecuteProcedureAsync("dbo.SampleProc", null, false, default));
+            service.GuardedData.ExecuteProcedureAsync("dbo.SampleProc", null, false, default));
         Assert.Equal(ErrorCodes.SqlGuardRejected, call.ErrorCode);
         Assert.Equal(0, reader.Attempts);
     }

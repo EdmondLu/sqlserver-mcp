@@ -3,6 +3,8 @@ using System.Data.Common;
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.DataAccess;
+using SqlServerMcp.Features.Writes;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 
@@ -60,8 +62,8 @@ public sealed class GuardedDataExecutionTests
         var plan = GuardedDataSql.Authorize("INSERT demo.Items(Label) VALUES (N'x;--'); -- trailing", Policy);
         var statement = Assert.Single(plan.Statements);
         using var command = new SqlCommand();
-        var count = SqlMetadataService.ConfigureCountedDml(command, statement);
-        Assert.Equal(SqlDbType.BigInt, count.SqlDbType);
+        var count = WriteCommands.ConfigureCountedDml(command, statement.Sql);
+        Assert.Equal(SqlDbType.BigInt, Assert.IsType<SqlParameter>(count).SqlDbType);
         Assert.Equal(ParameterDirection.Output, count.Direction);
         Assert.Equal(statement.Sql + "\n;SET " + count.ParameterName + " = ROWCOUNT_BIG();", command.CommandText);
     }
@@ -266,7 +268,7 @@ public sealed class GuardedDataExecutionTests
     {
         var transaction = new RecordingTransaction { FailCommit = true };
         var error = await Assert.ThrowsAsync<SqlMcpException>(() =>
-            SqlMetadataService.CommitAndInspectDeploymentAsync(transaction, "SampleDb", "sample-hash", [], () =>
+            DeploymentService.CommitAndInspectDeploymentAsync(transaction, "SampleDb", "sample-hash", [], () =>
             {
                 transaction.Events.Add("inspect");
                 return Task.FromResult<object>(42);
@@ -283,7 +285,7 @@ public sealed class GuardedDataExecutionTests
     {
         var transaction = new RecordingTransaction();
         Exception failure = cancelled ? new OperationCanceledException() : new InvalidOperationException("snapshot failed");
-        var result = await SqlMetadataService.CommitAndInspectDeploymentAsync(
+        var result = await DeploymentService.CommitAndInspectDeploymentAsync(
             transaction, "SampleDb", "sample-hash", ["sample.before.sql"], () =>
             {
                 transaction.Events.Add("inspect");
@@ -334,9 +336,9 @@ public sealed class GuardedDataExecutionTests
         }, []);
         var service = Service(policy);
         // Stop at the first dependency after the factory has independently checked the permission mask.
-        await Assert.ThrowsAsync<OfflineStop>(() => service.ExecuteDmlAsync(
+        await Assert.ThrowsAsync<OfflineStop>(() => service.GuardedData.ExecuteDmlAsync(
             "INSERT demo.Items VALUES (1)", rollback, default));
-        await Assert.ThrowsAsync<OfflineStop>(() => service.ExecuteProcedureAsync(
+        await Assert.ThrowsAsync<OfflineStop>(() => service.GuardedData.ExecuteProcedureAsync(
             "demo.Seed", null, rollback, default));
     }
 

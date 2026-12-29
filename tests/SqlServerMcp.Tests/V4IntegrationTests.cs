@@ -10,7 +10,6 @@ using SqlServerMcp.Features.Diagnostics;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Management;
 using SqlServerMcp.Mcp;
-using SqlServerMcp.Tools;
 
 namespace SqlServerMcp.Tests;
 
@@ -57,11 +56,9 @@ public sealed partial class V4IntegrationTests : IDisposable
     {
         var sc = new ServiceCollection();
         sc.AddSingleton(runtime);
-        sc.AddScoped<SqlRequestRoute>();
-        sc.AddScoped(sp => sp.GetRequiredService<SqlRequestRoute>().Service);
         sc.AddSingleton<ILogger>(_ => _logging.CreateLogger());
         var builder = sc.AddMcpServer().ConfigureToolCallFilter();
-        V4Tools.Register(builder, runtime.Snapshot());
+        ToolCatalog.Register(builder, runtime.Snapshot());
         return sc.BuildServiceProvider();
     }
 
@@ -243,7 +240,7 @@ public sealed partial class V4IntegrationTests : IDisposable
     [Fact]
     public void GuidanceMatchesEnabledToolsAndDatabaseExtensions()
     {
-        string Instructions(string config) => V4Tools.Instructions(new ConnectionRegistry(
+        string Instructions(string config) => ToolCatalog.Instructions(new ConnectionRegistry(
             SqlServerRouterTests.Parse(config), _store.FilePath, _reader));
         var configured = SqlServerRouterTests.Fixture.Replace("\"profile\":\"cross\"",
             "\"profile\":\"cross\",\"extensions\":[\"dep\"]");

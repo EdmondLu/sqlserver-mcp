@@ -238,7 +238,7 @@ public sealed class ArchitectureTests
         if (owner == "Program" || From("Mcp") || error || target == "SqlServerMcp.Infrastructure.SensitiveDataRedactor")
             return false;
         if (To("Mcp"))
-            return owner is not ("SqlServerMcp.Tools.V4Tools" or "SqlServerMcp.Infrastructure.McpToolCallFilter"
+            return owner is not ("SqlServerMcp.Infrastructure.McpToolCallFilter"
                 or "SqlServerMcp.Infrastructure.JsonResponse");
 
         // Freeze reverse references between the existing modules, including the low-code

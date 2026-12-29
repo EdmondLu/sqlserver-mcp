@@ -4,7 +4,6 @@ using Serilog;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
-using SqlServerMcp.Tools;
 
 namespace SqlServerMcp.Tests;
 
@@ -57,14 +56,14 @@ public sealed class SqlGroupingAndCollationErrorTests
         {
             Server = "offline.invalid", Database = "Sample", CredentialTarget = "unused"
         }, new OfflineReader());
-        var service = new SqlServerToolService(backend.Options, backend.Connections, backend.Metadata, logger);
+        var service = new BoundTool(backend, logger);
         var failure = new SqlMcpException(Core.SqlErrorCatalog.ClassifySqlError(number),
             "Failure Pwd=synthetic-value", "Password=synthetic-value", sqlErrorNumber: number, lineNumber: 7);
         if (rollbackFailed)
             failure = TransactionOutcome.Unknown("rollback", failure, new InvalidOperationException("Pwd=synthetic-value"));
 
-        var reply = await service.RunBound(rollbackFailed ? "execute_dml" : "run_readonly_query",
-            _ => throw failure, write: rollbackFailed);
+        var reply = await service.SimulateAsync(rollbackFailed ? "execute_dml" : "run_readonly_query",
+            () => throw failure);
         Assert.True(reply.IsError);
         Assert.Equal(0, backend.Connections.CredentialReadCount);
         var text = Assert.IsType<TextContentBlock>(Assert.Single(reply.Content)).Text!;

@@ -12,32 +12,16 @@ namespace SqlServerMcp.Tests;
 public sealed partial class V4IntegrationTests
 {
     [Fact]
-    public void EveryToolCarriesOneCanonicalPolicyAndEveryMigratedToolHasOneHandler()
+    public void EveryToolCarriesOneCanonicalPolicyAndOneHandler()
     {
-        var migrated = new List<string>();
+        Assert.Equal(35, _tools.Count);
         Assert.Equal(ToolPolicy.All.Count(), _tools.Count);
         foreach (var (name, tool) in _tools)
         {
             var policy = Assert.Single(tool.Metadata.OfType<ToolPolicy>());
             Assert.Same(ToolPolicy.For(name), policy);
-            var binding = tool.Metadata.OfType<ToolDefinition>().SingleOrDefault();
-            if (binding is null) continue;
-            Assert.Same(policy, binding.Policy);
-            migrated.Add(name);
+            Assert.Same(policy, Assert.Single(tool.Metadata.OfType<ToolDefinition>()).Policy);
         }
-        string[] expected =
-        [
-            "compare_local_to_db", "compare_modules", "list_connections", "reload_connection",
-            "replace_report_payload_fragment", "test_connection",
-            "health_check", "inspect_report_payload", "compare_report_payloads", "generate_guarded_report_patch",
-            "get_query_store_summary", "get_query_store_plan", "run_readonly_query", "run_readonly_batch",
-            "describe_query_result", "explain_query_plan", "read_lob",
-            "find_objects", "describe_table", "get_object_overview", "profile_column", "get_module_definition",
-            "search_sql_modules", "find_usage", "get_dependencies", "batch_metadata",
-            "validate_tsql", "verify_deployment_set",
-            "search_config_text", "inspect_lowcode_page", "trace_lowcode_references", "verify_config_patch_file"
-        ];
-        Assert.Equal(expected.Order(StringComparer.Ordinal), migrated.Order(StringComparer.Ordinal));
         Assert.Throws<SqlMcpException>(() => ToolPolicy.For("unregistered"));
     }
 
@@ -55,20 +39,20 @@ public sealed partial class V4IntegrationTests
     }
 
     [Fact]
-    public async Task FailedAppliedDeploymentInvalidatesBothGenerationsIncludingAliases()
+    public async Task FailedProcedureInvalidatesBothGenerationsEvenWhenRollbackRequested()
     {
-        await CheckInvalidationAsync(migrated: false, dryRun: false);
+        await CheckInvalidationAsync("execute_procedure", dryRun: true);
     }
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task MigratedBindingsUseTheSameCleanupPathOnFailure(bool dryRun)
+    public async Task DeploymentClearsOnlyAppliedTargetsAfterFailure(bool dryRun)
     {
-        await CheckInvalidationAsync(migrated: true, dryRun);
+        await CheckInvalidationAsync("deploy_tsql_script", dryRun);
     }
 
-    private async Task CheckInvalidationAsync(bool migrated, bool dryRun)
+    private async Task CheckInvalidationAsync(string operation, bool dryRun)
     {
         // Keep versions stable so even an expired snapshot reuses the original definition
         // unless the cleanup path really invalidated this target.
@@ -88,16 +72,25 @@ public sealed partial class V4IntegrationTests
             return metadata;
         }
 
-        const string operation = "deploy_tsql_script";
-        if (migrated)
+        var procedure = operation == "execute_procedure";
+        if (procedure)
         {
-            static CallToolResult Stub(bool dryRun) => throw new InvalidOperationException();
-            _tools[operation] = new ToolDefinition(ToolPolicy.For(operation), Stub).Create(_runtime.Current.Names);
+            var state = _management.GetState();
+            state.Config.Profiles["rpc"] = new PermissionProfile
+            {
+                Permissions = ["EXECUTE"], AllowedProcedures = ["dbo.Fixture"]
+            };
+            state.Config.Connections["dev"].Databases["Test"] = new DatabaseBinding { Profile = "rpc" };
+            _management.SaveConfig(state.Config, state.Revision);
+            using var updated = _runtime.Acquire();
         }
         var prior = _runtime.Current;
         var targets = new List<SqlMetadataService> { await Prime(prior, "dev"), await Prime(prior, "mirror") };
         var unaffected = await Prime(prior, "live");
-        var result = await Invoke(operation, new { connection = "dev", database = "Test", dryRun },
+        object args = procedure
+            ? new { connection = "dev", database = "Test", procedure = "dbo.Fixture", rollbackOnly = true }
+            : new { connection = "dev", database = "Test", dryRun };
+        var result = await Invoke(operation, args,
             terminal: async (_, _) =>
             {
                 var state = _management.GetState();
@@ -112,7 +105,7 @@ public sealed partial class V4IntegrationTests
         Assert.NotSame(prior, _runtime.Current);
         Assert.Equal(4, targets.Count);
         foreach (var target in targets)
-            Assert.Equal(dryRun ? "before" : "after", await Read(target, "after"));
+            Assert.Equal(!procedure && dryRun ? "before" : "after", await Read(target, "after"));
         Assert.Equal("before", await Read(unaffected, "after"));
         Assert.Equal(0, _reader.Count);
     }

@@ -2,7 +2,6 @@ using SqlServerMcp.Infrastructure;
 
 namespace SqlServerMcp.Tests;
 
-[Collection(nameof(V4ToolTestHost))]
 public sealed class ToolRegistrationTests
 {
     [Fact]

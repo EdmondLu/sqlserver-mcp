@@ -40,20 +40,11 @@ internal static class ToolSchema
         string[] targetRequired = pair ? PairRequired :
             policy.HasDatabase ? ["connection", "database"] : ["connection"];
 
-        var migrated = tool.Metadata.Any(m => m is ToolDefinition);
-        if (migrated)
-        {
-            foreach (var key in targetFields) properties.Remove(key);
-            for (var i = required.Count - 1; i >= 0; i--)
-                if (targetFields.Contains(required[i]!.GetValue<string>())) required.RemoveAt(i);
-        }
-        else
-        {
-            // When the old signature has neither target field, both were appended in required order.
+        if (policy.Check == Preflight.Deployment)
+            targetRequired = ["database", "connection"];
+        if (policy.Name is "inspect_lowcode_page" or "trace_lowcode_references" or "execute_dml" or "execute_procedure")
             targetFields = targetRequired;
-        }
-        if (policy.Name is "inspect_lowcode_page" or "trace_lowcode_references")
-            targetFields = targetRequired;
+
         foreach (var key in targetFields)
         {
             var isConnection = key is "connection" or "otherConnection";
@@ -74,7 +65,9 @@ internal static class ToolSchema
                 "describe_table" => "includeDescriptions",
                 _ => null
             };
-            if (migrated && key == "database" && after != null)
+            if (policy.Check == Preflight.Deployment && key == "database")
+                properties.Insert(0, key, field);
+            else if (key == "database" && after != null)
                 properties.Insert(properties.IndexOf(after) + 1, key, field);
             else properties[key] = field;
         }

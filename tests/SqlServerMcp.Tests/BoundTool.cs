@@ -11,6 +11,9 @@ namespace SqlServerMcp.Tests;
 // separately exercise real SDK binding, credential scope and authorization.
 internal sealed class BoundTool(SqlBackend target, ILogger logger)
 {
+    internal Task<CallToolResult> SimulateAsync(string name, Func<Task<object>> action) =>
+        InvokeAsync(name, context => ToolInvocation.Get(context, ToolPolicy.For(name)).RunAsync(action));
+
     public async Task<CallToolResult> InvokeAsync(string name,
         Func<RequestContext<CallToolRequestParams>, Task<CallToolResult>> action)
     {

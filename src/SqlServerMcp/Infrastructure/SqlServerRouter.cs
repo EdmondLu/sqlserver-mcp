@@ -1,9 +1,7 @@
-using Serilog;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.DataAccess;
 using SqlServerMcp.Sql;
-using SqlServerMcp.Tools;
 
 namespace SqlServerMcp.Infrastructure;
 
@@ -35,22 +33,5 @@ internal sealed class SqlBackend
     internal void ClearMetadataCaches()
     {
         if (HasMetadata) Metadata.ClearMetadataCaches();
-    }
-}
-
-// Scoped by the MCP SDK. Fail closed if a call ever bypasses the routing filter.
-internal sealed class SqlRequestRoute
-{
-    private SqlServerToolService? _service;
-    public SqlServerToolService Service => _service ?? throw new InvalidOperationException("Missing SQL request route.");
-
-    public void Bind(SqlBackend target, ILogger logger)
-    {
-        if (_service is not null)
-        {
-            throw new InvalidOperationException("SQL request route is already bound.");
-        }
-
-        _service = new SqlServerToolService(target.Options, target.Connections, target.Metadata, logger);
     }
 }

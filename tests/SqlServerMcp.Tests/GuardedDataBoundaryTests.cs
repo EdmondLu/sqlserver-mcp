@@ -2,6 +2,7 @@ using System.Data;
 using Microsoft.Data.SqlClient;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.DataAccess;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 
@@ -128,7 +129,7 @@ public sealed class GuardedDataBoundaryTests
         Assert.Equal(["[dbo].[Sample]]Rows]", "[dbo].[Sample]]Rows]", "[dbo].[ToClean]"],
             plan.Statements.Select(s => s.Target));
         using var command = new SqlCommand();
-        SqlMetadataService.ConfigureTargetCheck(command, plan);
+        WriteCommands.ConfigureTargetCheck(command, plan.Statements.Select(s => s.Target));
         Assert.Equal(2, command.Parameters.Count);
         Assert.Equal("[dbo].[Sample]]Rows]", command.Parameters[0].Value);
         Assert.Equal("[dbo].[ToClean]", command.Parameters[1].Value);
@@ -155,7 +156,7 @@ public sealed class GuardedDataBoundaryTests
         const string sql = "DELETE [T's] FROM dbo.Sample AS [t's] WHERE [t's].Id = 1";
         var statement = Assert.Single(Plan(sql, true).Statements);
         using var command = new SqlCommand();
-        SqlMetadataService.ConfigureCountedDml(command, statement);
+        WriteCommands.ConfigureCountedDml(command, statement.Sql);
 
         var parser = new TSql180Parser(initialQuotedIdentifiers: true);
         var script = Assert.IsType<TSqlScript>(parser.Parse(new StringReader(command.CommandText), out var errors));

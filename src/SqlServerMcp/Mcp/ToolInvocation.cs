@@ -6,6 +6,7 @@ using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.DataAccess;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Mcp;
 
@@ -53,21 +54,47 @@ internal sealed class ToolInvocation(ToolPolicy policy, RuntimeCatalog.RequestLe
 
     internal async Task<CallToolResult> RunAsync<TResult>(Func<Task<TResult>> action,
         string? schema = null, string? objectName = null, string? sql = null,
-        Func<string?>? resolvedSql = null, string? auditName = null) where TResult : notnull
+        Func<string?>? resolvedSql = null, string? auditName = null, string? procedure = null,
+        bool deploymentPreview = false) where TResult : notnull
     {
         var options = target.Options;
         var log = logger.ForContext("tool_name", auditName ?? policy.Name);
         if (policy.HasDatabase) log = log.ForContext("database", options.Database);
-        if (objectName != null) log = log.ForContext("schema", schema).ForContext("object", objectName);
-        if (options.Logging.LogSql && sql != null) log = log.ForContext("sql", SensitiveDataRedactor.Redact(sql));
+        var write = policy.WriteOperation;
+        bool? readOnlyOverride = write == null || deploymentPreview ? null : false;
+        if (write != null)
+        {
+            // Rollback-only DML and RPC are still writes. Never log caller arguments or driver text.
+            log = log.ForContext("operation", write);
+            if (procedure != null)
+            {
+                try
+                {
+                    var safe = GuardedDataProcedure.Authorize(procedure, null, options.Policy);
+                    log = log.ForContext("procedure", $"{safe.Schema}.{safe.Name}");
+                }
+                catch (SqlMcpException) { /* The guarded operation reports the validation error. */ }
+            }
+        }
+        else
+        {
+            if (objectName != null) log = log.ForContext("schema", schema).ForContext("object", objectName);
+            if (options.Logging.LogSql && sql != null) log = log.ForContext("sql", SensitiveDataRedactor.Redact(sql));
+        }
         var timer = Stopwatch.StartNew();
         try
         {
             var body = await action();
             timer.Stop();
             var result = JsonResponse.SuccessResult(policy.Name, body, options,
-                target.Connections.CachedUserName, timer.ElapsedMilliseconds, options.Database);
-            new ResponseBudget(options.Limits.MaxResultMb).EnsureFits(JsonResponse.Measure(result));
+                target.Connections.CachedUserName, timer.ElapsedMilliseconds, options.Database, readOnlyOverride);
+            // Guarded changes check their response before commit. A new post-commit size
+            // error would hide a successful write or an unconfirmed deployment inspection.
+            if (write == null)
+                new ResponseBudget(options.Limits.MaxResultMb).EnsureFits(JsonResponse.Measure(result),
+                    hint: policy.Name == "batch_metadata"
+                        ? "Split the batch into smaller requests or narrow the selected fields and line ranges."
+                        : null);
             log.ForContext("elapsed_ms", timer.ElapsedMilliseconds).Information("MCP tool completed");
             return result;
         }
@@ -75,10 +102,10 @@ internal sealed class ToolInvocation(ToolPolicy policy, RuntimeCatalog.RequestLe
         {
             timer.Stop();
             var failure = SqlCommandFailure.Map(error);
-            log.ForContext("elapsed_ms", timer.ElapsedMilliseconds)
-                .ForContext("error_code", failure.ErrorCode)
-                .ForContext("error_message", SensitiveDataRedactor.Redact(failure.Message))
-                .Warning("MCP tool failed");
+            var failed = log.ForContext("elapsed_ms", timer.ElapsedMilliseconds)
+                .ForContext("error_code", failure.ErrorCode);
+            if (write == null) failed = failed.ForContext("error_message", SensitiveDataRedactor.Redact(failure.Message));
+            failed.Warning("MCP tool failed");
             var suggestions = await SuggestionsAsync(failure, resolvedSql?.Invoke() ?? sql);
             return JsonResponse.ErrorResult(policy.Name, failure.ErrorCode, failure.Message, options,
                 target.Connections.CachedUserName, timer.ElapsedMilliseconds, failure.Detail,
@@ -86,7 +113,7 @@ internal sealed class ToolInvocation(ToolPolicy policy, RuntimeCatalog.RequestLe
                 failure.SqlErrorNumber, failure.LineNumber, suggestions.Count > 0
                     ? suggestions
                     : SqlErrorCatalog.BuildSqlErrorSuggestions(failure.ErrorCode, options.Limits.MaxCommandTimeoutSeconds),
-                failure.ErrorDetails, options.Database);
+                failure.ErrorDetails, options.Database, readOnlyOverride);
         }
     }
 

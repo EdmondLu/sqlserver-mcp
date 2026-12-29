@@ -28,8 +28,6 @@ SqlServerMcp.Infrastructure.RuntimeCatalog -> SqlServerMcp.Management.ConfigStor
 SqlServerMcp.Infrastructure.SqlBackend -> SqlServerMcp.Sql.ReadonlySqlGuard
 SqlServerMcp.Infrastructure.SqlBackend -> SqlServerMcp.Sql.SqlMetadataService
 SqlServerMcp.Infrastructure.SqlConnectionFactory -> Microsoft.Data.SqlClient.SqlConnection
-SqlServerMcp.Infrastructure.SqlRequestRoute -> SqlServerMcp.Sql.SqlMetadataService
-SqlServerMcp.Infrastructure.SqlRequestRoute -> SqlServerMcp.Tools.SqlServerToolService
 SqlServerMcp.Sql.GuardedDataProcedure -> Microsoft.Data.SqlClient.SqlCommand
 SqlServerMcp.Sql.GuardedDataProcedure -> Microsoft.Data.SqlClient.SqlParameter
 SqlServerMcp.Sql.GuardedDataProcedure -> Microsoft.Data.SqlClient.SqlParameterCollection
@@ -52,13 +50,3 @@ SqlServerMcp.Sql.SqlMetadataService.ReadonlySession -> Microsoft.Data.SqlClient.
 SqlServerMcp.Sql.SqlMetadataService.ReadonlySession -> Microsoft.Data.SqlClient.SqlTransaction
 SqlServerMcp.Sql.SqlMetadataService.SqlInput -> SqlServerMcp.Infrastructure.JsonResponse
 SqlServerMcp.Sql.TransactionOutcome -> Microsoft.Data.SqlClient.SqlException
-SqlServerMcp.Tools.SqlServerDeploymentTools -> ModelContextProtocol.Protocol.CallToolResult
-SqlServerMcp.Tools.SqlServerDeploymentTools -> ModelContextProtocol.Server.McpServerToolAttribute
-SqlServerMcp.Tools.SqlServerDeploymentTools -> ModelContextProtocol.Server.McpServerToolTypeAttribute
-SqlServerMcp.Tools.SqlServerToolService -> Microsoft.Data.SqlClient.SqlException
-SqlServerMcp.Tools.SqlServerToolService -> ModelContextProtocol.Protocol.CallToolResult
-SqlServerMcp.Tools.V4Tools -> Microsoft.Extensions.DependencyInjection.IMcpServerBuilder
-SqlServerMcp.Tools.V4Tools -> ModelContextProtocol.Protocol.CallToolResult
-SqlServerMcp.Tools.V4Tools -> ModelContextProtocol.Server.McpServerTool
-SqlServerMcp.Tools.V4Tools -> ModelContextProtocol.Server.McpServerToolAttribute
-SqlServerMcp.Tools.V4Tools -> ModelContextProtocol.Server.McpServerToolCreateOptions

@@ -1,3 +1,4 @@
+using SqlServerMcp.Mcp;
 using System.Text;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -6,7 +7,6 @@ using Serilog;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Management;
-using SqlServerMcp.Tools;
 
 Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 try
@@ -41,15 +41,13 @@ try
     builder.Services.AddSerilog(Log.Logger, dispose: true);
     builder.Services.AddSingleton<Serilog.ILogger>(Log.Logger);
     builder.Services.AddSingleton(runtime);
-    builder.Services.AddScoped<SqlRequestRoute>();
-    builder.Services.AddScoped(sp => sp.GetRequiredService<SqlRequestRoute>().Service);
-    var instructions = V4Tools.Instructions(catalog);
+    var instructions = ToolCatalog.Instructions(catalog);
     var mcp = builder.Services.AddMcpServer(options =>
     {
         options.ScopeRequests = true;
         options.ServerInstructions = instructions;
     }).WithStdioServerTransport().ConfigureToolCallFilter();
-    V4Tools.Register(mcp, catalog);
+    ToolCatalog.Register(mcp, catalog);
     await builder.Build().RunAsync();
     return 0;
 }
