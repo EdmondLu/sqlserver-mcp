@@ -1,16 +1,13 @@
-using SqlServerMcp.Features.Diagnostics;
 using System.Text.Json;
-using Microsoft.Extensions.DependencyInjection;
-using ModelContextProtocol.Protocol;
-using ModelContextProtocol.Server;
-using Serilog;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Features.Diagnostics;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 using SqlServerMcp.Tools;
 
 namespace SqlServerMcp.Tests;
 
+[Collection(nameof(V4ToolTestHost))]
 public sealed class AuditGapRegressionTests
 {
     [Fact]
@@ -141,144 +138,90 @@ public sealed class AuditGapRegressionTests
         Assert.NotNull(deserializedModule);
         Assert.Equal("dbo", deserializedModule.Schema);
 
-        var (provider, tools) = BuildServerServices();
-        using (provider)
+        using var host = new V4ToolTestHost();
+        var properties = host.Tools["verify_deployment_set"].ProtocolTool.InputSchema.GetProperty("properties");
+        foreach (var field in new[] { "modules", "tables" })
         {
-            var moduleRequired = tools["compare_modules_to_files"].ProtocolTool.InputSchema
-                .GetProperty("properties")
-                .GetProperty("modules")
-                .GetProperty("items")
-                .GetProperty("required")
-                .EnumerateArray()
-                .Select(e => e.GetString())
-                .ToArray();
-            Assert.DoesNotContain("schema", moduleRequired);
-
-            var tableRequired = tools["verify_deployment_set"].ProtocolTool.InputSchema
-                .GetProperty("properties")
-                .GetProperty("tables")
-                .GetProperty("items")
-                .GetProperty("required")
-                .EnumerateArray()
-                .Select(e => e.GetString())
-                .ToArray();
-            Assert.DoesNotContain("schema", tableRequired);
+            var item = properties.GetProperty(field).GetProperty("items");
+            var required = item.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToArray();
+            Assert.Contains("name", required);
+            Assert.Contains("filePath", required);
+            Assert.DoesNotContain("schema", required);
+            Assert.False(item.GetProperty("properties").TryGetProperty("database", out _));
         }
     }
 
     [Fact]
-    public async Task Filter_StripsOptionalNullsRecursively_ValidatesNestedItems_AndForwardsExceptionMetadata()
+    public async Task Filter_StripsOptionalNullsRecursivelyButPreservesFreeFormValues()
     {
-        var (provider, tools) = BuildServerServices();
-        using (provider)
-        {
-            var describeHandler = McpToolCallFilter.Apply((ctx, ct) => tools["describe_table"].InvokeAsync(ctx, ct));
-            var nullOptionalResult = await describeHandler(
-                CreateContext(provider, tools["describe_table"], "describe_table", """{"name":"dbo.Orders","schema":null,"includeIndexes":null,"database":null}"""),
-                CancellationToken.None);
-            Assert.True(nullOptionalResult.IsError);
-            using (var doc = ParseContent(nullOptionalResult))
+        using var host = new V4ToolTestHost();
+        var describe = await host.CallAsync("describe_table",
+            """{"name":"dbo.Orders","schema":null,"includeIndexes":null}""", error: true, terminal: (ctx, ct) =>
             {
-                Assert.Equal(ErrorCodes.CredentialNotFound, doc.RootElement.GetProperty("errorCode").GetString());
-            }
-
-            var queryHandler = McpToolCallFilter.Apply((ctx, ct) => tools["run_readonly_query"].InvokeAsync(ctx, ct));
-            var freeFormDictResult = await queryHandler(
-                CreateContext(provider, tools["run_readonly_query"], "run_readonly_query", """{"sql":"SELECT @p","parameters":{"@p":null},"maxRows":null}"""),
-                CancellationToken.None);
-            Assert.True(freeFormDictResult.IsError);
-            using (var doc = ParseContent(freeFormDictResult))
-            {
-                Assert.Equal(ErrorCodes.CredentialNotFound, doc.RootElement.GetProperty("errorCode").GetString());
-            }
-
-            var batchHandler = McpToolCallFilter.Apply((ctx, ct) => tools["batch_metadata"].InvokeAsync(ctx, ct));
-            var nestedNullResult = await batchHandler(
-                CreateContext(
-                    provider,
-                    tools["batch_metadata"],
-                    "batch_metadata",
-                    """{"requests":[{"operation":"describe_table","name":"Orders","schema":null,"columns":null}],"database":null}"""),
-                CancellationToken.None);
-            Assert.False(nestedNullResult.IsError);
-            using (var doc = ParseContent(nestedNullResult))
-            {
-                var firstItem = doc.RootElement.GetProperty("items")[0];
-                Assert.False(firstItem.GetProperty("ok").GetBoolean());
-                Assert.Equal(ErrorCodes.CredentialNotFound, firstItem.GetProperty("error").GetProperty("errorCode").GetString());
-            }
-
-            var nestedUnknownResult = await batchHandler(
-                CreateContext(
-                    provider,
-                    tools["batch_metadata"],
-                    "batch_metadata",
-                    """{"requests":[{"operation":"describe_table","name":"Orders","bogusParam":1}]}"""),
-                CancellationToken.None);
-            Assert.True(nestedUnknownResult.IsError);
-            using (var doc = ParseContent(nestedUnknownResult))
-            {
-                Assert.Equal(ErrorCodes.ConfigInvalid, doc.RootElement.GetProperty("errorCode").GetString());
-                var unknown = doc.RootElement.GetProperty("errorDetails").GetProperty("unknownParameters").EnumerateArray().Select(e => e.GetString()).ToArray();
-                Assert.Contains("requests[0].bogusParam", unknown);
-            }
-
-            var nestedMissingResult = await batchHandler(
-                CreateContext(
-                    provider,
-                    tools["batch_metadata"],
-                    "batch_metadata",
-                    """{"requests":[{}]}"""),
-                CancellationToken.None);
-            Assert.True(nestedMissingResult.IsError);
-            using (var doc = ParseContent(nestedMissingResult))
-            {
-                Assert.Equal(ErrorCodes.ConfigInvalid, doc.RootElement.GetProperty("errorCode").GetString());
-                var missing = doc.RootElement.GetProperty("errorDetails").GetProperty("missingParameters").EnumerateArray().Select(e => e.GetString()).ToArray();
-                Assert.Contains("requests[0].operation", missing);
-            }
-
-            var compareModulesHandler = McpToolCallFilter.Apply((ctx, ct) => tools["compare_modules_to_files"].InvokeAsync(ctx, ct));
-            var nestedModuleUnknown = await compareModulesHandler(
-                CreateContext(
-                    provider,
-                    tools["compare_modules_to_files"],
-                    "compare_modules_to_files",
-                    """{"modules":[{"name":"P1","filePath":"p1.sql","schema":null,"extraField":true}]}"""),
-                CancellationToken.None);
-            Assert.True(nestedModuleUnknown.IsError);
-            using (var doc = ParseContent(nestedModuleUnknown))
-            {
-                Assert.Equal(ErrorCodes.ConfigInvalid, doc.RootElement.GetProperty("errorCode").GetString());
-                var unknown = doc.RootElement.GetProperty("errorDetails").GetProperty("unknownParameters").EnumerateArray().Select(e => e.GetString()).ToArray();
-                Assert.Contains("modules[0].extraField", unknown);
-            }
-
-            var sqlExHandler = McpToolCallFilter.Apply(async (_, ct) =>
-            {
-                await Task.Delay(15, ct);
-                throw new SqlMcpException(
-                    ErrorCodes.SqlSyntaxError,
-                    "Syntax error in query.",
-                    "Incorrect syntax near 'FROM'.",
-                    "Review SQL.",
-                    sqlErrorNumber: 156,
-                    lineNumber: 7,
-                    suggestions: ["Fix SQL syntax"]);
+                Assert.False(ctx.Params!.Arguments!.ContainsKey("schema"));
+                Assert.False(ctx.Params.Arguments.ContainsKey("includeIndexes"));
+                return host.Tools["describe_table"].InvokeAsync(ctx, ct);
             });
-            var sqlExResult = await sqlExHandler(
-                CreateContext(provider, tools["describe_table"], "describe_table", """{"name":"Orders"}"""),
-                CancellationToken.None);
-            Assert.True(sqlExResult.IsError);
-            using (var doc = ParseContent(sqlExResult))
+        Assert.Equal(ErrorCodes.CredentialNotFound, describe.GetProperty("errorCode").GetString());
+
+        var query = await host.CallAsync("run_readonly_query",
+            """{"sql":"SELECT @p","parameters":{"@p":null},"maxRows":null}""", error: true, terminal: (ctx, ct) =>
             {
-                Assert.Equal(ErrorCodes.SqlSyntaxError, doc.RootElement.GetProperty("errorCode").GetString());
-                Assert.Equal(156, doc.RootElement.GetProperty("sqlErrorNumber").GetInt32());
-                Assert.Equal(7, doc.RootElement.GetProperty("lineNumber").GetInt32());
-                Assert.Equal("Fix SQL syntax", doc.RootElement.GetProperty("suggestions")[0].GetString());
-                Assert.True(doc.RootElement.GetProperty("connectionContext").GetProperty("elapsedMs").GetInt64() >= 1);
-            }
-        }
+                var args = ctx.Params!.Arguments!;
+                Assert.False(args.ContainsKey("maxRows"));
+                Assert.Equal(JsonValueKind.Null, args["parameters"].GetProperty("@p").ValueKind);
+                return host.Tools["run_readonly_query"].InvokeAsync(ctx, ct);
+            });
+        Assert.Equal(ErrorCodes.CredentialNotFound, query.GetProperty("errorCode").GetString());
+
+        var batch = await host.CallAsync("batch_metadata",
+            """{"requests":[{"operation":"describe_table","name":"Orders","schema":null,"columns":null}]}""",
+            terminal: (ctx, ct) =>
+            {
+                var request = ctx.Params!.Arguments!["requests"][0];
+                Assert.False(request.TryGetProperty("schema", out _));
+                Assert.False(request.TryGetProperty("columns", out _));
+                return host.Tools["batch_metadata"].InvokeAsync(ctx, ct);
+            });
+        var firstItem = Assert.Single(batch.GetProperty("items").EnumerateArray());
+        Assert.False(firstItem.GetProperty("ok").GetBoolean());
+        Assert.Equal(ErrorCodes.CredentialNotFound, firstItem.GetProperty("error").GetProperty("errorCode").GetString());
+    }
+
+    [Theory]
+    [InlineData("batch_metadata", """{"requests":[{"operation":"describe_table","name":"Orders","bogusParam":1}]}""", "requests[0].bogusParam")]
+    [InlineData("verify_deployment_set", """{"modules":[{"name":"P1","filePath":"p1.sql","schema":null,"extraField":true}]}""", "modules[0].extraField")]
+    public async Task Filter_ReportsUnknownNestedFields(string tool, string arguments, string field)
+    {
+        using var host = new V4ToolTestHost();
+        var error = await host.CallAsync(tool, arguments, error: true);
+        Assert.Equal(ErrorCodes.ConfigInvalid, error.GetProperty("errorCode").GetString());
+        var unknown = error.GetProperty("errorDetails").GetProperty("unknownParameters");
+        Assert.Equal(field, Assert.Single(unknown.EnumerateArray()).GetString());
+        Assert.Equal(0, host.CredentialReads);
+    }
+
+    [Fact]
+    public async Task Filter_ForwardsExceptionMetadata()
+    {
+        using var host = new V4ToolTestHost();
+        var error = await host.CallAsync("describe_table", """{"name":"Orders"}""", error: true, terminal: async (_, ct) =>
+        {
+            await Task.Delay(15, ct);
+            throw new SqlMcpException(
+                ErrorCodes.SqlSyntaxError,
+                "Syntax error in query.",
+                "Incorrect syntax near 'FROM'.",
+                "Review SQL.",
+                sqlErrorNumber: 156,
+                lineNumber: 7,
+                suggestions: ["Fix SQL syntax"]);
+        });
+        Assert.Equal(ErrorCodes.SqlSyntaxError, error.GetProperty("errorCode").GetString());
+        Assert.Equal(156, error.GetProperty("sqlErrorNumber").GetInt32());
+        Assert.Equal(7, error.GetProperty("lineNumber").GetInt32());
+        Assert.Equal("Fix SQL syntax", error.GetProperty("suggestions")[0].GetString());
+        Assert.True(error.GetProperty("connectionContext").GetProperty("elapsedMs").GetInt64() >= 1);
     }
 
     [Fact]
@@ -300,20 +243,20 @@ public sealed class AuditGapRegressionTests
 
         var structuredService = new SqlMetadataService(
             structuredOptions,
-            new SqlConnectionFactory(structuredOptions, new MissingCredentialReader()),
+            new SqlConnectionFactory(structuredOptions, new V4ToolTestHost.MissingCredentialReader()),
             new ReadonlySqlGuard(structuredOptions));
         structuredService.EnsureQueryResultBudget(heavyEscapePayload);
 
         var contentJsonService = new SqlMetadataService(
             contentJsonOptions,
-            new SqlConnectionFactory(contentJsonOptions, new MissingCredentialReader()),
+            new SqlConnectionFactory(contentJsonOptions, new V4ToolTestHost.MissingCredentialReader()),
             new ReadonlySqlGuard(contentJsonOptions));
         var contentEx = Assert.Throws<SqlMcpException>(() => contentJsonService.EnsureQueryResultBudget(heavyEscapePayload));
         Assert.Equal(ErrorCodes.ResultTooLarge, contentEx.ErrorCode);
 
         var dualService = new SqlMetadataService(
             dualOptions,
-            new SqlConnectionFactory(dualOptions, new MissingCredentialReader()),
+            new SqlConnectionFactory(dualOptions, new V4ToolTestHost.MissingCredentialReader()),
             new ReadonlySqlGuard(dualOptions));
         var dualEx = Assert.Throws<SqlMcpException>(() => dualService.EnsureQueryResultBudget(heavyEscapePayload));
         Assert.Equal(ErrorCodes.ResultTooLarge, dualEx.ErrorCode);
@@ -499,38 +442,19 @@ public sealed class AuditGapRegressionTests
             Assert.Equal(15, scan.Chunk.NextOffsetCharacters);
         }
 
-        var (provider, tools) = BuildServerServices();
-        using (provider)
-        {
-            var readLobHandler = McpToolCallFilter.Apply((ctx, ct) => tools["read_lob"].InvokeAsync(ctx, ct));
+        using var host = new V4ToolTestHost();
+        var negativeOffset = await host.CallAsync("read_lob", """{"sql":"SELECT N'abc'","offset":-1}""", error: true);
+        Assert.Equal(ErrorCodes.ConfigInvalid, negativeOffset.GetProperty("errorCode").GetString());
 
-            var negativeOffsetResult = await readLobHandler(
-                CreateContext(provider, tools["read_lob"], "read_lob", """{"sql":"SELECT N'abc'","offset":-1}"""),
-                CancellationToken.None);
-            Assert.True(negativeOffsetResult.IsError);
-            using (var doc = ParseContent(negativeOffsetResult))
-            {
-                Assert.Equal(ErrorCodes.ConfigInvalid, doc.RootElement.GetProperty("errorCode").GetString());
-            }
+        var bothOffsetAndCursor = await host.CallAsync("read_lob",
+            """{"sql":"SELECT N'abc'","offset":10,"cursor":"abc"}""", error: true);
+        Assert.Equal(ErrorCodes.ConfigInvalid, bothOffsetAndCursor.GetProperty("errorCode").GetString());
+        Assert.Equal(0, host.CredentialReads);
 
-            var bothOffsetAndCursorResult = await readLobHandler(
-                CreateContext(provider, tools["read_lob"], "read_lob", """{"sql":"SELECT N'abc'","offset":10,"cursor":"abc"}"""),
-                CancellationToken.None);
-            Assert.True(bothOffsetAndCursorResult.IsError);
-            using (var doc = ParseContent(bothOffsetAndCursorResult))
-            {
-                Assert.Equal(ErrorCodes.ConfigInvalid, doc.RootElement.GetProperty("errorCode").GetString());
-            }
-
-            var validOffsetReachesDbResult = await readLobHandler(
-                CreateContext(provider, tools["read_lob"], "read_lob", """{"sql":"SELECT N'abc'","offset":2,"chunkSize":10}"""),
-                CancellationToken.None);
-            Assert.True(validOffsetReachesDbResult.IsError);
-            using (var doc = ParseContent(validOffsetReachesDbResult))
-            {
-                Assert.Equal(ErrorCodes.CredentialNotFound, doc.RootElement.GetProperty("errorCode").GetString());
-            }
-        }
+        var validOffset = await host.CallAsync("read_lob",
+            """{"sql":"SELECT N'abc'","offset":2,"chunkSize":10}""", error: true);
+        Assert.Equal(ErrorCodes.CredentialNotFound, validOffset.GetProperty("errorCode").GetString());
+        Assert.Equal(1, host.CredentialReads);
 
         // 4. Error 207 column suggestions extract SQL table scope, strictly exclude unrelated tables, and inline compact columns on insufficient match.
         var refs = SqlMetadataService.ExtractReferencedObjectNames(
@@ -587,22 +511,17 @@ public sealed class AuditGapRegressionTests
     [InlineData("get_query_store_plan", """{"planId":"123","name":"[]"}""", ErrorCodes.ConfigInvalid)]
     public async Task QueryStore_ToolBindingHonorsScopeAndDatabasePolicy(string toolName, string arguments, string expected)
     {
-        var (provider, tools) = BuildServerServices();
-        using (provider)
-        {
-            var tool = tools[toolName];
-            var schema = tool.ProtocolTool.InputSchema;
-            var required = schema.TryGetProperty("required", out var fields)
-                ? fields.EnumerateArray().Select(field => field.GetString()).ToArray() : [];
-            Assert.DoesNotContain("name", required);
-            Assert.Equal(toolName == "get_query_store_plan", required.Contains("planId"));
+        using var host = new V4ToolTestHost();
+        var schema = host.Tools[toolName].ProtocolTool.InputSchema;
+        var required = schema.GetProperty("required").EnumerateArray().Select(field => field.GetString()).ToArray();
+        Assert.Contains("connection", required);
+        Assert.Contains("database", required);
+        Assert.DoesNotContain("name", required);
+        Assert.Equal(toolName == "get_query_store_plan", required.Contains("planId"));
 
-            // Valid requests reach only the fake credential reader. Invalid requests fail before it.
-            var handler = McpToolCallFilter.Apply((ctx, ct) => tool.InvokeAsync(ctx, ct));
-            var result = await handler(CreateContext(provider, tool, toolName, arguments), CancellationToken.None);
-            using var json = ParseContent(result);
-            Assert.Equal(expected, json.RootElement.GetProperty("errorCode").GetString());
-        }
+        var error = await host.CallAsync(toolName, arguments, error: true);
+        Assert.Equal(expected, error.GetProperty("errorCode").GetString());
+        Assert.Equal(expected == ErrorCodes.CredentialNotFound ? 1 : 0, host.CredentialReads);
     }
 
     [Theory]
@@ -955,30 +874,19 @@ public sealed class AuditGapRegressionTests
     [InlineData(0, "unknown", "不足")]
     public async Task ConnectionOpenErrorsRetainCauseAndNumberInToolResults(int number, string reason, string expected)
     {
-        var (provider, _) = BuildServerServices();
-        using (provider)
-        {
-            var probe = Mcp.DatabaseTools.TestConnection.Create(["lab"]);
-            var connFailHandler = McpToolCallFilter.Apply((_, _) =>
-                throw SqlConnectionFailure.Create([number], new Exception("synthetic-private-detail")));
-            var result = await connFailHandler(
-                CreateContext(provider, probe, "test_connection", """{"connection":"lab","database":"SampleDb"}"""),
-                CancellationToken.None);
-
-            Assert.True(result.IsError);
-            using var doc = ParseContent(result);
-            var root = doc.RootElement;
-            Assert.Equal(ErrorCodes.SqlConnectionFailed, root.GetProperty("errorCode").GetString());
-            Assert.Equal(number, root.GetProperty("sqlErrorNumber").GetInt32());
-            Assert.Equal("connection_open", root.GetProperty("errorDetails").GetProperty("stage").GetString());
-            Assert.Equal(reason, root.GetProperty("errorDetails").GetProperty("reason").GetString());
-            var hint = root.GetProperty("hint").GetString();
-            Assert.Contains("Stop retrying", hint, StringComparison.Ordinal);
-            Assert.Contains(expected, hint, StringComparison.Ordinal);
-            Assert.Contains(expected, root.GetProperty("suggestions")[0].GetString());
-            Assert.DoesNotContain("synthetic-private-detail", root.GetRawText());
-            if (reason != "network") Assert.DoesNotContain("VPN", root.GetRawText());
-        }
+        using var host = new V4ToolTestHost();
+        var root = await host.CallAsync("test_connection", "{}", error: true, terminal: (_, _) =>
+            throw SqlConnectionFailure.Create([number], new Exception("synthetic-private-detail")));
+        Assert.Equal(ErrorCodes.SqlConnectionFailed, root.GetProperty("errorCode").GetString());
+        Assert.Equal(number, root.GetProperty("sqlErrorNumber").GetInt32());
+        Assert.Equal("connection_open", root.GetProperty("errorDetails").GetProperty("stage").GetString());
+        Assert.Equal(reason, root.GetProperty("errorDetails").GetProperty("reason").GetString());
+        var hint = root.GetProperty("hint").GetString();
+        Assert.Contains("Stop retrying", hint, StringComparison.Ordinal);
+        Assert.Contains(expected, hint, StringComparison.Ordinal);
+        Assert.Contains(expected, root.GetProperty("suggestions")[0].GetString());
+        Assert.DoesNotContain("synthetic-private-detail", root.GetRawText());
+        if (reason != "network") Assert.DoesNotContain("VPN", root.GetRawText());
     }
 
     [Fact]
@@ -1001,105 +909,82 @@ public sealed class AuditGapRegressionTests
         Assert.Equal(ErrorCodes.ConfigInvalid, badSchemaEx.ErrorCode);
 
         // find_usage in regex/exact_text/contains mode must not parse pattern dots/brackets as object qualifiers.
-        var (provider, tools) = BuildServerServices();
-        using (provider)
-        {
-            var findUsageHandler = McpToolCallFilter.Apply((ctx, ct) => tools["find_usage"].InvokeAsync(ctx, ct));
-            var regexResult = await findUsageHandler(
-                CreateContext(provider, tools["find_usage"], "find_usage", """{"name":"EXEC\\s+dbo\\.[a-z0-9_]+","matchMode":"regex"}"""),
-                CancellationToken.None);
-            Assert.True(regexResult.IsError);
-            using var doc = ParseContent(regexResult);
-            Assert.Equal(ErrorCodes.CredentialNotFound, doc.RootElement.GetProperty("errorCode").GetString());
-        }
+        using var host = new V4ToolTestHost();
+        var error = await host.CallAsync("find_usage",
+            """{"name":"EXEC\\s+dbo\\.[a-z0-9_]+","matchMode":"regex"}""", error: true);
+        Assert.Equal(ErrorCodes.CredentialNotFound, error.GetProperty("errorCode").GetString());
+        Assert.True(host.CredentialReads > 0); // Dependencies, columns and modules are searched in parallel.
+    }
+
+    [Theory]
+    [InlineData("describe_table", """{"name":"dbo.Orders","database":null}""", "database")]
+    [InlineData("batch_metadata", """{"requests":[{"operation":"describe_table","name":"Orders"}],"database":null}""", "database")]
+    [InlineData("batch_metadata", """{"requests":[{}]}""", "requests[0].operation")]
+    [InlineData("batch_metadata", """{"requests":[null]}""", "requests[0]")]
+    [InlineData("verify_deployment_set", """{"modules":[null]}""", "modules[0]")]
+    [InlineData("verify_deployment_set", """{"modules":[{"name":null,"filePath":null}]}""", "modules[0].name", "modules[0].filePath")]
+    [InlineData("replace_report_payload_fragment",
+        """{"originalReportStringBase64":"YQ==","originalFragmentBase64":"Yg==","replacementFragmentBase64":"Yw==","patchTarget":{"schema":null,"table":"T","keyColumn":"Id","keyValue":"1","keySqlType":"int","reportColumn":"R","reportColumnSqlType":"nvarchar"}}""",
+        "patchTarget.schema")]
+    public async Task Filter_RejectsNullArrayElementsAndMissingRequiredFields(
+        string tool, string arguments, params string[] fields)
+    {
+        using var host = new V4ToolTestHost();
+        var error = await host.CallAsync(tool, arguments, error: true, databaseTarget: tool != "replace_report_payload_fragment");
+        Assert.Equal(ErrorCodes.ConfigInvalid, error.GetProperty("errorCode").GetString());
+        var details = error.GetProperty("errorDetails");
+        Assert.Empty(details.GetProperty("unknownParameters").EnumerateArray());
+        var missing = details.GetProperty("missingParameters").EnumerateArray().Select(e => e.GetString());
+        Assert.Equal(fields.Order(), missing.Order());
+        Assert.Equal(0, host.CredentialReads);
     }
 
     [Fact]
-    public async Task Filter_RejectsNullArrayElements_NullRequiredRecordFields_AndCompareModulesIsolatesItemErrors()
+    public async Task VerifyDeploymentSet_PreflightsSchemaConflictsAndIsolatesLocalFileErrors()
     {
-        var (provider, tools) = BuildServerServices();
-        using (provider)
-        {
-            var batchHandler = McpToolCallFilter.Apply((ctx, ct) => tools["batch_metadata"].InvokeAsync(ctx, ct));
-            var nullBatchElem = await batchHandler(
-                CreateContext(provider, tools["batch_metadata"], "batch_metadata", """{"requests":[null]}"""),
-                CancellationToken.None);
-            Assert.True(nullBatchElem.IsError);
-            using (var doc = ParseContent(nullBatchElem))
-            {
-                Assert.Equal(ErrorCodes.ConfigInvalid, doc.RootElement.GetProperty("errorCode").GetString());
-                var missing = doc.RootElement.GetProperty("errorDetails").GetProperty("missingParameters").EnumerateArray().Select(e => e.GetString()).ToArray();
-                Assert.Contains("requests[0]", missing);
-            }
+        using var host = new V4ToolTestHost();
+        var missingFile = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.sql");
+        var missing = new { name = "sales.P_Missing", filePath = missingFile };
+        var conflict = new { name = "sales.P_Conflict", schema = "hr", filePath = missingFile };
+        var error = await host.CallAsync("verify_deployment_set",
+            JsonSerializer.Serialize(new { modules = new object[] { missing, conflict } }), error: true);
+        Assert.Equal(ErrorCodes.ConfigInvalid, error.GetProperty("errorCode").GetString());
+        Assert.Contains("modules[1]: Conflicting schema", error.GetProperty("message").GetString());
+        Assert.False(error.TryGetProperty("items", out _));
 
-            var compareHandler = McpToolCallFilter.Apply((ctx, ct) => tools["compare_modules_to_files"].InvokeAsync(ctx, ct));
-            var nullModElem = await compareHandler(
-                CreateContext(provider, tools["compare_modules_to_files"], "compare_modules_to_files", """{"modules":[null]}"""),
-                CancellationToken.None);
-            Assert.True(nullModElem.IsError);
-            using (var doc = ParseContent(nullModElem))
-            {
-                Assert.Equal(ErrorCodes.ConfigInvalid, doc.RootElement.GetProperty("errorCode").GetString());
-                var missing = doc.RootElement.GetProperty("errorDetails").GetProperty("missingParameters").EnumerateArray().Select(e => e.GetString()).ToArray();
-                Assert.Contains("modules[0]", missing);
-            }
+        var invalid = new { name = "sales.P_Invalid", filePath = "relative.sql" };
+        var result = await host.CallAsync("verify_deployment_set",
+            JsonSerializer.Serialize(new { modules = new[] { missing, invalid } }));
+        var items = result.GetProperty("items");
+        Assert.All(items.EnumerateArray(), item => Assert.Equal("module", item.GetProperty("kind").GetString()));
+        AssertModuleErrors(items);
+        Assert.Equal(0, host.CredentialReads);
+    }
 
-            var nullModReqProps = await compareHandler(
-                CreateContext(provider, tools["compare_modules_to_files"], "compare_modules_to_files", """{"modules":[{"name":null,"filePath":null}]}"""),
-                CancellationToken.None);
-            Assert.True(nullModReqProps.IsError);
-            using (var doc = ParseContent(nullModReqProps))
-            {
-                Assert.Equal(ErrorCodes.ConfigInvalid, doc.RootElement.GetProperty("errorCode").GetString());
-                var missing = doc.RootElement.GetProperty("errorDetails").GetProperty("missingParameters").EnumerateArray().Select(e => e.GetString()).ToArray();
-                Assert.Contains("modules[0].name", missing);
-                Assert.Contains("modules[0].filePath", missing);
-            }
+    [Fact]
+    public async Task ModuleComparison_IsolatesSchemaConflictsAndNormalizesMissingFileNames()
+    {
+        using var host = new V4ToolTestHost();
+        var missingFile = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.sql");
+        // VerifyDeploymentSet preflights all targets. Its comparison service still isolates item errors.
+        var metadata = host.Runtime.Current.Lookup("lab", "MainDb").Metadata;
+        var result = await metadata.CompareModulesToFilesAsync(
+            [new("sales.P_Missing", missingFile), new("sales.P_Conflict", missingFile, "hr")],
+            diffMode: null, onlyMismatches: false, includeDiff: null, maxTotalTokens: null, fields: null, cancellationToken: default);
+        var response = JsonSerializer.SerializeToElement(result, JsonResponse.Options);
+        AssertModuleErrors(response.GetProperty("items"));
+        Assert.Equal(0, host.CredentialReads);
+    }
 
-            var replace = Mcp.DatabaseTools.ReplaceReport.Create([]);
-            var replaceHandler = McpToolCallFilter.Apply((ctx, ct) => replace.InvokeAsync(ctx, ct));
-            var nullPatchTargetProp = await replaceHandler(
-                CreateContext(
-                    provider,
-                    replace,
-                    "replace_report_payload_fragment",
-                    """{"originalReportStringBase64":"YQ==","originalFragmentBase64":"Yg==","replacementFragmentBase64":"Yw==","patchTarget":{"schema":null,"table":"T","keyColumn":"Id","keyValue":"1","keySqlType":"int","reportColumn":"R","reportColumnSqlType":"nvarchar"}}"""),
-                CancellationToken.None);
-            Assert.True(nullPatchTargetProp.IsError);
-            using (var doc = ParseContent(nullPatchTargetProp))
-            {
-                Assert.Equal(ErrorCodes.ConfigInvalid, doc.RootElement.GetProperty("errorCode").GetString());
-                var missing = doc.RootElement.GetProperty("errorDetails").GetProperty("missingParameters").EnumerateArray().Select(e => e.GetString()).ToArray();
-                Assert.Contains("patchTarget.schema", missing);
-            }
-
-            // Per-item schema conflict isolation and normalized missing-file fields in CompareModulesToFiles
-            var missingFile = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.sql");
-            var isolatedResult = await compareHandler(
-                CreateContext(
-                    provider,
-                    tools["compare_modules_to_files"],
-                    "compare_modules_to_files",
-                    JsonSerializer.Serialize(new { modules = new object[] {
-                        new { name = "sales.P_Missing", filePath = missingFile },
-                        new { name = "sales.P_Conflict", schema = "hr", filePath = missingFile }
-                    } })),
-                CancellationToken.None);
-            Assert.NotEqual(true, isolatedResult.IsError);
-            using (var doc = ParseContent(isolatedResult))
-            {
-                var items = doc.RootElement.GetProperty("items");
-                Assert.Equal(2, items.GetArrayLength());
-
-                Assert.Equal("sales", items[0].GetProperty("schema").GetString());
-                Assert.Equal("P_Missing", items[0].GetProperty("name").GetString());
-                Assert.Equal("local_missing", items[0].GetProperty("status").GetString());
-                Assert.Equal(ErrorCodes.LocalMissing, items[0].GetProperty("errorCode").GetString());
-
-                Assert.Equal("local_invalid", items[1].GetProperty("status").GetString());
-                Assert.Equal(ErrorCodes.ConfigInvalid, items[1].GetProperty("errorCode").GetString());
-            }
-        }
+    private static void AssertModuleErrors(JsonElement items)
+    {
+        Assert.Equal(2, items.GetArrayLength());
+        Assert.Equal("sales", items[0].GetProperty("schema").GetString());
+        Assert.Equal("P_Missing", items[0].GetProperty("name").GetString());
+        Assert.Equal("local_missing", items[0].GetProperty("status").GetString());
+        Assert.Equal(ErrorCodes.LocalMissing, items[0].GetProperty("errorCode").GetString());
+        Assert.Equal("local_invalid", items[1].GetProperty("status").GetString());
+        Assert.Equal(ErrorCodes.ConfigInvalid, items[1].GetProperty("errorCode").GetString());
     }
 
     private static SqlServerMcpOptions CreateOptions(
@@ -1111,7 +996,7 @@ public sealed class AuditGapRegressionTests
     {
         return new SqlServerMcpOptions
         {
-            Server = "localhost,1433",
+            Server = "lab.invalid",
             Database = database,
             AllowedDatabases = allowedDatabases ?? [database],
             CredentialTarget = "missing-cred",
@@ -1128,66 +1013,5 @@ public sealed class AuditGapRegressionTests
                 Format = responseFormat
             }
         };
-    }
-
-    private static (ServiceProvider Provider, Dictionary<string, McpServerTool> Tools) BuildServerServices()
-    {
-        var options = CreateOptions();
-        var services = new ServiceCollection();
-        services.AddSingleton(options);
-        services.AddSingleton<IWindowsCredentialReader, MissingCredentialReader>();
-        services.AddSingleton<SqlConnectionFactory>();
-        services.AddSingleton<ReadonlySqlGuard>();
-        services.AddSingleton<DdlDeploymentSqlGuard>();
-        services.AddSingleton<SqlMetadataService>();
-        services.AddSingleton<SqlServerToolService>();
-        services.AddSingleton<ILogger>(new LoggerConfiguration().CreateLogger());
-
-        var mcpBuilder = services.AddMcpServer().ConfigureToolCallFilter();
-        ToolRegistrationTests.RegisterTestMethods(mcpBuilder, options);
-
-        var provider = services.BuildServiceProvider();
-        var tools = provider.GetServices<McpServerTool>().ToDictionary(t => t.ProtocolTool.Name);
-        return (provider, tools);
-    }
-
-    private static RequestContext<CallToolRequestParams> CreateContext(
-        IServiceProvider services,
-        McpServerTool matchedTool,
-        string toolName,
-        string argumentsJson)
-    {
-        var transport = new StreamServerTransport(Stream.Null, Stream.Null);
-        var server = McpServer.Create(transport, new McpServerOptions(), loggerFactory: null, serviceProvider: services);
-        using var doc = JsonDocument.Parse(argumentsJson);
-        var args = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
-        foreach (var prop in doc.RootElement.EnumerateObject())
-        {
-            args[prop.Name] = prop.Value.Clone();
-        }
-
-        var requestParams = new CallToolRequestParams
-        {
-            Name = toolName,
-            Arguments = args
-        };
-        var rpc = new JsonRpcRequest { Method = RequestMethods.ToolsCall };
-        return new RequestContext<CallToolRequestParams>(server, rpc, requestParams)
-        {
-            Services = services,
-            MatchedPrimitive = matchedTool
-        };
-    }
-
-    private static JsonDocument ParseContent(CallToolResult result)
-    {
-        var text = Assert.IsType<TextContentBlock>(Assert.Single(result.Content));
-        return JsonDocument.Parse(text.Text);
-    }
-
-    private sealed class MissingCredentialReader : IWindowsCredentialReader
-    {
-        public WindowsCredential ReadGenericCredential(string target)
-            => throw new SqlMcpException(ErrorCodes.CredentialNotFound, $"Credential target '{target}' was not found.");
     }
 }

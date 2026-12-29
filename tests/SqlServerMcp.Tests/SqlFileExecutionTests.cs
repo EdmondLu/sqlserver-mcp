@@ -5,9 +5,10 @@ using Microsoft.Data.SqlClient;
 using ModelContextProtocol.Protocol;
 using Serilog;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Features;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
-using SqlServerMcp.Tools;
+using SqlServerMcp.Mcp;
 
 namespace SqlServerMcp.Tests;
 
@@ -16,7 +17,7 @@ public sealed class SqlFileExecutionTests : IDisposable
     private readonly string _path = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.sql");
     private readonly Serilog.Core.Logger _logger = new LoggerConfiguration().CreateLogger();
     private readonly SqlMetadataService _metadata;
-    private readonly SqlServerToolService _service;
+    private readonly BoundTool _service;
 
     public SqlFileExecutionTests()
     {
@@ -27,9 +28,9 @@ public sealed class SqlFileExecutionTests : IDisposable
             CredentialTarget = "unused",
             Limits = new LimitOptions { CommandTimeoutSeconds = 15, MaxCommandTimeoutSeconds = 42 }
         };
-        var factory = new SqlConnectionFactory(options, new OfflineReader());
-        _metadata = new SqlMetadataService(options, factory, new ReadonlySqlGuard(options));
-        _service = new SqlServerToolService(options, factory, _metadata, _logger);
+        var backend = new SqlBackend(options, new OfflineReader());
+        _metadata = backend.Metadata;
+        _service = new BoundTool(backend, _logger);
     }
 
     public void Dispose()
@@ -70,11 +71,11 @@ public sealed class SqlFileExecutionTests : IDisposable
     private IEnumerable<Task<CallToolResult>> Calls(string? sql, string? path,
         Dictionary<string, object?>? templateValues = null, Dictionary<string, object?>? sessionContext = null)
     {
-        yield return SqlServerMcpTools.RunReadonlyQuery(_service, sql, sqlFile: path, templateValues: templateValues, sessionContext: sessionContext);
-        yield return SqlServerMcpTools.RunReadonlyBatch(_service, sql, sqlFile: path, templateValues: templateValues, sessionContext: sessionContext);
-        yield return SqlServerMcpTools.DescribeQueryResult(_service, sql, sqlFile: path, templateValues: templateValues, sessionContext: sessionContext);
-        yield return SqlServerMcpTools.ExplainQueryPlan(_service, sql, sqlFile: path, templateValues: templateValues, sessionContext: sessionContext);
-        yield return SqlServerMcpTools.ExplainQueryPlanSummary(_service, sql, sqlFile: path, templateValues: templateValues, sessionContext: sessionContext);
+        yield return _service.InvokeAsync("run_readonly_query", ctx => QueryTools.RunReadonlyQuery(ctx, sql, sqlFile: path, templateValues: templateValues, sessionContext: sessionContext));
+        yield return _service.InvokeAsync("run_readonly_batch", ctx => QueryTools.RunReadonlyBatch(ctx, sql, sqlFile: path, templateValues: templateValues, sessionContext: sessionContext));
+        yield return _service.InvokeAsync("describe_query_result", ctx => QueryTools.DescribeQueryResult(ctx, sql, sqlFile: path, templateValues: templateValues, sessionContext: sessionContext));
+        yield return _service.InvokeAsync("explain_query_plan", ctx => QueryTools.ExplainQueryPlan(ctx, sql, includeXml: true, sqlFile: path, templateValues: templateValues, sessionContext: sessionContext));
+        yield return _service.InvokeAsync("explain_query_plan", ctx => QueryTools.ExplainQueryPlan(ctx, sql, sqlFile: path, templateValues: templateValues, sessionContext: sessionContext));
     }
 
     [Theory]
@@ -151,14 +152,14 @@ public sealed class SqlFileExecutionTests : IDisposable
         }));
         const string sql = "SELECT :Page;";
         var values = new Dictionary<string, object?> { [":Page"] = 1 };
-        await Assert.ThrowsAsync<OfflineException>(() => _metadata.RunReadonlyQueryAsync(sql, cursor: cursor, templateValues: values));
+        await Assert.ThrowsAsync<OfflineException>(() => _metadata.Queries.RunReadonlyQueryAsync(sql, cursor: cursor, templateValues: values));
         var context = new Dictionary<string, object?> { ["curr.company.pt_id"] = 1 };
         var ex = await Assert.ThrowsAsync<SqlMcpException>(() =>
-            _metadata.RunReadonlyQueryAsync(sql, cursor: cursor, templateValues: values, sessionContext: context));
+            _metadata.Queries.RunReadonlyQueryAsync(sql, cursor: cursor, templateValues: values, sessionContext: context));
         Assert.Contains("stale", ex.Message);
         values[":Page"] = 2;
         ex = await Assert.ThrowsAsync<SqlMcpException>(() =>
-            _metadata.RunReadonlyQueryAsync(sql, cursor: cursor, templateValues: values));
+            _metadata.Queries.RunReadonlyQueryAsync(sql, cursor: cursor, templateValues: values));
         Assert.Contains("stale", ex.Message);
     }
 
@@ -166,14 +167,15 @@ public sealed class SqlFileExecutionTests : IDisposable
     public async Task FileInput_AppliesTemplatesAndValidatesParameters()
     {
         await File.WriteAllTextAsync(_path, "SELECT 1 WHERE {0};");
-        var result = await SqlServerMcpTools.DescribeQueryResult(_service, sqlFile: _path,
-            templateValues: new() { ["0"] = "1=1; DELETE FROM dbo.Items" });
+        var result = await _service.InvokeAsync("describe_query_result", ctx =>
+            QueryTools.DescribeQueryResult(ctx, sqlFile: _path,
+                templateValues: new() { ["0"] = "1=1; DELETE FROM dbo.Items" }));
         ReadError(result, ErrorCodes.SqlGuardRejected);
 
         await File.WriteAllTextAsync(_path, "SELECT @id;");
         var invalid = new Dictionary<string, object?> { ["bad name"] = 1 };
-        ReadError(await SqlServerMcpTools.RunReadonlyQuery(_service, sqlFile: _path, parameters: invalid), ErrorCodes.ConfigInvalid);
-        ReadError(await SqlServerMcpTools.RunReadonlyBatch(_service, sqlFile: _path, parameters: invalid), ErrorCodes.ConfigInvalid);
+        ReadError(await _service.InvokeAsync("run_readonly_query", ctx => QueryTools.RunReadonlyQuery(ctx, sqlFile: _path, parameters: invalid)), ErrorCodes.ConfigInvalid);
+        ReadError(await _service.InvokeAsync("run_readonly_batch", ctx => QueryTools.RunReadonlyBatch(ctx, sqlFile: _path, parameters: invalid)), ErrorCodes.ConfigInvalid);
     }
 
     [Fact]
@@ -184,7 +186,7 @@ public sealed class SqlFileExecutionTests : IDisposable
             stream.SetLength(SqlFileTextDecoder.MaxSqlFileBytes + 1);
         }
 
-        var error = await Assert.ThrowsAsync<SqlMcpException>(() => _metadata.RunReadonlyQueryAsync(sqlFile: _path));
+        var error = await Assert.ThrowsAsync<SqlMcpException>(() => _metadata.Queries.RunReadonlyQueryAsync(sqlFile: _path));
         Assert.Equal(ErrorCodes.ConfigInvalid, error.ErrorCode);
         Assert.Contains("too large", error.Message);
     }
@@ -243,9 +245,9 @@ public sealed class SqlFileExecutionTests : IDisposable
         }));
         await File.WriteAllTextAsync(_path, sql, Encoding.Unicode);
         // A matching cursor passes validation and reaches the offline stub.
-        await Assert.ThrowsAsync<OfflineException>(() => _metadata.RunReadonlyQueryAsync(sqlFile: _path, cursor: cursor));
+        await Assert.ThrowsAsync<OfflineException>(() => _metadata.Queries.RunReadonlyQueryAsync(sqlFile: _path, cursor: cursor));
         await File.WriteAllTextAsync(_path, "SELECT 2;");
-        var error = await Assert.ThrowsAsync<SqlMcpException>(() => _metadata.RunReadonlyQueryAsync(sqlFile: _path, cursor: cursor));
+        var error = await Assert.ThrowsAsync<SqlMcpException>(() => _metadata.Queries.RunReadonlyQueryAsync(sqlFile: _path, cursor: cursor));
         Assert.Equal(ErrorCodes.ConfigInvalid, error.ErrorCode);
         Assert.Contains("stale", error.Message);
     }
@@ -267,10 +269,10 @@ public sealed class SqlFileExecutionTests : IDisposable
     {
         var results = new[]
         {
-            await SqlServerMcpTools.RunReadonlyQuery(_service, "SELECT 1", timeoutSeconds: seconds),
-            await SqlServerMcpTools.RunReadonlyBatch(_service, "SELECT 1", timeoutSeconds: seconds),
-            await SqlServerMcpTools.ExplainQueryPlan(_service, "SELECT 1", timeoutSeconds: seconds),
-            await SqlServerMcpTools.ExplainQueryPlanSummary(_service, "SELECT 1", timeoutSeconds: seconds)
+            await _service.InvokeAsync("run_readonly_query", ctx => QueryTools.RunReadonlyQuery(ctx, "SELECT 1", timeoutSeconds: seconds)),
+            await _service.InvokeAsync("run_readonly_batch", ctx => QueryTools.RunReadonlyBatch(ctx, "SELECT 1", timeoutSeconds: seconds)),
+            await _service.InvokeAsync("explain_query_plan", ctx => QueryTools.ExplainQueryPlan(ctx, "SELECT 1", includeXml: true, timeoutSeconds: seconds)),
+            await _service.InvokeAsync("explain_query_plan", ctx => QueryTools.ExplainQueryPlan(ctx, "SELECT 1", timeoutSeconds: seconds))
         };
         foreach (var result in results)
         {
@@ -296,7 +298,7 @@ public sealed class SqlFileExecutionTests : IDisposable
     public async Task Timeout_ReturnsActionableGuidance()
     {
         await File.WriteAllTextAsync(_path, "SELECT 1");
-        var result = await _service.RunReadonlyQueryAsync(sqlFile: _path, cancellationToken: new CancellationToken(true));
+        var result = await _service.InvokeAsync("run_readonly_query", ctx => QueryTools.RunReadonlyQuery(ctx, sqlFile: _path, cancellationToken: new CancellationToken(true)));
         var error = ReadError(result, ErrorCodes.SqlTimeout);
         Assert.Contains("timeoutSeconds", error.GetProperty("hint").GetString());
         Assert.Contains("42", error.GetProperty("suggestions").GetRawText());
@@ -318,8 +320,8 @@ public sealed class SqlFileExecutionTests : IDisposable
     [InlineData("arrays")]
     public async Task RowFormat_RejectsUnknownFormats(string format)
     {
-        var query = await _service.RunReadonlyQueryAsync("SELECT 1", rowFormat: format);
-        var batch = await _service.RunReadonlyBatchAsync("SELECT 1", rowFormat: format);
+        var query = await _service.InvokeAsync("run_readonly_query", ctx => QueryTools.RunReadonlyQuery(ctx, "SELECT 1", rowFormat: format));
+        var batch = await _service.InvokeAsync("run_readonly_batch", ctx => QueryTools.RunReadonlyBatch(ctx, "SELECT 1", rowFormat: format));
         foreach (var result in new[] { query, batch })
         {
             var error = ReadError(result, ErrorCodes.ConfigInvalid);

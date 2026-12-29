@@ -31,7 +31,9 @@ public sealed partial class V4IntegrationTests
         [
             "compare_local_to_db", "compare_modules", "list_connections", "reload_connection",
             "replace_report_payload_fragment", "test_connection",
-            "health_check", "inspect_report_payload", "compare_report_payloads", "generate_guarded_report_patch"
+            "health_check", "inspect_report_payload", "compare_report_payloads", "generate_guarded_report_patch",
+            "get_query_store_summary", "get_query_store_plan", "run_readonly_query", "run_readonly_batch",
+            "describe_query_result", "explain_query_plan", "read_lob"
         ];
         Assert.Equal(expected.Order(StringComparer.Ordinal), migrated.Order(StringComparer.Ordinal));
         Assert.Throws<SqlMcpException>(() => ToolPolicy.For("unregistered"));

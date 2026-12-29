@@ -40,9 +40,8 @@ internal static class ToolSchema
         string[] targetRequired = pair ? PairRequired :
             policy.HasDatabase ? ["connection", "database"] : ["connection"];
 
-        // Existing legacy bindings include a database field at its historical position
-        // (notably deploy_tsql_script). Preserve it when replacing that field in place.
-        if (tool.Metadata.Any(m => m is ToolDefinition))
+        var migrated = tool.Metadata.Any(m => m is ToolDefinition);
+        if (migrated)
         {
             foreach (var key in targetFields) properties.Remove(key);
             for (var i = required.Count - 1; i >= 0; i--)
@@ -62,7 +61,20 @@ internal static class ToolSchema
                 ["description"] = isConnection ? "ID from list_connections." : "Physical database name."
             };
             if (isConnection && connections.Length > 0) field["enum"] = JsonSerializer.SerializeToNode(connections);
-            properties[key] = field;
+            // Some clients display arguments in insertion order. Keep the original
+            // database slot independently of C# argument binding.
+            var after = policy.Name switch
+            {
+                "run_readonly_query" => "cursor",
+                "run_readonly_batch" => "maxRows",
+                "describe_query_result" => "templateValues",
+                "get_query_store_summary" => "sortBy",
+                "describe_table" => "includeDescriptions",
+                _ => null
+            };
+            if (migrated && key == "database" && after != null)
+                properties.Insert(properties.IndexOf(after) + 1, key, field);
+            else properties[key] = field;
         }
         foreach (var key in targetRequired)
             if (!required.Any(x => x?.GetValue<string>() == key)) required.Add(key);

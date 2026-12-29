@@ -2,6 +2,8 @@ using ModelContextProtocol.Protocol;
 using System.Data;
 using System.Text.Json;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Features;
+using SqlServerMcp.Features.QueryStore;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 
@@ -14,7 +16,7 @@ public sealed class QueryStoreTests
     [Fact]
     public void Request_DefaultsToBoundedUtcWindow()
     {
-        var request = SqlMetadataService.BuildQueryStoreRequest("dbo", "SampleProcedure", null, null, null, null, Now);
+        var request = QueryStoreService.BuildQueryStoreRequest("dbo", "SampleProcedure", null, null, null, null, Now);
         Assert.Equal(Now.ToUniversalTime(), request.Until);
         Assert.Equal(TimeSpan.FromHours(24), request.Until - request.Since);
         Assert.Equal(TimeSpan.Zero, request.Since.Offset);
@@ -31,7 +33,7 @@ public sealed class QueryStoreTests
     [Fact]
     public void Request_RejectsDefaultWindowUnderflow()
     {
-        var error = Assert.Throws<SqlMcpException>(() => SqlMetadataService.BuildQueryStoreRequest(
+        var error = Assert.Throws<SqlMcpException>(() => QueryStoreService.BuildQueryStoreRequest(
             "dbo", "SampleProcedure", null, "0001-01-01T00:00:00Z", null, null, Now));
         Assert.Equal(ErrorCodes.ConfigInvalid, error.ErrorCode);
     }
@@ -39,7 +41,7 @@ public sealed class QueryStoreTests
     [Fact]
     public void Request_ComputesEarlyDateWindowInUtcBeforeSubtracting()
     {
-        var request = SqlMetadataService.BuildQueryStoreRequest(
+        var request = QueryStoreService.BuildQueryStoreRequest(
             "dbo", "SampleProcedure", null, "0001-01-01T12:00:00-14:00", null, null, Now);
         Assert.Equal(TimeSpan.FromHours(24), request.Until - request.Since);
         Assert.Equal(TimeSpan.Zero, request.Until.Offset);
@@ -92,7 +94,7 @@ public sealed class QueryStoreTests
     [InlineData("2026-10-10T00:00:00+25:00")]
     public void Request_RejectsAmbiguousOrInvalidTime(string since)
     {
-        Assert.Throws<SqlMcpException>(() => SqlMetadataService.BuildQueryStoreRequest(
+        Assert.Throws<SqlMcpException>(() => QueryStoreService.BuildQueryStoreRequest(
             "dbo", "SampleProcedure", since, null, null, null, Now));
     }
 
@@ -102,7 +104,7 @@ public sealed class QueryStoreTests
     [InlineData("2026-08-01T00:00:00Z", "2026-10-11T02:00:00Z")]
     public void Request_RejectsReversedEmptyOrWideWindow(string since, string until)
     {
-        Assert.Throws<SqlMcpException>(() => SqlMetadataService.BuildQueryStoreRequest(
+        Assert.Throws<SqlMcpException>(() => QueryStoreService.BuildQueryStoreRequest(
             "dbo", "SampleProcedure", since, until, null, null, Now));
     }
 
@@ -119,8 +121,8 @@ public sealed class QueryStoreTests
     public void GeneratedQueries_ObeyStrictReadonlyPolicy(string sort)
     {
         var guard = new ReadonlySqlGuard(Options());
-        guard.ValidateReadonlyQuery(SqlMetadataService.BuildQueryStoreSummarySql(sort));
-        guard.ValidateReadonlyQuery(SqlMetadataService.QueryStorePlanSql);
+        guard.ValidateReadonlyQuery(QueryStoreService.BuildQueryStoreSummarySql(sort));
+        guard.ValidateReadonlyQuery(QueryStoreService.QueryStorePlanSql);
     }
 
     [Theory]
@@ -129,7 +131,7 @@ public sealed class QueryStoreTests
     [InlineData("  ")]
     public void Request_OmittedObjectDefaultsToDatabaseIncludingAdHoc(string? name)
     {
-        var request = SqlMetadataService.BuildQueryStoreRequest("dbo", name, null, null, null, null, Now);
+        var request = QueryStoreService.BuildQueryStoreRequest("dbo", name, null, null, null, null, Now);
         Assert.Equal("database", request.Scope);
         Assert.Null(request.Name);
         Assert.Null(request.Schema);
@@ -143,7 +145,7 @@ public sealed class QueryStoreTests
     [InlineData("exception", 4, 0, 80)]
     public void Request_NormalizesFiltersAndBoundsSnippets(string type, int? code, int length, int expectedLength)
     {
-        var request = SqlMetadataService.BuildQueryStoreRequest("dbo", null, null, null, 50, "MAX_DURATION", Now,
+        var request = QueryStoreService.BuildQueryStoreRequest("dbo", null, null, null, 50, "MAX_DURATION", Now,
             includeAdhoc: false, executionType: type, snippetLength: length, includeWaitStats: true);
         Assert.Equal("max_duration", request.SortBy);
         Assert.Equal(code, request.ExecutionType);
@@ -158,7 +160,7 @@ public sealed class QueryStoreTests
     [InlineData("log_bytes_used", "total_log_bytes_used_mb")]
     public void DatabaseSql_NarrowsIntervalsBeforeAggregationAndLoadsTextOnlyAfterTopN(string sort, string column)
     {
-        var sql = SqlMetadataService.BuildQueryStoreSummarySql(sort, databaseWide: true);
+        var sql = QueryStoreService.BuildQueryStoreSummarySql(sort, databaseWide: true);
         new ReadonlySqlGuard(Options()).ValidateReadonlyQuery(sql);
         Assert.StartsWith("WITH intervals AS", sql);
         Assert.Contains("WHERE start_time < @until AND end_time > @since", sql);
@@ -180,13 +182,13 @@ public sealed class QueryStoreTests
     [Fact]
     public void Sql2016_OmitsUnsupportedColumnsAndRejectsLogSort()
     {
-        var sql = SqlMetadataService.BuildQueryStoreSummarySql("logical_writes", majorVersion: 13);
+        var sql = QueryStoreService.BuildQueryStoreSummarySql("logical_writes", majorVersion: 13);
         new ReadonlySqlGuard(Options()).ValidateReadonlyQuery(sql);
         Assert.DoesNotContain("R.avg_log_bytes_used", sql);
         Assert.Contains("total_log_bytes_used_mb=CAST(NULL AS FLOAT)", sql);
         Assert.Contains("avg_log_bytes_used_mb=CAST(NULL AS FLOAT)", sql);
         Assert.Contains("avg_logical_writes_pages", sql);
-        var error = Assert.Throws<SqlMcpException>(() => SqlMetadataService.BuildQueryStoreSummarySql("log_bytes_used", 13));
+        var error = Assert.Throws<SqlMcpException>(() => QueryStoreService.BuildQueryStoreSummarySql("log_bytes_used", 13));
         Assert.Equal(ErrorCodes.ConfigInvalid, error.ErrorCode);
         Assert.Contains("2017", error.Message);
     }
@@ -197,10 +199,10 @@ public sealed class QueryStoreTests
     [InlineData(false, false)]
     public void SummaryAndWaitSql_ShareWindowScopeAndExecutionFilters(bool databaseWide, bool includeAdhoc)
     {
-        var summary = SqlMetadataService.BuildQueryStoreSummarySql("cpu", 14, databaseWide, includeAdhoc, 3);
-        var request = SqlMetadataService.BuildQueryStoreRequest("dbo", databaseWide ? null : "Orders", null, null,
+        var summary = QueryStoreService.BuildQueryStoreSummarySql("cpu", 14, databaseWide, includeAdhoc, 3);
+        var request = QueryStoreService.BuildQueryStoreRequest("dbo", databaseWide ? null : "Orders", null, null,
             null, "cpu", Now, includeAdhoc, "aborted", includeWaitStats: true);
-        var waits = SqlMetadataService.BuildQueryStoreWaitStatsSql(request, 14);
+        var waits = QueryStoreService.BuildQueryStoreWaitStatsSql(request, 14);
         Assert.NotNull(waits);
         foreach (var sql in new[] { summary, waits })
         {
@@ -222,11 +224,11 @@ public sealed class QueryStoreTests
     [Fact]
     public void WaitStats_RequiresOptInAndSql2017()
     {
-        var request = SqlMetadataService.BuildQueryStoreRequest("dbo", null, null, null, null, null, Now);
-        Assert.Null(SqlMetadataService.BuildQueryStoreWaitStatsSql(request, 16));
+        var request = QueryStoreService.BuildQueryStoreRequest("dbo", null, null, null, null, null, Now);
+        Assert.Null(QueryStoreService.BuildQueryStoreWaitStatsSql(request, 16));
         var enabled = request with { IncludeWaitStats = true };
-        Assert.Null(SqlMetadataService.BuildQueryStoreWaitStatsSql(enabled, 13));
-        var sql = SqlMetadataService.BuildQueryStoreWaitStatsSql(enabled, 14);
+        Assert.Null(QueryStoreService.BuildQueryStoreWaitStatsSql(enabled, 13));
+        var sql = QueryStoreService.BuildQueryStoreWaitStatsSql(enabled, 14);
         Assert.NotNull(sql);
         Assert.DoesNotContain("@executionType", sql);
         Assert.DoesNotContain("@objectId", sql);
@@ -238,7 +240,7 @@ public sealed class QueryStoreTests
     [InlineData(123L, true)]
     public void SummaryRow_MapsCatalogTypesAndUnicodeTruncation(long objectId, bool truncated)
     {
-        var request = SqlMetadataService.BuildQueryStoreRequest("dbo", null, null, null, null, null, Now, snippetLength: 80);
+        var request = QueryStoreService.BuildQueryStoreRequest("dbo", null, null, null, null, null, Now, snippetLength: 80);
         var snippet = new string('a', 79) + char.ConvertFromUtf32(0x1F642);
         using var table = new DataTable();
         table.Columns.Add("query_id", typeof(long));
@@ -271,7 +273,7 @@ public sealed class QueryStoreTests
         using var reader = table.CreateDataReader();
         Assert.True(reader.Read());
         var item = JsonSerializer.SerializeToElement(
-            SqlMetadataService.ReadQueryStoreSummaryItem(reader, request, "mirror", "SampleDb"), JsonResponse.Options);
+            QueryStoreService.ReadQueryStoreSummaryItem(reader, request, "mirror", "SampleDb"), JsonResponse.Options);
         Assert.Equal(objectId, item.GetProperty("objectId").GetInt64());
         Assert.Equal(objectId == 0, item.GetProperty("isAdhoc").GetBoolean());
         Assert.Equal(16, item.GetProperty("totalLogicalWritesPages").GetDouble());
@@ -288,13 +290,13 @@ public sealed class QueryStoreTests
     [Fact]
     public void PlanSql_RestrictsOwnershipOnlyForObjectRequestsAndBoundsXml()
     {
-        var sql = SqlMetadataService.QueryStorePlanByIdSql;
+        var sql = QueryStoreService.QueryStorePlanByIdSql;
         new ReadonlySqlGuard(Options()).ValidateReadonlyQuery(sql);
         Assert.Contains("WHERE P.plan_id = @planId;", sql);
         Assert.DoesNotContain("@objectId", sql);
         Assert.Contains("OBJECT_NAME(Q.object_id)", sql);
         Assert.Contains("DATALENGTH(P.query_plan)<=@maxPlanBytes", sql);
-        Assert.Contains("WHERE P.plan_id = @planId AND Q.object_id = @objectId;", SqlMetadataService.QueryStorePlanSql);
+        Assert.Contains("WHERE P.plan_id = @planId AND Q.object_id = @objectId;", QueryStoreService.QueryStorePlanSql);
     }
 
     [Theory]
@@ -305,7 +307,7 @@ public sealed class QueryStoreTests
     public void NextRequest_PreservesDatabaseAndBigintAndOmitsUnavailableObject(int id, string? schema, string? name, bool named)
     {
         var next = JsonSerializer.SerializeToElement(
-            SqlMetadataService.BuildQueryStorePlanRequest("mirror", "SampleDb", long.MaxValue, id, schema, name), JsonResponse.Options);
+            QueryStoreService.BuildQueryStorePlanRequest("mirror", "SampleDb", long.MaxValue, id, schema, name), JsonResponse.Options);
         Assert.Equal("get_query_store_plan", next.GetProperty("tool").GetString());
         var args = next.GetProperty("arguments");
         Assert.Equal("SampleDb", args.GetProperty("database").GetString());
@@ -324,7 +326,7 @@ public sealed class QueryStoreTests
     [Fact]
     public void Sort_CannotInjectSql()
     {
-        Assert.Throws<SqlMcpException>(() => SqlMetadataService.BuildQueryStoreSummarySql("cpu; DROP TABLE dbo.Sample"));
+        Assert.Throws<SqlMcpException>(() => QueryStoreService.BuildQueryStoreSummarySql("cpu; DROP TABLE dbo.Sample"));
     }
 
     [Fact]
@@ -335,15 +337,15 @@ public sealed class QueryStoreTests
         var service = new SqlMetadataService(options, factory, new ReadonlySqlGuard(options));
         foreach (var planId in new[] { "0", "-1", "1; SELECT 1", "9223372036854775808", "1e2" })
         {
-            var error = await Assert.ThrowsAsync<SqlMcpException>(() => service.GetQueryStorePlanAsync(
+            var error = await Assert.ThrowsAsync<SqlMcpException>(() => service.QueryStore.GetQueryStorePlanAsync(
                 "dbo", "SampleProcedure", planId, false, CancellationToken.None));
             Assert.Equal(ErrorCodes.ConfigInvalid, error.ErrorCode);
         }
-        await Assert.ThrowsAsync<SqlMcpException>(() => service.GetQueryStoreSummaryAsync(
+        await Assert.ThrowsAsync<SqlMcpException>(() => service.QueryStore.GetQueryStoreSummaryAsync(
             "dbo", "SampleProcedure", null, null, 51, null, CancellationToken.None));
-        await Assert.ThrowsAsync<SqlMcpException>(() => service.GetQueryStoreSummaryAsync(
+        await Assert.ThrowsAsync<SqlMcpException>(() => service.QueryStore.GetQueryStoreSummaryAsync(
             "dbo", "invalid\0name", null, null, null, null, CancellationToken.None));
-        var badType = await Assert.ThrowsAsync<SqlMcpException>(() => service.GetQueryStoreSummaryAsync(
+        var badType = await Assert.ThrowsAsync<SqlMcpException>(() => service.QueryStore.GetQueryStoreSummaryAsync(
             "dbo", null, null, null, null, null, CancellationToken.None, executionType: "aborted; SELECT 1"));
         Assert.Equal(ErrorCodes.ConfigInvalid, badType.ErrorCode);
         Assert.Equal(0, factory.CredentialReadCount);

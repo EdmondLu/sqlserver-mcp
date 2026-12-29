@@ -4,6 +4,7 @@ using ModelContextProtocol.Server;
 using Serilog;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
+using SqlServerMcp.DataAccess;
 using SqlServerMcp.Infrastructure;
 
 namespace SqlServerMcp.Mcp;
@@ -42,12 +43,14 @@ internal sealed class ToolInvocation(ToolPolicy policy, RuntimeCatalog.RequestLe
         JsonResponse.SuccessResult(policy.Name, body, target.Options, null, 0);
 
     internal async Task<CallToolResult> RunAsync<TResult>(Func<Task<TResult>> action,
-        string? schema = null, string? objectName = null) where TResult : notnull
+        string? schema = null, string? objectName = null, string? sql = null,
+        Func<string?>? resolvedSql = null) where TResult : notnull
     {
         var options = target.Options;
         var log = logger.ForContext("tool_name", policy.Name);
         if (policy.HasDatabase) log = log.ForContext("database", options.Database);
         if (objectName != null) log = log.ForContext("schema", schema).ForContext("object", objectName);
+        if (options.Logging.LogSql && sql != null) log = log.ForContext("sql", SensitiveDataRedactor.Redact(sql));
         var timer = Stopwatch.StartNew();
         try
         {
@@ -62,18 +65,12 @@ internal sealed class ToolInvocation(ToolPolicy policy, RuntimeCatalog.RequestLe
         catch (Exception error)
         {
             timer.Stop();
-            var failure = error switch
-            {
-                SqlMcpException sql => sql,
-                OperationCanceledException => new SqlMcpException(ErrorCodes.SqlTimeout,
-                    "Operation was cancelled.", error.Message),
-                _ => new SqlMcpException(ErrorCodes.UnknownError, "Unexpected MCP tool error.", error.Message)
-            };
+            var failure = SqlCommandFailure.Map(error);
             log.ForContext("elapsed_ms", timer.ElapsedMilliseconds)
                 .ForContext("error_code", failure.ErrorCode)
                 .ForContext("error_message", SensitiveDataRedactor.Redact(failure.Message))
                 .Warning("MCP tool failed");
-            var suggestions = await SuggestionsAsync(failure);
+            var suggestions = await SuggestionsAsync(failure, resolvedSql?.Invoke() ?? sql);
             return JsonResponse.ErrorResult(policy.Name, failure.ErrorCode, failure.Message, options,
                 target.Connections.CachedUserName, timer.ElapsedMilliseconds, failure.Detail,
                 failure.Hint ?? SqlErrorCatalog.BuildSqlErrorHint(failure.ErrorCode),
@@ -84,18 +81,19 @@ internal sealed class ToolInvocation(ToolPolicy policy, RuntimeCatalog.RequestLe
         }
     }
 
-    private async Task<IReadOnlyList<string>> SuggestionsAsync(SqlMcpException error)
+    private async Task<IReadOnlyList<string>> SuggestionsAsync(SqlMcpException error, string? sql)
     {
-        // Preserve the previous hints only for metadata reads. Discovery and offline tools
-        // must never turn a validation failure into a database call.
+        // Reuse only this authorized target for column and object suggestions.
         if (error.Suggestions.Count != 0 || error.SqlErrorNumber is not (207 or 208) ||
-            policy.Required != SqlPermission.ViewDefinition || !target.HasMetadata ||
+            !policy.HasDatabase || !target.HasMetadata ||
             target.Options.Policy?.Has(SqlPermission.ViewDefinition) != true)
             return error.Suggestions;
         try
         {
+            var line = policy.Name is "run_readonly_query" or "run_readonly_batch"
+                ? error.LineNumber - 1 : error.LineNumber;
             return await target.Metadata.GetSqlErrorSuggestionsAsync(error.SqlErrorNumber.Value,
-                error.Message, null, CancellationToken.None, error.LineNumber);
+                error.Message, sql, CancellationToken.None, line);
         }
         catch (Exception lookup)
         {

@@ -1,201 +1,118 @@
-using Microsoft.Extensions.DependencyInjection;
-using ModelContextProtocol.Server;
-using Serilog;
-using SqlServerMcp.Configuration;
 using SqlServerMcp.Infrastructure;
-using SqlServerMcp.Sql;
-using SqlServerMcp.Tools;
 
 namespace SqlServerMcp.Tests;
 
+[Collection(nameof(V4ToolTestHost))]
 public sealed class ToolRegistrationTests
 {
     [Fact]
-    public void AllRegisteredToolsRemainReadOnly()
+    public void Catalog_ExposesOnlyPublicToolsAndMarksEveryReadOnlyOperation()
     {
-        var toolMethods = typeof(SqlServerMcpTools)
-            .GetMethods()
-            .Select(method => new
-            {
-                Method = method,
-                Attribute = method.GetCustomAttributes(inherit: false)
-                    .SingleOrDefault(attribute => attribute.GetType().Name == "McpServerToolAttribute")
-            })
-            .Where(item => item.Attribute is not null)
-            .ToArray();
-
-        Assert.DoesNotContain(toolMethods, t => t.Method.Name is "TestConnection" or "CompareModules"
-            or "CompareModuleToFile" or "CompareTableToFile" or "CompareModuleToRepo"
-            or "ReloadConnection" or "ReplaceReportPayloadFragment");
-        Assert.Equal(36, toolMethods.Length);
-        foreach (var tool in toolMethods)
+        using var host = new V4ToolTestHost();
+        Assert.Equal(35, host.Tools.Count);
+        Assert.Equal(StdioBaseline.Tools.Select(t => t.Name).Order(), host.Tools.Keys.Order());
+        foreach (var (name, tool) in host.Tools)
         {
-            var readOnlyProperty = tool.Attribute!.GetType().GetProperty("ReadOnly");
-            Assert.NotNull(readOnlyProperty);
-            Assert.Equal(true, readOnlyProperty.GetValue(tool.Attribute));
+            var annotations = tool.ProtocolTool.Annotations;
+            Assert.NotNull(annotations);
+            var writesDatabase = name is "deploy_tsql_script" or "execute_dml" or "execute_procedure";
+            Assert.Equal(!writesDatabase && name != "reload_connection", annotations.ReadOnlyHint);
+            if (writesDatabase || name == "reload_connection")
+                Assert.Equal(writesDatabase, annotations.DestructiveHint);
         }
+        Assert.Equal(0, host.CredentialReads);
     }
 
-    [Fact]
-    public void ConfigureServerTools_DoesNotExposeDeploymentToolWhenDisabled()
+    [Theory]
+    [InlineData(false, "MainDb", ErrorCodes.DeploymentNotAllowed)]
+    [InlineData(true, "ArchiveDb", ErrorCodes.DeploymentNotAllowed)]
+    [InlineData(true, "MainDb", ErrorCodes.CredentialNotFound)]
+    public async Task DeploymentTool_IsVisibleButOnlyAuthorizedTargetsReachPreview(
+        bool allowDeployment, string database, string expected)
     {
-        var prodOptions = new SqlServerMcpOptions
-        {
-            Server = "prod-sql.example,1433",
-            Database = "AppDb",
-            AllowedDatabases = ["AppDb", "IntegrationDb", "AuditLogDb"],
-            CredentialTarget = "sqlserver-mcp/prod"
-        };
+        using var host = new V4ToolTestHost(allowDeployment);
+        Assert.Equal(35, host.Tools.Count);
+        var deploy = host.Tools["deploy_tsql_script"].ProtocolTool;
+        Assert.False(deploy.Annotations!.ReadOnlyHint);
+        Assert.True(deploy.InputSchema.GetProperty("properties").GetProperty("dryRun").GetProperty("default").GetBoolean());
 
-        using var provider = BuildProvider(prodOptions);
-        var tools = provider.GetServices<McpServerTool>().ToArray();
-
-        Assert.Equal(36, tools.Length);
-        Assert.DoesNotContain(tools, t => t.ProtocolTool.Name == "deploy_tsql_script");
-        Assert.All(tools, t => Assert.Equal(true, t.ProtocolTool.Annotations?.ReadOnlyHint));
-    }
-
-    [Fact]
-    public void ConfigureServerTools_ExposesDeploymentToolOnlyWhenEnabledWithWritableDatabases()
-    {
-        var testOptions = new SqlServerMcpOptions
-        {
-            Server = "dev-sql.example,1433",
-            Database = "AppDb_Dev",
-            AllowedDatabases = ["AppDb_Dev", "AppDb_Archive", "AppDb_Test", "IntegrationDb_Dev"],
-            CredentialTarget = "sqlserver-mcp/AppDb_Dev",
-            Deployment = new DeploymentOptions
-            {
-                AllowModuleDeployment = true,
-                AllowAdditiveTableDdl = true,
-                WritableDatabases = ["AppDb_Dev", "AppDb_Test"]
-            }
-        };
-
-        using var provider = BuildProvider(testOptions);
-        var tools = provider.GetServices<McpServerTool>().ToArray();
-
-        Assert.Equal(37, tools.Length);
-        var deployTool = Assert.Single(tools, t => t.ProtocolTool.Name == "deploy_tsql_script");
-        Assert.Equal(false, deployTool.ProtocolTool.Annotations?.ReadOnlyHint);
+        var response = await host.CallAsync("deploy_tsql_script",
+            $$"""{"database":"{{database}}","script":"CREATE PROCEDURE dbo.P_Sample AS SELECT 1;"}""", error: true);
+        Assert.Equal(expected, response.GetProperty("errorCode").GetString());
+        Assert.Equal(expected == ErrorCodes.CredentialNotFound ? 1 : 0, host.CredentialReads);
     }
 
     [Fact]
     public void ObjectTools_DefaultSchemaToDboWithoutRequiringSchemaInInputSchema()
     {
-        var options = new SqlServerMcpOptions
+        using var host = new V4ToolTestHost();
+        string[] names = ["get_module_definition", "describe_table", "get_object_overview", "profile_column",
+            "get_dependencies", "compare_local_to_db", "compare_modules"];
+        foreach (var name in names)
         {
-            Server = "dev-sql.example,1433",
-            Database = "AppDb_Dev",
-            CredentialTarget = "sqlserver-mcp/AppDb_Dev"
-        };
-
-        using var provider = BuildProvider(options);
-        var tools = provider.GetServices<McpServerTool>().ToDictionary(t => t.ProtocolTool.Name);
-
-        var targetToolNames = new[]
-        {
-            "get_module_definition",
-            "describe_table",
-            "get_object_overview",
-            "get_indexes",
-            "get_constraints",
-            "get_foreign_keys",
-            "profile_column",
-            "analyze_module_temp_tables",
-            "get_dependencies",
-            "get_callers",
-            "get_callees",
-            "get_dependency_graph"
-        };
-
-        foreach (var toolName in targetToolNames)
-        {
-            Assert.True(tools.TryGetValue(toolName, out var tool), $"Missing tool '{toolName}'.");
-            var schema = tool.ProtocolTool.InputSchema;
-            if (schema.TryGetProperty("required", out var required))
-            {
-                var reqNames = required.EnumerateArray().Select(e => e.GetString()).ToArray();
-                Assert.DoesNotContain("service", reqNames);
-                Assert.DoesNotContain("schema", reqNames);
-                Assert.Contains("name", reqNames);
-            }
-
+            var schema = host.Tools[name].ProtocolTool.InputSchema;
+            var required = schema.GetProperty("required").EnumerateArray().Select(e => e.GetString()).ToArray();
+            Assert.DoesNotContain("service", required);
+            Assert.DoesNotContain("schema", required);
+            Assert.Contains("name", required);
+            Assert.Contains("connection", required);
+            Assert.Contains("database", required);
             var props = schema.GetProperty("properties");
             Assert.False(props.TryGetProperty("service", out _));
             Assert.Equal("dbo", props.GetProperty("schema").GetProperty("default").GetString());
         }
+
+        var table = host.Tools["describe_table"].ProtocolTool.InputSchema.GetProperty("properties");
+        foreach (var option in new[] { "includeIndexes", "includeConstraints", "includeForeignKeys" })
+            Assert.True(table.TryGetProperty(option, out _));
+        var module = host.Tools["get_module_definition"].ProtocolTool.InputSchema.GetProperty("properties");
+        Assert.False(module.GetProperty("analyzeTempTables").GetProperty("default").GetBoolean());
+        var dependencies = host.Tools["get_dependencies"].ProtocolTool.InputSchema.GetProperty("properties");
+        Assert.Equal("both", dependencies.GetProperty("direction").GetProperty("default").GetString());
+        Assert.True(dependencies.TryGetProperty("maxDepth", out _));
     }
 
     [Fact]
     public void ExecutionTools_ExposeOptionalSqlSourcesAndOnlySupportedOptions()
     {
-        using var provider = BuildProvider(new SqlServerMcpOptions
-        {
-            Server = "offline.invalid",
-            Database = "SampleDb",
-            CredentialTarget = "unused"
-        });
-        var tools = provider.GetServices<McpServerTool>().ToDictionary(t => t.ProtocolTool.Name);
-        var instructions = provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<McpServerOptions>>().Value.ServerInstructions;
+        using var host = new V4ToolTestHost();
+        var instructions = host.Options.ServerInstructions;
         Assert.NotNull(instructions);
-        Assert.InRange(instructions.Length, 1, 80);
+        Assert.Contains("connection and database", instructions);
+        Assert.EndsWith(McpHost.ServerInstructions, instructions);
+        Assert.InRange(McpHost.ServerInstructions.Length, 1, 80);
         Assert.Contains("Prefer sqlFile", instructions);
         Assert.Contains("60 lines", instructions);
         Assert.Contains("repeated runs", instructions);
 
-        string[] names = ["run_readonly_query", "run_readonly_batch", "describe_query_result", "explain_query_plan", "explain_query_plan_summary"];
+        string[] names = ["run_readonly_query", "run_readonly_batch", "describe_query_result", "explain_query_plan"];
         foreach (var name in names)
         {
-            var tool = tools[name].ProtocolTool;
-            Assert.Contains("Prefer sqlFile (write to a local .sql file and iterate via small edits) for SQL over ~60 lines / 3 KB or any SQL run more than once; use inline sql only for short one-off queries.", tool.Description);
+            var tool = host.Tools[name].ProtocolTool;
             var schema = tool.InputSchema;
             var properties = schema.GetProperty("properties");
             Assert.True(properties.TryGetProperty("sql", out _));
             Assert.True(properties.TryGetProperty("sqlFile", out _));
-            Assert.Contains(":PageIndex", properties.GetProperty("templateValues").GetProperty("description").GetString());
-            Assert.Contains("SESSION_CONTEXT", properties.GetProperty("sessionContext").GetProperty("description").GetString());
+            Assert.True(properties.TryGetProperty("templateValues", out var templates));
+            Assert.True(properties.TryGetProperty("sessionContext", out var session));
+            if (name == "explain_query_plan")
+            {
+                // V4 combines summary and XML in one tool with a shorter description.
+                Assert.Contains("compact summary", tool.Description);
+                Assert.Contains("includeXml", tool.Description);
+                Assert.False(properties.GetProperty("includeXml").GetProperty("default").GetBoolean());
+            }
+            else
+            {
+                Assert.Contains("Prefer sqlFile (write to a local .sql file and iterate via small edits) for SQL over ~60 lines / 3 KB or any SQL run more than once; use inline sql only for short one-off queries.", tool.Description);
+                Assert.Contains(":PageIndex", templates.GetProperty("description").GetString());
+                Assert.Contains("SESSION_CONTEXT", session.GetProperty("description").GetString());
+            }
             Assert.Equal(name != "describe_query_result", properties.TryGetProperty("timeoutSeconds", out _));
             var returnsRows = name is "run_readonly_query" or "run_readonly_batch";
             Assert.Equal(returnsRows, properties.TryGetProperty("rowFormat", out _));
             Assert.Equal(returnsRows, properties.TryGetProperty("includeColumnTypes", out _));
-            if (schema.TryGetProperty("required", out var required))
-            {
-                Assert.Empty(required.EnumerateArray());
-            }
+            Assert.Equal(["connection", "database"], schema.GetProperty("required").EnumerateArray().Select(e => e.GetString()));
         }
-    }
-
-    // These tests exercise individual method bindings without a running host.
-    // V4IntegrationTests and V4ProcessTests cover the public catalog and its policies.
-    internal static void RegisterTestMethods(IMcpServerBuilder builder, SqlServerMcpOptions options)
-    {
-        Type[] types = options.Deployment.IsEnabled
-            ? [typeof(SqlServerMcpTools), typeof(SqlServerDeploymentTools)]
-            : [typeof(SqlServerMcpTools)];
-        builder.WithTools((IEnumerable<Type>)types);
-    }
-
-    private static ServiceProvider BuildProvider(SqlServerMcpOptions options)
-    {
-        var services = new ServiceCollection();
-        services.AddSingleton(options);
-        services.AddSingleton<IWindowsCredentialReader, StubCredentialReader>();
-        services.AddSingleton<SqlConnectionFactory>();
-        services.AddSingleton<ReadonlySqlGuard>();
-        services.AddSingleton<DdlDeploymentSqlGuard>();
-        services.AddSingleton<SqlMetadataService>();
-        services.AddSingleton<SqlServerToolService>();
-        services.AddSingleton<ILogger>(new LoggerConfiguration().CreateLogger());
-
-        var builder = services.AddMcpServer(o => o.ServerInstructions = McpHost.ServerInstructions).ConfigureToolCallFilter();
-        ToolRegistrationTests.RegisterTestMethods(builder, options);
-        return services.BuildServiceProvider();
-    }
-
-    private sealed class StubCredentialReader : IWindowsCredentialReader
-    {
-        public WindowsCredential ReadGenericCredential(string target)
-            => throw new InvalidOperationException("Unexpected credential access during tool registration.");
     }
 }

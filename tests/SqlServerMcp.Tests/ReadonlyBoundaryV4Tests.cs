@@ -4,7 +4,7 @@ using Serilog;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
-using SqlServerMcp.Tools;
+using SqlServerMcp.Mcp;
 
 namespace SqlServerMcp.Tests;
 
@@ -139,12 +139,12 @@ public sealed class ReadonlyBoundaryV4Tests
         var credentials = new SqlServerRouterTests.Credentials();
         var target = SqlServerRouterTests.Router(credentials).Lookup("dev", database);
         using var logger = new LoggerConfiguration().CreateLogger();
-        var service = new SqlServerToolService(target.Options, target.Connections, target.Metadata, logger);
+        var service = new BoundTool(target, logger);
         foreach (var result in new[]
         {
-            await SqlServerMcpTools.RunReadonlyQuery(service, sql),
-            await SqlServerMcpTools.RunReadonlyBatch(service, sql),
-            await V4Tools.ExplainQueryPlan(service, sql)
+            await service.InvokeAsync("run_readonly_query", ctx => QueryTools.RunReadonlyQuery(ctx, sql)),
+            await service.InvokeAsync("run_readonly_batch", ctx => QueryTools.RunReadonlyBatch(ctx, sql)),
+            await service.InvokeAsync("explain_query_plan", ctx => QueryTools.ExplainQueryPlan(ctx, sql))
         })
         {
             Assert.True(result.IsError);

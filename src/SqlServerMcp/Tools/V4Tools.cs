@@ -17,10 +17,9 @@ internal static class V4Tools
 {
     private static readonly string[] Existing =
     [
-        "GetQueryStoreSummary", "GetQueryStorePlan",
         "DescribeTable", "GetObjectOverview", "ProfileColumn", "SearchSqlModules", "FindUsage",
-        "VerifyDeploymentSet", "RunReadonlyQuery", "RunReadonlyBatch", "ReadLob",
-        "DescribeQueryResult", "BatchMetadata"
+        "VerifyDeploymentSet",
+        "BatchMetadata"
     ];
     private static readonly string[] LowCode = ["SearchConfigText", "VerifyConfigPatchFile"];
 
@@ -42,7 +41,7 @@ internal static class V4Tools
         var groups = registry.Config.ToolGroups;
         var names = registry.Names;
         var registered = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var definition in DatabaseTools.Definitions.Concat(DiagnosticTools.Definitions))
+        foreach (var definition in DatabaseTools.Definitions.Concat(QueryTools.Definitions).Concat(DiagnosticTools.Definitions))
         {
             if (!groups.Contains(definition.Policy.Group)) continue;
             Claim(definition.Policy.Name);
@@ -146,15 +145,6 @@ internal static class V4Tools
         if (!string.IsNullOrWhiteSpace(filePath)) return SqlServerMcpTools.ValidateTsqlFile(service, filePath, detailLevel, database, cancellationToken);
         return SqlServerMcpTools.ValidateTsqlScript(service, script!, sourceName, detailLevel, database, cancellationToken);
     }
-
-    [McpServerTool(ReadOnly = true), Description("Estimate a guarded read-only SELECT without running it. Returns a compact summary unless includeXml is requested.")]
-    public static Task<CallToolResult> ExplainQueryPlan(SqlServerToolService service, string? sql = null, bool includeXml = false,
-        string? sqlFile = null, [Description(SqlServerMcpTools.TimeoutHelp)] int? timeoutSeconds = null,
-        Dictionary<string, object?>? templateValues = null,
-        Dictionary<string, object?>? sessionContext = null, string? database = null, CancellationToken cancellationToken = default)
-        => includeXml
-            ? SqlServerMcpTools.ExplainQueryPlan(service, sql, true, database, cancellationToken, sqlFile, timeoutSeconds, templateValues, sessionContext)
-            : SqlServerMcpTools.ExplainQueryPlanSummary(service, sql, database, cancellationToken, sqlFile, timeoutSeconds, templateValues, sessionContext);
 
     [McpServerTool(ReadOnly = true), Description("Inspect pageRef: dep:form:123 (表单), dep:query:456, menu:CODE or dyncui:Page. Use fields for specific DyncUI columns and linked scripts. " +
         "Omit fields for a page overview. For DEP approval, inspect approval.mappings for source fields, column and argument positions. " +

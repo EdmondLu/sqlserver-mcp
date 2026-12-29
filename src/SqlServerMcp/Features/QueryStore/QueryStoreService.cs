@@ -2,13 +2,16 @@ using System.Data;
 using System.Data.Common;
 using System.Globalization;
 using System.Text.RegularExpressions;
-using Microsoft.Data.SqlClient;
+using SqlServerMcp.Configuration;
 using SqlServerMcp.Infrastructure;
+using SqlServerMcp.Sql;
 
-namespace SqlServerMcp.Sql;
+namespace SqlServerMcp.Features.QueryStore;
 
-public sealed partial class SqlMetadataService
+internal sealed class QueryStoreService(SqlMetadataService source, IReadonlyQueryReader reader)
 {
+    private SqlServerMcpOptions Options => source.QueryOptions;
+
     public async Task<object> GetQueryStoreSummaryAsync(
         string schema, string? name, string? since, string? until, int? limit, string? sortBy,
         CancellationToken cancellationToken, bool includeAdhoc = true, string? executionType = null,
@@ -16,7 +19,7 @@ public sealed partial class SqlMetadataService
     {
         var request = BuildQueryStoreRequest(schema, name, since, until, limit, sortBy, DateTimeOffset.UtcNow,
             includeAdhoc, executionType, snippetLength, includeWaitStats);
-        request = request with { Limit = Math.Min(request.Limit, _options.Limits.MaxRows) };
+        request = request with { Limit = Math.Min(request.Limit, Options.Limits.MaxRows) };
         var state = await GetQueryStoreStateAsync(request.Schema, request.Name, cancellationToken);
         var sql = BuildQueryStoreSummarySql(request.SortBy, state.MajorVersion, request.Name is null,
             request.IncludeAdhoc, request.ExecutionType);
@@ -42,17 +45,17 @@ public sealed partial class SqlMetadataService
             };
         }
 
-        var database = _connectionFactory.CurrentDatabase;
+        var database = source.QueryDatabase;
         var rows = await QueryStoreQueryAsync(sql,
             [.. QueryStoreWindowParameters(request, state.ObjectId),
-             new("@snippetLen", SqlDbType.Int) { Value = request.SnippetLength },
-             new("@take", SqlDbType.Int) { Value = request.Limit + 1 }],
-            reader => ReadQueryStoreSummaryItem(reader, request, _options.ConnectionName, database), cancellationToken);
+             new("@snippetLen", SqlDbType.Int, request.SnippetLength),
+             new("@take", SqlDbType.Int, request.Limit + 1)],
+            reader => ReadQueryStoreSummaryItem(reader, request, Options.ConnectionName, database), cancellationToken);
 
         var waitStats = waitSql is not null
             ? await QueryStoreQueryAsync(waitSql,
                 [.. QueryStoreWindowParameters(request, state.ObjectId),
-                 new("@waitTake", SqlDbType.Int) { Value = Math.Min(15, _options.Limits.MaxRows) }],
+                 new("@waitTake", SqlDbType.Int, Math.Min(15, Options.Limits.MaxRows))],
                 reader => new
                 {
                     waitCategory = reader.GetInt32(0),
@@ -164,15 +167,15 @@ public sealed partial class SqlMetadataService
         }
 
         var state = await GetQueryStoreStateAsync(schema, name, cancellationToken);
-        var maxPlanBytes = Math.Min(2 * 1024 * 1024L, _options.Limits.MaxResultMb * 1024L * 1024L);
-        var parameters = new List<SqlParameter>
+        var maxPlanBytes = Math.Min(2 * 1024 * 1024L, Options.Limits.MaxResultMb * 1024L * 1024L);
+        var parameters = new List<QueryArgument>
         {
-            new("@planId", SqlDbType.BigInt) { Value = id },
-            new("@maxPlanBytes", SqlDbType.BigInt) { Value = maxPlanBytes }
+            new("@planId", SqlDbType.BigInt, id),
+            new("@maxPlanBytes", SqlDbType.BigInt, maxPlanBytes)
         };
         if (state.ObjectId is int objectId)
         {
-            parameters.Add(new("@objectId", SqlDbType.Int) { Value = objectId });
+            parameters.Add(new("@objectId", SqlDbType.Int, objectId));
         }
         var plans = await QueryStoreQueryAsync(state.ObjectId.HasValue ? QueryStorePlanSql : QueryStorePlanByIdSql,
             parameters.ToArray(),
@@ -199,7 +202,7 @@ public sealed partial class SqlMetadataService
                 "Query Store plan exceeds the bounded local XML analysis limit.",
                 $"Plan bytes: {plan.planBytes}; limit: {maxPlanBytes}. No partial XML was parsed.");
         }
-        var summary = plan.xml is null ? null : SummarizeShowplanXml([plan.xml]);
+        var summary = plan.xml is null ? null : SqlMetadataService.SummarizeShowplanXml([plan.xml]);
         var result = new
         {
             status = summary is null ? "unavailable" : summary.ParseErrors.Length > 0 ? "invalid_plan" : "available",
@@ -231,8 +234,8 @@ public sealed partial class SqlMetadataService
                            WHERE S.name=@schema AND O.name=@name);
             """;
         var identities = await QueryStoreQueryAsync(identitySql,
-            name is null ? [] : [new("@schema", SqlDbType.NVarChar, 128) { Value = schema },
-             new("@name", SqlDbType.NVarChar, 128) { Value = name }],
+            name is null ? [] : [new("@schema", SqlDbType.NVarChar, schema, 128),
+             new("@name", SqlDbType.NVarChar, name, 128)],
             reader => (MajorVersion: reader.IsDBNull(0) ? 0 : reader.GetInt32(0),
                 ObjectId: reader.IsDBNull(1) ? (int?)null : reader.GetInt32(1)), cancellationToken);
         var identity = identities.Single();
@@ -253,13 +256,13 @@ public sealed partial class SqlMetadataService
         return states.SingleOrDefault() ?? throw new SqlMcpException(ErrorCodes.QueryStoreUnavailable, "Query Store options were unavailable.");
     }
 
-    private async Task<List<T>> QueryStoreQueryAsync<T>(string sql, SqlParameter[] parameters,
-        Func<SqlDataReader, T> map, CancellationToken cancellationToken)
+    private async Task<List<T>> QueryStoreQueryAsync<T>(string sql, QueryArgument[] parameters,
+        Func<DbDataReader, T> map, CancellationToken cancellationToken)
     {
-        _sqlGuard.ValidateReadonlyQuery(sql, _connectionFactory.CurrentDatabase);
+        source.QueryGuard.ValidateReadonlyQuery(sql, source.QueryDatabase);
         try
         {
-            return await QueryAsync($"SET LOCK_TIMEOUT {_options.Limits.LockTimeoutMs};\n{sql}", parameters, map, cancellationToken);
+            return await reader.ReadRowsAsync($"SET LOCK_TIMEOUT {Options.Limits.LockTimeoutMs};\n{sql}", parameters, map, cancellationToken);
         }
         catch (SqlMcpException ex) when (ex.SqlErrorNumber is 229 or 297 or 300)
         {
@@ -278,8 +281,8 @@ public sealed partial class SqlMetadataService
 
     private void EnsureQueryStoreResultBudget(object result)
     {
-        if (JsonResponse.GetSuccessPayloadLengthBytes(result, _options, _connectionFactory.CachedUserName, database: _connectionFactory.CurrentDatabase) + 256
-            > _options.Limits.MaxResultMb * 1024L * 1024L)
+        if (JsonResponse.GetSuccessPayloadLengthBytes(result, Options, source.QueryLogin, database: source.QueryDatabase) + 256
+            > Options.Limits.MaxResultMb * 1024L * 1024L)
         {
             throw new SqlMcpException(ErrorCodes.ResultTooLarge, "Query Store response exceeded maxResultMb.",
                 hint: "Lower limit or omit raw XML.");
@@ -358,17 +361,17 @@ public sealed partial class SqlMetadataService
             "sortBy must be total_duration, avg_duration, max_duration, cpu, logical_reads, logical_writes, log_bytes_used, memory, or executions.")
     };
 
-    private static IEnumerable<SqlParameter> QueryStoreWindowParameters(QueryStoreRequest request, int? objectId)
+    private static IEnumerable<QueryArgument> QueryStoreWindowParameters(QueryStoreRequest request, int? objectId)
     {
-        yield return new("@since", SqlDbType.DateTimeOffset) { Value = request.Since };
-        yield return new("@until", SqlDbType.DateTimeOffset) { Value = request.Until };
+        yield return new("@since", SqlDbType.DateTimeOffset, request.Since);
+        yield return new("@until", SqlDbType.DateTimeOffset, request.Until);
         if (objectId.HasValue)
         {
-            yield return new("@objectId", SqlDbType.Int) { Value = objectId.Value };
+            yield return new("@objectId", SqlDbType.Int, objectId.Value);
         }
         if (request.ExecutionType.HasValue)
         {
-            yield return new("@executionType", SqlDbType.TinyInt) { Value = request.ExecutionType.Value };
+            yield return new("@executionType", SqlDbType.TinyInt, request.ExecutionType.Value);
         }
     }
 
