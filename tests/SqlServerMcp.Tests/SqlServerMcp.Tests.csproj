@@ -26,6 +26,12 @@
     <Using Include="Xunit" />
   </ItemGroup>
 
+  <!-- Keep compiler analysis test-only and use the same Roslyn as the building SDK. -->
+  <ItemGroup>
+    <Reference Include="Microsoft.CodeAnalysis" HintPath="$(MSBuildToolsPath)/Roslyn/bincore/Microsoft.CodeAnalysis.dll" />
+    <Reference Include="Microsoft.CodeAnalysis.CSharp" HintPath="$(MSBuildToolsPath)/Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll" />
+  </ItemGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\..\src\SqlServerMcp\SqlServerMcp.csproj" />
   </ItemGroup>
