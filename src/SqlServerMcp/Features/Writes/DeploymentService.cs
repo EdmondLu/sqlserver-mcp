@@ -19,7 +19,7 @@ internal sealed class DeploymentService(
 {
     private static readonly UTF8Encoding Utf8WithBom = new(encoderShouldEmitUTF8Identifier: true);
     private readonly DeploymentSnapshotReader _snapshots =
-        new(options.Limits.CommandTimeoutSeconds, SqlMetadataService.ComputeSha256Hex);
+        new(options.Limits.CommandTimeoutSeconds, SqlText.ComputeSha256Hex);
 
     public async Task<object> DeployTsqlScriptAsync(
         string database,
@@ -47,7 +47,7 @@ internal sealed class DeploymentService(
         if (hasFilePath)
         {
             var decoded = await SqlFileTextDecoder.ReadSqlFileAsync(
-                filePath!, cancellationToken, SqlMetadataService.MaxCompareFileBytes);
+                filePath!, cancellationToken, ModuleComparison.MaxCompareFileBytes);
             scriptText = decoded.Text;
             resolvedFilePath = decoded.FullPath;
             encodingName = decoded.EncodingName;
@@ -56,19 +56,19 @@ internal sealed class DeploymentService(
         else
         {
             scriptText = script!;
-            if (Encoding.UTF8.GetByteCount(scriptText) > SqlMetadataService.MaxCompareFileBytes)
+            if (Encoding.UTF8.GetByteCount(scriptText) > ModuleComparison.MaxCompareFileBytes)
             {
                 throw new SqlMcpException(
                     ErrorCodes.ConfigInvalid,
                     "Inline T-SQL script exceeds maximum allowed size.",
-                    $"Maximum size is {SqlMetadataService.MaxCompareFileBytes} bytes.");
+                    $"Maximum size is {ModuleComparison.MaxCompareFileBytes} bytes.");
             }
 
             encodingName = "inline-utf16";
             sourceKind = "inline";
         }
 
-        var scriptSha256 = SqlMetadataService.ComputeSha256Hex(scriptText);
+        var scriptSha256 = SqlText.ComputeSha256Hex(scriptText);
         var plan = guard.ValidateAndBuildPlan(scriptText);
 
         var source = new

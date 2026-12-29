@@ -232,7 +232,7 @@ public sealed class DeploymentVerificationTests
             ["differences"] = differences
         };
 
-        var finalized = SqlMetadataService.FinalizeTableComparisonResult(
+        var finalized = TableComparison.FinalizeTableComparisonResult(
             result,
             includeDetails: true,
             fields: null,
@@ -283,7 +283,7 @@ public sealed class DeploymentVerificationTests
     [InlineData(new[] { "definition_mismatch", "inconclusive" }, "inconclusive")]
     public void AggregateDeploymentState_ReturnsUnifiedState(string[] states, string expected)
     {
-        Assert.Equal(expected, SqlMetadataService.AggregateDeploymentState(states));
+        Assert.Equal(expected, TableComparison.AggregateDeploymentState(states));
     }
 
     private static TableSchemaModel EmptyTable(TableColumnSpec[] columns) => new(

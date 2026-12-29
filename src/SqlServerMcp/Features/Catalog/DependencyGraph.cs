@@ -1,5 +1,4 @@
 using SqlServerMcp.Sql;
-using static SqlServerMcp.Sql.SqlMetadataService;
 
 namespace SqlServerMcp.Features.Catalog;
 

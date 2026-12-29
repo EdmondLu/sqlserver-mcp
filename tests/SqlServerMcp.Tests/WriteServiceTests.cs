@@ -4,6 +4,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.DataAccess;
 using SqlServerMcp.Features.Writes;
 using SqlServerMcp.Infrastructure;
@@ -136,7 +137,7 @@ public sealed class WriteServiceTests : IDisposable
         {
             var manifest = Assert.Single(Directory.GetFiles(_directory, "*.before.json", SearchOption.AllDirectories));
             using var json = JsonDocument.Parse(File.ReadAllText(manifest));
-            Assert.Equal(SqlMetadataService.ComputeSha256Hex(Script), json.RootElement.GetProperty("scriptSha256").GetString());
+            Assert.Equal(SqlText.ComputeSha256Hex(Script), json.RootElement.GetProperty("scriptSha256").GetString());
             var backup = Assert.Single(Directory.GetFiles(_directory, "*.before.sql", SearchOption.AllDirectories));
             Assert.Contains(Original, File.ReadAllText(backup));
         };

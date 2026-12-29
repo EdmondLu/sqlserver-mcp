@@ -14,7 +14,7 @@ internal static class LocalCompareService
     {
         if (kind == "module")
         {
-            var options = SqlMetadataService.BuildDiffOutputOptions(contextLines, diffMode, maxHunks, maxDiffLinesPerSide);
+            var options = ModuleDiff.BuildDiffOutputOptions(contextLines, diffMode, maxHunks, maxDiffLinesPerSide);
             return await CompareModuleAsync(source.Database, schema, name, filePath, options,
                 source.ReadModuleAsync, cancellationToken);
         }
@@ -42,18 +42,18 @@ internal static class LocalCompareService
         });
         cancellationToken.ThrowIfCancellationRequested();
         var actual = analysis.Table is null ? null : await source.TryReadTableAsync(schema, name, cancellationToken);
-        return SqlMetadataService.BuildTableComparisonResult(schema, name, file, analysis, actual,
+        return TableComparison.BuildTableComparisonResult(schema, name, file, analysis, actual,
             includeDetails, includeDescriptions, maxTotalTokens, fields);
     }
 
-    internal static async Task<SqlMetadataService.ModuleFileComparisonResult> CompareModuleAsync(
-        string database, string schema, string name, string filePath, SqlMetadataService.DiffOutputOptions options,
-        Func<string, string, CancellationToken, Task<SqlMetadataService.ModuleDefinitionInfo>> readModule,
+    internal static async Task<ModuleFileComparisonResult> CompareModuleAsync(
+        string database, string schema, string name, string filePath, DiffOutputOptions options,
+        Func<string, string, CancellationToken, Task<ModuleDefinitionInfo>> readModule,
         CancellationToken cancellationToken)
     {
         var (file, script) = await ReadCheckedFileAsync(database, schema, name, filePath, "module", cancellationToken);
         var module = await readModule(schema, name, cancellationToken);
-        return SqlMetadataService.BuildModuleFileComparison(module, file, script, options);
+        return ModuleComparison.BuildModuleFileComparison(module, file, script, options);
     }
 
     internal static async Task<(FileInfo File, string Text)> ReadCheckedFileAsync(

@@ -1,7 +1,7 @@
-using SqlServerMcp.Core;
-using SqlServerMcp.Features.LowCode;
 using System.Text.Json;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
+using SqlServerMcp.Features.LowCode;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
@@ -23,7 +23,7 @@ public sealed class TsqlValidationOutputTests
         {
             calls.Add(module.Name);
             var i = calls.Count;
-            return Task.FromResult(new SqlMetadataService.ValidationTarget(
+            return Task.FromResult(new ValidationTarget(
                 module.Schema, module.Name, module.Type, true,
                 [new("@iCompanyId", "int"), new("@iBillId", "bigint"), new($"@local{i}", i == count ? "smallint" : "int")]));
         });
@@ -48,7 +48,7 @@ public sealed class TsqlValidationOutputTests
     [Fact]
     public async Task ValidateTsql_DuplicateParametersFailWithoutThrowingAndKeepSingleModuleOutput()
     {
-        var service = CreateService((module, _) => Task.FromResult(new SqlMetadataService.ValidationTarget(
+        var service = CreateService((module, _) => Task.FromResult(new ValidationTarget(
             module.Schema, module.Name, module.Type, true, [new("@p", "int"), new("@P", "int")])));
         var result = await service.ValidateTsqlScriptAsync(
             "CREATE OR ALTER PROCEDURE dbo.Test @p int, @P int AS SELECT @p;", null, "full", CancellationToken.None);
@@ -71,7 +71,7 @@ public sealed class TsqlValidationOutputTests
             GO
             CREATE {(idempotent ? "OR ALTER " : "")}PROCEDURE dbo.SecondProc AS SELECT 1;
             """;
-        var service = CreateService((module, _) => Task.FromResult(new SqlMetadataService.ValidationTarget(
+        var service = CreateService((module, _) => Task.FromResult(new ValidationTarget(
             module.Schema, module.Name, module.Type, secondExists && module.Name == "SecondProc", [])));
         var result = await service.ValidateTsqlScriptAsync(script, null, "summary", CancellationToken.None);
 
@@ -83,7 +83,7 @@ public sealed class TsqlValidationOutputTests
     }
 
     private static ValidationService CreateService(
-        Func<TsqlModuleTarget, CancellationToken, Task<SqlMetadataService.ValidationTarget>> loadTarget)
+        Func<TsqlModuleTarget, CancellationToken, Task<ValidationTarget>> loadTarget)
     {
         var options = new SqlServerMcpOptions { Server = "localhost", Database = "SampleDb", CredentialTarget = "fake" };
         var source = new SqlMetadataService(options,
@@ -206,7 +206,7 @@ public sealed class TsqlValidationOutputTests
     [Fact]
     public void BuildModuleDefinitionUnavailableException_MissingViewDefinitionReportsDatabasePermission()
     {
-        var exception = SqlMetadataService.BuildModuleDefinitionUnavailableException(
+        var exception = ModuleOutline.BuildModuleDefinitionUnavailableException(
             "dbo",
             "RestrictedModule",
             hasViewDefinition: false,
@@ -223,7 +223,7 @@ public sealed class TsqlValidationOutputTests
     [InlineData(false)]
     public void BuildModuleDefinitionUnavailableException_AuthorizedButUnavailableDoesNotClaimPermissionFailure(bool isEncrypted)
     {
-        var exception = SqlMetadataService.BuildModuleDefinitionUnavailableException(
+        var exception = ModuleOutline.BuildModuleDefinitionUnavailableException(
             "dbo",
             "UnavailableModule",
             hasViewDefinition: true,
@@ -238,7 +238,7 @@ public sealed class TsqlValidationOutputTests
     [Fact]
     public void BuildModuleDefinitionUnavailableException_UnknownPermissionIsConservative()
     {
-        var exception = SqlMetadataService.BuildModuleDefinitionUnavailableException(
+        var exception = ModuleOutline.BuildModuleDefinitionUnavailableException(
             "dbo",
             "UnknownModule",
             hasViewDefinition: null,
@@ -257,7 +257,7 @@ public sealed class TsqlValidationOutputTests
             ["staticValidationPassed"] = true,
             ["readyToDeploy"] = true
         };
-        var exception = SqlMetadataService.BuildModuleDefinitionUnavailableException(
+        var exception = ModuleOutline.BuildModuleDefinitionUnavailableException(
             "dbo",
             "EncryptedModule",
             hasViewDefinition: true,

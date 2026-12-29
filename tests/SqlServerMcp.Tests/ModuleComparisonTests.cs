@@ -46,11 +46,11 @@ public sealed class ModuleComparisonTests
         const string fileText = "SET ANSI_NULLS ON;\nSET QUOTED_IDENTIFIER ON;\nSET NOCOUNT ON;\nGO\nCREATE OR ALTER PROC dbo.A\nAS\nBEGIN\n    SET NOCOUNT ON;\n    SELECT 1;\nEND\nGO";
 
         Assert.Equal(
-            SqlMetadataService.NormalizeSqlModuleTextForComparison(dbDefinition),
-            SqlMetadataService.NormalizeSqlModuleTextForComparison(fileText));
+            ModuleText.NormalizeSqlModuleTextForComparison(dbDefinition),
+            ModuleText.NormalizeSqlModuleTextForComparison(fileText));
         Assert.Equal(
-            SqlMetadataService.NormalizeSqlModuleTokens(dbDefinition, includeComments: false),
-            SqlMetadataService.NormalizeSqlModuleTokens(fileText, includeComments: false));
-        Assert.Null(SqlMetadataService.FindFirstBodyDifference(dbDefinition, fileText));
+            ModuleText.NormalizeSqlModuleTokens(dbDefinition, includeComments: false),
+            ModuleText.NormalizeSqlModuleTokens(fileText, includeComments: false));
+        Assert.Null(ModuleText.FindFirstBodyDifference(dbDefinition, fileText));
     }
 }

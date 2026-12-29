@@ -75,7 +75,7 @@ internal static class DeploymentSetOutput
         IReadOnlyList<Dictionary<string, object?>> items,
         int? maxTotalTokens)
     {
-        var maxCharacters = SqlMetadataService.NormalizeDeploymentTokenBudget(maxTotalTokens) * 4;
+        var maxCharacters = TableComparison.NormalizeDeploymentTokenBudget(maxTotalTokens) * 4;
         var selected = new List<(int Index, Dictionary<string, object?> Item)>();
         var usedCharacters = 0;
         foreach (var candidate in items

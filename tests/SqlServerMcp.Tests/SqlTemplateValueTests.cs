@@ -8,7 +8,7 @@ public sealed class SqlTemplateValueTests
     [Fact]
     public void ApplySqlTemplateValues_ReplacesNumericPlaceholders()
     {
-        var application = SqlMetadataService.ApplySqlTemplateValues(
+        var application = SqlParameters.ApplySqlTemplateValues(
             "SELECT 1 AS id WHERE {0}",
             new Dictionary<string, object?>
             {
@@ -25,7 +25,7 @@ public sealed class SqlTemplateValueTests
     [Fact]
     public void ApplySqlTemplateValues_RejectsInvalidPlaceholder()
     {
-        var ex = Assert.Throws<SqlMcpException>(() => SqlMetadataService.ApplySqlTemplateValues(
+        var ex = Assert.Throws<SqlMcpException>(() => SqlParameters.ApplySqlTemplateValues(
             "SELECT 1 AS id WHERE {where}",
             new Dictionary<string, object?>
             {
@@ -50,7 +50,7 @@ public sealed class SqlTemplateValueTests
               /* :Page /* :Page */ :Page */ 3 -- :Page
             WHERE 1=1 AND userNo = N'Alice';
             """;
-        var application = SqlMetadataService.ApplySqlTemplateValues(sql, new Dictionary<string, object?>
+        var application = SqlParameters.ApplySqlTemplateValues(sql, new Dictionary<string, object?>
         {
             [":Page"] = 3, [":_User1"] = true, [":User"] = null, ["{0}"] = "1=1", [":UserNo"] = "N'Alice'"
         });
@@ -62,7 +62,7 @@ public sealed class SqlTemplateValueTests
     [Fact]
     public void NamedValues_DoNotCascadeOrSplitLongerNames()
     {
-        var result = SqlMetadataService.ApplySqlTemplateValues("SELECT :Page, :PageIndex, ':Missing'", new Dictionary<string, object?>
+        var result = SqlParameters.ApplySqlTemplateValues("SELECT :Page, :PageIndex, ':Missing'", new Dictionary<string, object?>
         {
             [":Page"] = ":PageIndex", [":PageIndex"] = 12, [":Missing"] = 42
         });
@@ -78,7 +78,7 @@ public sealed class SqlTemplateValueTests
     [InlineData(":名")]
     public void NamedValues_RequireExplicitAsciiNames(string key)
     {
-        var ex = Assert.Throws<SqlMcpException>(() => SqlMetadataService.ApplySqlTemplateValues(
+        var ex = Assert.Throws<SqlMcpException>(() => SqlParameters.ApplySqlTemplateValues(
             "SELECT 1", new Dictionary<string, object?> { [key] = 1 }));
         Assert.Equal(ErrorCodes.ConfigInvalid, ex.ErrorCode);
     }
@@ -86,7 +86,7 @@ public sealed class SqlTemplateValueTests
     [Fact]
     public void ExpandedSql_CannotExecuteProcedures()
     {
-        var application = SqlMetadataService.ApplySqlTemplateValues("SELECT :Value WHERE {0};",
+        var application = SqlParameters.ApplySqlTemplateValues("SELECT :Value WHERE {0};",
             new Dictionary<string, object?> { [":Value"] = 1, ["0"] = "1=1; EXEC dbo.BusinessProcedure" });
         var guard = new ReadonlySqlGuard(new Configuration.SqlServerMcpOptions
         {

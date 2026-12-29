@@ -7,7 +7,7 @@ using SqlServerMcp.Features;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
-using Module = SqlServerMcp.Sql.SqlMetadataService.ModuleDefinitionInfo;
+using Module = SqlServerMcp.Sql.ModuleDefinitionInfo;
 
 namespace SqlServerMcp.Tests;
 
@@ -165,7 +165,7 @@ public sealed class ModuleCompareServiceTests
     public async Task PropagatesReadErrorsAndCancellationWithoutStartingTheRightRead()
     {
         var target = SqlServerRouterTests.Router().Lookup("dev", "Test");
-        var failure = SqlMetadataService.BuildModuleDefinitionUnavailableException("dbo", "P", false, false);
+        var failure = ModuleOutline.BuildModuleDefinitionUnavailableException("dbo", "P", false, false);
         using var cancellation = new CancellationTokenSource();
         var reads = 0;
         Task<object> Compare(CancellationToken token) => CompareWithReaderAsync(

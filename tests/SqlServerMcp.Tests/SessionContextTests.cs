@@ -20,7 +20,7 @@ public sealed class SessionContextTests
             values.Add($"key{values.Count}", false);
         }
 
-        var context = SqlMetadataService.ValidateSessionContext(values)!;
+        var context = SqlParameters.ValidateSessionContext(values)!;
         Assert.Equal(20, context.Count);
         Assert.Equal(1, context["curr.company.pt_id"]);
         Assert.Equal("张三", context["user"]);
@@ -52,7 +52,7 @@ public sealed class SessionContextTests
 
     private static void Reject(Dictionary<string, object?> values)
     {
-        var ex = Assert.Throws<SqlMcpException>(() => SqlMetadataService.ValidateSessionContext(values));
+        var ex = Assert.Throws<SqlMcpException>(() => SqlParameters.ValidateSessionContext(values));
         Assert.Equal(ErrorCodes.ConfigInvalid, ex.ErrorCode);
     }
 

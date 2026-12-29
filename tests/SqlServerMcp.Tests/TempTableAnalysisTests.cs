@@ -26,7 +26,7 @@ public sealed class TempTableAnalysisTests
                                   END
                                   """;
 
-        var analysis = SqlMetadataService.AnalyzeTempTables(definition);
+        var analysis = TemporaryTables.AnalyzeTempTables(definition);
 
         Assert.Equal(2, analysis.TempTables.Length);
         var plan = analysis.TempTables.Single(table => table.Name == "#Plan");
@@ -51,7 +51,7 @@ public sealed class TempTableAnalysisTests
                                   UPDATE #Result SET Name = N'x';
                                   """;
 
-        var analysis = SqlMetadataService.AnalyzeTempTables(definition);
+        var analysis = TemporaryTables.AnalyzeTempTables(definition);
 
         var result = Assert.Single(analysis.TempTables);
         Assert.Equal("#Result", result.Name);
@@ -96,7 +96,7 @@ public sealed class TempTableAnalysisTests
                                   END
                                   """;
 
-        var analysis = SqlMetadataService.AnalyzeTempTables(definition);
+        var analysis = TemporaryTables.AnalyzeTempTables(definition);
 
         var plan = analysis.TempTables.Single(table => table.Name == "#Plan");
         Assert.Contains(plan.References, reference =>

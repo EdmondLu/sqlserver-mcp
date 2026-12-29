@@ -2,7 +2,7 @@ using Microsoft.SqlServer.TransactSql.ScriptDom;
 using SqlServerMcp.Core;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
-using ModuleDefinitionInfo = SqlServerMcp.Sql.SqlMetadataService.ModuleDefinitionInfo;
+using ModuleDefinitionInfo = SqlServerMcp.Sql.ModuleDefinitionInfo;
 
 namespace SqlServerMcp.Features.Validation;
 
@@ -21,7 +21,7 @@ internal static class ModuleCompareService
         MetadataIdentifier.Validate(leftObject.Name, nameof(name));
         MetadataIdentifier.Validate(rightObject.Schema, nameof(otherSchema));
         MetadataIdentifier.Validate(rightObject.Name, nameof(otherName));
-        var diffOptions = SqlMetadataService.BuildDiffOutputOptions(3, diffMode, maxHunks, maxDiffLinesPerSide);
+        var diffOptions = ModuleDiff.BuildDiffOutputOptions(3, diffMode, maxHunks, maxDiffLinesPerSide);
 
         var leftModule = await left.ReadModuleAsync(leftObject.Schema, leftObject.Name, cancellationToken);
         // Preserve compare_modules' case-insensitive reuse, distinct from batch metadata reads.
@@ -33,15 +33,15 @@ internal static class ModuleCompareService
             ? leftModule
             : await right.ReadModuleAsync(rightObject.Schema, rightObject.Name, cancellationToken);
 
-        if (leftModule.Definition.Length > SqlMetadataService.MaxCompareFileBytes / 2
-            || rightModule.Definition.Length > SqlMetadataService.MaxCompareFileBytes / 2)
+        if (leftModule.Definition.Length > ModuleComparison.MaxCompareFileBytes / 2
+            || rightModule.Definition.Length > ModuleComparison.MaxCompareFileBytes / 2)
         {
             throw new SqlMcpException(ErrorCodes.ResultTooLarge, "Module definition exceeds the comparison size limit.");
         }
 
         var match = CompareModuleDefinitionTexts(leftModule.Definition, rightModule.Definition, ignoreDeclaredName);
         // Diff the original source so reported line numbers remain valid even for multiline identifiers.
-        var diff = SqlMetadataService.BuildLineDiff(leftModule.Definition, rightModule.Definition, diffOptions);
+        var diff = ModuleDiff.BuildLineDiff(leftModule.Definition, rightModule.Definition, diffOptions);
         var result = new
         {
             left = Describe(left, leftObject.Database, leftModule),
@@ -83,7 +83,7 @@ internal static class ModuleCompareService
         module.Name,
         module.Type,
         module.ModifyDate,
-        sha256 = SqlMetadataService.ComputeSha256Hex(module.Definition)
+        sha256 = SqlText.ComputeSha256Hex(module.Definition)
     };
 
     internal static ModuleTextMatch CompareModuleDefinitionTexts(string left, string right, bool ignoreDeclaredName)
@@ -92,10 +92,10 @@ internal static class ModuleCompareService
         var normalizedRight = ignoreDeclaredName ? ReplaceDeclaredModuleName(right) : right;
         return new ModuleTextMatch(
             string.Equals(left, right, StringComparison.Ordinal),
-            string.Equals(SqlMetadataService.NormalizeSqlModuleTextForComparison(normalizedLeft),
-                SqlMetadataService.NormalizeSqlModuleTextForComparison(normalizedRight), StringComparison.Ordinal),
-            string.Equals(SqlMetadataService.NormalizeSqlModuleTokens(normalizedLeft, false),
-                SqlMetadataService.NormalizeSqlModuleTokens(normalizedRight, false), StringComparison.Ordinal),
+            string.Equals(ModuleText.NormalizeSqlModuleTextForComparison(normalizedLeft),
+                ModuleText.NormalizeSqlModuleTextForComparison(normalizedRight), StringComparison.Ordinal),
+            string.Equals(ModuleText.NormalizeSqlModuleTokens(normalizedLeft, false),
+                ModuleText.NormalizeSqlModuleTokens(normalizedRight, false), StringComparison.Ordinal),
             ignoreDeclaredName);
     }
 

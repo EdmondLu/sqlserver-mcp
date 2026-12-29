@@ -9,8 +9,8 @@ using SqlServerMcp.Core;
 using SqlServerMcp.Features;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
-using SqlServerMcp.Sql;
 using SqlServerMcp.Mcp;
+using SqlServerMcp.Sql;
 
 namespace SqlServerMcp.Tests;
 
@@ -94,7 +94,7 @@ public sealed class SqlFileExecutionTests : IDisposable
             await File.WriteAllTextAsync(_path, sql);
         }
 
-        var input = new SqlMetadataService.SqlInput(file ? null : sql, file ? _path : " ");
+        var input = new SqlInput(file ? null : sql, file ? _path : " ");
         var (resolved, _) = await input.ResolveAsync(default);
         Assert.Equal(sql, resolved);
         var payload = JsonSerializer.SerializeToElement(input.WithAdvice(new { rowCount = 1 }), JsonResponse.Options);
@@ -130,10 +130,10 @@ public sealed class SqlFileExecutionTests : IDisposable
         const string sql = "SELECT :Page;";
         var values = new Dictionary<string, object?> { [":Page"] = "1".PadRight(4500) };
         var context = new Dictionary<string, object?> { ["curr.company.pt_id"] = 123 };
-        var input = new SqlMetadataService.SqlInput(sql, null);
+        var input = new SqlInput(sql, null);
         var (resolved, _) = await input.ResolveAsync(default, values);
         Assert.True(resolved.Length > 4000);
-        var result = SqlMetadataService.BuildReadonlyQueryResult([], [], true, null, "next", true, 0, [],
+        var result = QueryResults.BuildReadonlyQueryResult([], [], true, null, "next", true, 0, [],
             1, 100, 1, 0, "maxRows", null, input.InlineSql!, null, [], 1, templateValues: values, sessionContext: context);
         var payload = JsonSerializer.SerializeToElement(input.WithAdvice(result), JsonResponse.Options);
         Assert.False(payload.TryGetProperty("advice", out _));
@@ -212,11 +212,11 @@ public sealed class SqlFileExecutionTests : IDisposable
         };
         const string sql = "SELECT N'测试' AS label ORDER BY label;";
         await File.WriteAllTextAsync(_path, sql, encoding);
-        var input = new SqlMetadataService.SqlInput(null, _path);
+        var input = new SqlInput(null, _path);
         var (text, source) = await input.ResolveAsync(default);
         Assert.Equal(sql, text);
         Assert.Equal(sql, input.Text);
-        var result = SqlMetadataService.BuildReadonlyQueryResult([], [], true, null, "next", true, 0, [],
+        var result = QueryResults.BuildReadonlyQueryResult([], [], true, null, "next", true, 0, [],
             1, 100, 1, 0, "maxRows", null, text, null, [], 1, source, "compact", true, 40);
         var json = JsonSerializer.SerializeToElement(result, JsonResponse.Options);
         Assert.DoesNotContain(sql, json.GetRawText());
@@ -258,10 +258,10 @@ public sealed class SqlFileExecutionTests : IDisposable
     public void FilePlan_RemovesStatementTextBeforeReturningXmlOrSummary()
     {
         const string plan = """<ShowPlanXML xmlns="urn:plan"><StmtSimple StatementText="SELECT 123" StatementType="SELECT" /></ShowPlanXML>""";
-        var clean = SqlMetadataService.RemoveShowplanStatementText(plan);
+        var clean = ShowplanSummaryBuilder.RemoveShowplanStatementText(plan);
         Assert.DoesNotContain("SELECT 123", clean);
         Assert.Contains("StatementType", clean);
-        Assert.DoesNotContain("SELECT 123", JsonResponse.Success(SqlMetadataService.SummarizeShowplanXml([clean])));
+        Assert.DoesNotContain("SELECT 123", JsonResponse.Success(ShowplanSummaryBuilder.SummarizeShowplanXml([clean])));
     }
 
     [Theory]
@@ -310,8 +310,8 @@ public sealed class SqlFileExecutionTests : IDisposable
     [Fact]
     public void ReadOnlyAliasesUseCanonicalFormatsWithoutChangingDefaults()
     {
-        Assert.Equal("objects", SqlMetadataService.NormalizeRowFormat(null));
-        Assert.Equal("compact", SqlMetadataService.NormalizeRowFormat("array"));
+        Assert.Equal("objects", QueryResults.NormalizeRowFormat(null));
+        Assert.Equal("compact", QueryResults.NormalizeRowFormat("array"));
         Assert.Equal("summary", TsqlValidation.NormalizeValidationDetailLevel(null));
         Assert.Equal("full", TsqlValidation.NormalizeValidationDetailLevel("detailed"));
         Assert.Throws<SqlMcpException>(() => TsqlValidation.NormalizeValidationDetailLevel("invalid"));

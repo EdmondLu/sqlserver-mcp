@@ -2,13 +2,14 @@ using System.Data;
 using System.Data.Common;
 using Microsoft.Data.SqlClient;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.DataAccess;
 
 namespace SqlServerMcp.Sql;
 
 internal enum QueryReadMode { Query, Batch, Showplan, Lob }
 
 internal sealed record ReadonlyQueryCommand(
-    QueryReadMode Mode, string Sql, IReadOnlyList<SqlMetadataService.UserSqlParameterSpec> Parameters,
+    QueryReadMode Mode, string Sql, IReadOnlyList<UserSqlParameterSpec> Parameters,
     int TimeoutSeconds, IReadOnlyDictionary<string, object?>? SessionContext = null);
 
 internal readonly record struct QueryArgument(string Name, SqlDbType Type, object? Value, int? Size = null);

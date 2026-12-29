@@ -13,7 +13,7 @@ public sealed class BatchModuleReadTests
     private const string Op = "get_module_definition";
     private int _reads;
 
-    private async Task<SqlMetadataService.ModuleDefinitionInfo> Load(string schema, string name, CancellationToken ct)
+    private async Task<ModuleDefinitionInfo> Load(string schema, string name, CancellationToken ct)
     {
         var read = Interlocked.Increment(ref _reads);
         await Task.Yield();

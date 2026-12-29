@@ -9,7 +9,7 @@ public sealed class ModuleFileDiffTests
     {
         const string text = "CREATE PROC dbo.Sample\nAS\nSELECT 1";
 
-        var diff = SqlMetadataService.BuildLineDiff(text, text, 2);
+        var diff = ModuleDiff.BuildLineDiff(text, text, 2);
 
         Assert.True(diff.Equal);
         Assert.Null(diff.FirstDifferentLine);
@@ -35,7 +35,7 @@ public sealed class ModuleFileDiffTests
                                 SELECT C = 3
                                 """;
 
-        var diff = SqlMetadataService.BuildLineDiff(databaseDefinition, fileText, 1);
+        var diff = ModuleDiff.BuildLineDiff(databaseDefinition, fileText, 1);
 
         Assert.False(diff.Equal);
         Assert.Equal(4, diff.FirstDifferentLine);
@@ -69,7 +69,7 @@ public sealed class ModuleFileDiffTests
                                 SELECT C = 3
                                 """;
 
-        var diff = SqlMetadataService.BuildLineDiff(
+        var diff = ModuleDiff.BuildLineDiff(
             databaseDefinition,
             fileText,
             contextLines: 1,
@@ -85,7 +85,7 @@ public sealed class ModuleFileDiffTests
         Assert.Equal(5, hunk.DatabaseEndLine);
         Assert.Empty(hunk.DatabaseLines);
         Assert.Empty(hunk.FileLines);
-        Assert.Equal(new(1, 1, 0), SqlMetadataService.BuildChangedLineSummary(diff));
+        Assert.Equal(new(1, 1, 0), ModuleDiff.BuildChangedLineSummary(diff));
     }
 
     [Fact]
@@ -103,14 +103,14 @@ public sealed class ModuleFileDiffTests
 
         var databaseDefinition = string.Join('\n', databaseLines);
         var fileText = string.Join('\n', fileLines);
-        var diff = SqlMetadataService.BuildLineDiff(
+        var diff = ModuleDiff.BuildLineDiff(
             databaseDefinition,
             fileText,
             contextLines: 0,
             diffMode: "compact",
             maxHunks: 1,
             maxDiffLinesPerSide: 1);
-        var risk = SqlMetadataService.BuildModuleDeploymentRisk(
+        var risk = ModuleRisk.BuildModuleDeploymentRisk(
             databaseDefinition,
             fileText,
             "body_changed",
@@ -153,7 +153,7 @@ public sealed class ModuleFileDiffTests
                                 GO
                                 """;
 
-        var diff = SqlMetadataService.BuildLineDiff(databaseDefinition, fileText, 1);
+        var diff = ModuleDiff.BuildLineDiff(databaseDefinition, fileText, 1);
 
         Assert.False(diff.Equal);
         Assert.False(diff.Truncated);
@@ -182,9 +182,9 @@ public sealed class ModuleFileDiffTests
                                 GO
                                 """;
 
-        var databaseNormalized = SqlMetadataService.NormalizeSqlModuleTextForComparison(databaseDefinition);
-        var fileNormalized = SqlMetadataService.NormalizeSqlModuleTextForComparison(fileText);
-        var firstBodyDifference = SqlMetadataService.FindFirstBodyDifference(databaseDefinition, fileText);
+        var databaseNormalized = ModuleText.NormalizeSqlModuleTextForComparison(databaseDefinition);
+        var fileNormalized = ModuleText.NormalizeSqlModuleTextForComparison(fileText);
+        var firstBodyDifference = ModuleText.FindFirstBodyDifference(databaseDefinition, fileText);
 
         Assert.Equal(databaseNormalized, fileNormalized);
         Assert.Null(firstBodyDifference);
@@ -212,17 +212,17 @@ public sealed class ModuleFileDiffTests
                                 GO
                                 """;
 
-        var databaseBody = SqlMetadataService.NormalizeSqlModuleTextForComparison(databaseDefinition);
-        var fileBody = SqlMetadataService.NormalizeSqlModuleTextForComparison(fileText);
-        var databaseSemantic = SqlMetadataService.NormalizeSqlModuleTokens(databaseDefinition, includeComments: false);
-        var fileSemantic = SqlMetadataService.NormalizeSqlModuleTokens(fileText, includeComments: false);
+        var databaseBody = ModuleText.NormalizeSqlModuleTextForComparison(databaseDefinition);
+        var fileBody = ModuleText.NormalizeSqlModuleTextForComparison(fileText);
+        var databaseSemantic = ModuleText.NormalizeSqlModuleTokens(databaseDefinition, includeComments: false);
+        var fileSemantic = ModuleText.NormalizeSqlModuleTokens(fileText, includeComments: false);
 
         Assert.Equal(databaseBody, fileBody);
         Assert.Equal(databaseSemantic, fileSemantic);
-        Assert.Null(SqlMetadataService.FindFirstBodyDifference(databaseDefinition, fileText));
+        Assert.Null(ModuleText.FindFirstBodyDifference(databaseDefinition, fileText));
         Assert.Equal(
             "wrapper_only",
-            SqlMetadataService.ClassifyModuleFileDifference(
+            ModuleComparison.ClassifyModuleFileDifference(
                 exactMatch: false,
                 bodyMatch: databaseBody == fileBody,
                 semanticMatch: databaseSemantic == fileSemantic,
@@ -250,14 +250,14 @@ public sealed class ModuleFileDiffTests
                                """;
 
         Assert.Equal(
-            SqlMetadataService.NormalizeSqlModuleTokens(left, includeComments: false),
-            SqlMetadataService.NormalizeSqlModuleTokens(right, includeComments: false));
+            ModuleText.NormalizeSqlModuleTokens(left, includeComments: false),
+            ModuleText.NormalizeSqlModuleTokens(right, includeComments: false));
         Assert.NotEqual(
-            SqlMetadataService.NormalizeSqlModuleTokens(left, includeComments: true),
-            SqlMetadataService.NormalizeSqlModuleTokens(right, includeComments: true));
+            ModuleText.NormalizeSqlModuleTokens(left, includeComments: true),
+            ModuleText.NormalizeSqlModuleTokens(right, includeComments: true));
         Assert.NotEqual(
-            SqlMetadataService.NormalizeSqlModuleTokens(left, includeComments: false),
-            SqlMetadataService.NormalizeSqlModuleTokens(changed, includeComments: false));
+            ModuleText.NormalizeSqlModuleTokens(left, includeComments: false),
+            ModuleText.NormalizeSqlModuleTokens(changed, includeComments: false));
     }
 
     [Theory]
@@ -271,7 +271,7 @@ public sealed class ModuleFileDiffTests
         bool expectedIndexes,
         bool expectedDefaults)
     {
-        var preset = SqlMetadataService.BuildDescribeTablePreset(input);
+        var preset = TableDescription.BuildDescribeTablePreset(input);
 
         Assert.Equal(expectedMode, preset.Mode);
         Assert.Equal(expectedIndexes, preset.IncludeIndexes);
@@ -287,7 +287,7 @@ public sealed class ModuleFileDiffTests
             new Dictionary<string, object?> { ["name"] = "bill_no" }
         ];
 
-        var selection = SqlMetadataService.BuildDescribeColumnSelection(
+        var selection = TableDescription.BuildDescribeColumnSelection(
             [" ID ", "missing_column", "bill_no", "id"],
             returnedColumns);
 
@@ -303,17 +303,17 @@ public sealed class ModuleFileDiffTests
     [Fact]
     public void BuildDescribeColumnSelection_AllMissingEmptyAndAllMatchedAreExplicit()
     {
-        var missing = SqlMetadataService.BuildDescribeColumnSelection(["stale", "STALE", "", null!], []);
+        var missing = TableDescription.BuildDescribeColumnSelection(["stale", "STALE", "", null!], []);
         Assert.NotNull(missing);
         Assert.Equal(["stale"], missing.Missing);
         Assert.Empty(missing.Matched);
         Assert.False(missing.AllMatched);
         Assert.Equal(0, missing.ReturnedCount);
         object[] columns = [new Dictionary<string, object?> { ["name"] = "Id" }];
-        Assert.Null(SqlMetadataService.BuildDescribeColumnSelection(null, columns));
-        Assert.Null(SqlMetadataService.BuildDescribeColumnSelection([], columns));
-        Assert.Null(SqlMetadataService.BuildDescribeColumnSelection([" ", "", null!], columns));
-        var matched = SqlMetadataService.BuildDescribeColumnSelection(["id", "ID"], columns);
+        Assert.Null(TableDescription.BuildDescribeColumnSelection(null, columns));
+        Assert.Null(TableDescription.BuildDescribeColumnSelection([], columns));
+        Assert.Null(TableDescription.BuildDescribeColumnSelection([" ", "", null!], columns));
+        var matched = TableDescription.BuildDescribeColumnSelection(["id", "ID"], columns);
         Assert.True(matched!.AllMatched);
         Assert.Equal(1, matched.ReturnedCount);
         Assert.Empty(matched.Missing);
@@ -335,7 +335,7 @@ public sealed class ModuleFileDiffTests
     {
         Assert.Equal(
             expected,
-            SqlMetadataService.ClassifyModuleFileDifference(
+            ModuleComparison.ClassifyModuleFileDifference(
                 exactMatch,
                 bodyMatch,
                 semanticMatch,
@@ -361,21 +361,21 @@ public sealed class ModuleFileDiffTests
                                 GO
                                 """;
 
-        var firstBodyDifference = SqlMetadataService.FindFirstBodyDifference(databaseDefinition, fileText);
+        var firstBodyDifference = ModuleText.FindFirstBodyDifference(databaseDefinition, fileText);
 
         Assert.NotNull(firstBodyDifference);
         Assert.Equal(3, firstBodyDifference.BodyLine);
         Assert.Equal(3, firstBodyDifference.DatabaseLine);
         Assert.Equal(7, firstBodyDifference.FileLine);
 
-        var diff = SqlMetadataService.BuildLineDiff(
+        var diff = ModuleDiff.BuildLineDiff(
             databaseDefinition,
             fileText,
             contextLines: 1,
             diffMode: "summary",
             maxHunks: null,
             maxDiffLinesPerSide: null);
-        var nextActions = SqlMetadataService.BuildModuleCompareNextActions(firstBodyDifference, diff);
+        var nextActions = ModuleComparison.BuildModuleCompareNextActions(firstBodyDifference, diff);
 
         Assert.Contains(nextActions, action => action.Contains("database line 3", StringComparison.Ordinal)
                                                && action.Contains("local file line 7", StringComparison.Ordinal));

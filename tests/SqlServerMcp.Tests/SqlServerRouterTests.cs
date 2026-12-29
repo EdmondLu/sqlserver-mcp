@@ -4,9 +4,7 @@ using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Features;
 using SqlServerMcp.Features.Batch;
-using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
-using SqlServerMcp.Management;
 using SqlServerMcp.Mcp;
 using SqlServerMcp.Sql;
 
@@ -95,7 +93,7 @@ public sealed class SqlServerRouterTests
                 await Task.Yield();
                 calls.Add(backend.ConnectionName);
                 var value = backend.IsSameTarget(left.ModuleComparison) ? 1 : 2;
-                return new SqlMetadataService.ModuleDefinitionInfo(schema, name, "procedure", "SQL_STORED_PROCEDURE",
+                return new ModuleDefinitionInfo(schema, name, "procedure", "SQL_STORED_PROCEDURE",
                     DateTime.UnixEpoch, DateTime.UnixEpoch, true, false, $"CREATE PROCEDURE dbo.p AS SELECT {value};");
             });
         Assert.Equal(new[] { "dev", "live" }, calls);

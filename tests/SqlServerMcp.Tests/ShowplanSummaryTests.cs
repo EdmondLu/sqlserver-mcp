@@ -50,7 +50,7 @@ public sealed class ShowplanSummaryTests
                            </ShowPlanXML>
                            """;
 
-        var summary = SqlMetadataService.SummarizeShowplanXml([xml]);
+        var summary = ShowplanSummaryBuilder.SummarizeShowplanXml([xml]);
 
         Assert.Equal(1, summary.StatementCount);
         Assert.Equal(3.14m, summary.EstimatedTotalSubtreeCost);
@@ -95,7 +95,7 @@ public sealed class ShowplanSummaryTests
     [Fact]
     public void SummarizeShowplanXml_ReturnsParseErrorsWithoutThrowing()
     {
-        var summary = SqlMetadataService.SummarizeShowplanXml(["<not xml"]);
+        var summary = ShowplanSummaryBuilder.SummarizeShowplanXml(["<not xml"]);
 
         Assert.Single(summary.ParseErrors);
         Assert.Empty(summary.Risks);
@@ -141,7 +141,7 @@ public sealed class ShowplanSummaryTests
                            </ShowPlanXML>
                            """;
 
-        var summary = SqlMetadataService.SummarizeShowplanXml([xml]);
+        var summary = ShowplanSummaryBuilder.SummarizeShowplanXml([xml]);
 
         Assert.Equal(1, summary.OperatorCounts.ImplicitConversionCount);
         Assert.Equal(0, summary.OperatorCounts.ColumnSideImplicitConversionCount);

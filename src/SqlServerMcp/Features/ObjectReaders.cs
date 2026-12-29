@@ -1,6 +1,6 @@
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
-using ModuleDefinitionInfo = SqlServerMcp.Sql.SqlMetadataService.ModuleDefinitionInfo;
+using ModuleDefinitionInfo = SqlServerMcp.Sql.ModuleDefinitionInfo;
 
 namespace SqlServerMcp.Features;
 

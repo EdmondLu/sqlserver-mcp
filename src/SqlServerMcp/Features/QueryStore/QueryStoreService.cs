@@ -202,7 +202,7 @@ internal sealed class QueryStoreService(SqlMetadataService source, IReadonlyQuer
                 "Query Store plan exceeds the bounded local XML analysis limit.",
                 $"Plan bytes: {plan.planBytes}; limit: {maxPlanBytes}. No partial XML was parsed.");
         }
-        var summary = plan.xml is null ? null : SqlMetadataService.SummarizeShowplanXml([plan.xml]);
+        var summary = plan.xml is null ? null : ShowplanSummaryBuilder.SummarizeShowplanXml([plan.xml]);
         var result = new
         {
             status = summary is null ? "unavailable" : summary.ParseErrors.Length > 0 ? "invalid_plan" : "available",

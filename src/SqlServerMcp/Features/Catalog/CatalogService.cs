@@ -2,8 +2,12 @@ using System.Globalization;
 using System.Text.Json;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
-using static SqlServerMcp.Sql.SqlMetadataService;
 using static SqlServerMcp.Core.SearchPaging;
+using static SqlServerMcp.Core.SqlText;
+using static SqlServerMcp.Sql.ObjectModels;
+using static SqlServerMcp.Sql.ObjectNames;
+using static SqlServerMcp.Sql.TableDescription;
+using static SqlServerMcp.Sql.UsageSearch;
 
 namespace SqlServerMcp.Features.Catalog;
 

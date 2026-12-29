@@ -1,4 +1,5 @@
-using static SqlServerMcp.Sql.SqlMetadataService;
+using SqlServerMcp.Sql;
+using static SqlServerMcp.Sql.TableDescription;
 
 namespace SqlServerMcp.Features;
 

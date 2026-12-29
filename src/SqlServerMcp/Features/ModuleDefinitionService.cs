@@ -1,4 +1,7 @@
-using static SqlServerMcp.Sql.SqlMetadataService;
+using SqlServerMcp.Sql;
+using static SqlServerMcp.Sql.ModuleOutline;
+using static SqlServerMcp.Sql.ModuleSlices;
+using static SqlServerMcp.Sql.TemporaryTables;
 
 namespace SqlServerMcp.Features;
 

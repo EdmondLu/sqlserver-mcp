@@ -1,8 +1,8 @@
 using System.ComponentModel;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
-using SqlServerMcp.Core;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Features;
 using SqlServerMcp.Sql;
 
@@ -94,7 +94,7 @@ internal static class QueryTools
         [Description(SessionHelp)] Dictionary<string, object?>? sessionContext = null)
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("run_readonly_query"));
-        var input = new SqlMetadataService.SqlInput(sql, sqlFile);
+        var input = new SqlInput(sql, sqlFile);
         return call.RunAsync(() => call.Target.Metadata.Queries.RunReadonlyQueryCoreAsync(input,
             parameters, maxRows, cursor, cancellationToken, timeoutSeconds, includeColumnTypes, rowFormat,
             templateValues, sessionContext), sql: sql, resolvedSql: () => input.Text);
@@ -115,7 +115,7 @@ internal static class QueryTools
         [Description(SessionHelp)] Dictionary<string, object?>? sessionContext = null)
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("run_readonly_batch"));
-        var input = new SqlMetadataService.SqlInput(sql, sqlFile);
+        var input = new SqlInput(sql, sqlFile);
         return call.RunAsync(() => call.Target.Metadata.Queries.RunReadonlyBatchCoreAsync(input,
             parameters, maxRows, cancellationToken, timeoutSeconds, includeColumnTypes, rowFormat,
             templateValues, sessionContext), sql: sql, resolvedSql: () => input.Text);
@@ -132,7 +132,7 @@ internal static class QueryTools
         [Description(SessionHelp)] Dictionary<string, object?>? sessionContext = null)
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("describe_query_result"));
-        var input = new SqlMetadataService.SqlInput(sql, sqlFile);
+        var input = new SqlInput(sql, sqlFile);
         return call.RunAsync(() => call.Target.Metadata.Queries.DescribeQueryResultCoreAsync(input,
             parameters, templateValues, cancellationToken, sessionContext), sql: sql, resolvedSql: () => input.Text);
     }
@@ -144,7 +144,7 @@ internal static class QueryTools
         Dictionary<string, object?>? sessionContext = null, CancellationToken cancellationToken = default)
     {
         var call = ToolInvocation.Get(context, ToolPolicy.For("explain_query_plan"));
-        var input = new SqlMetadataService.SqlInput(sql, sqlFile);
+        var input = new SqlInput(sql, sqlFile);
         return call.RunAsync(() => call.Target.Metadata.Queries.ExplainQueryPlanCoreAsync(input,
             includeXml, cancellationToken, timeoutSeconds, templateValues, sessionContext), sql: sql, resolvedSql: () => input.Text);
     }

@@ -5,7 +5,10 @@ using SqlServerMcp.Features.Catalog;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
-using static SqlServerMcp.Sql.SqlMetadataService;
+using static SqlServerMcp.Core.SqlText;
+using static SqlServerMcp.Sql.ModuleDiff;
+using static SqlServerMcp.Sql.ModuleOutline;
+using static SqlServerMcp.Sql.TableDescription;
 
 namespace SqlServerMcp.Features.Batch;
 

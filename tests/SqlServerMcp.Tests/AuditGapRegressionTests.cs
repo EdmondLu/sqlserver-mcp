@@ -2,8 +2,8 @@ using System.Text.Json;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Core.Validation;
-using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Features.Diagnostics;
+using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
 using SqlServerMcp.Sql;
@@ -270,7 +270,7 @@ public sealed class AuditGapRegressionTests
         object[] cols = [new { name = "Id", sqlType = "int", isNullable = false }];
         Dictionary<string, object?>[] rows = [new(StringComparer.OrdinalIgnoreCase) { ["Id"] = 1 }];
 
-        var queryResult = SqlMetadataService.BuildReadonlyQueryResult(
+        var queryResult = QueryResults.BuildReadonlyQueryResult(
             cols,
             rows,
             truncated: true,
@@ -299,7 +299,7 @@ public sealed class AuditGapRegressionTests
             Assert.Equal(JsonValueKind.Null, root.GetProperty("resultInfo").GetProperty("sections").ValueKind);
         }
 
-        var singleBatchResult = SqlMetadataService.BuildReadonlyBatchResult(
+        var singleBatchResult = QueryResults.BuildReadonlyBatchResult(
             cols,
             rows,
             [new { resultSetIndex = 0, columns = cols, rows, rowCount = 1 }],
@@ -331,7 +331,7 @@ public sealed class AuditGapRegressionTests
             Assert.Equal(JsonValueKind.Null, root.GetProperty("resultInfo").GetProperty("sections").ValueKind);
         }
 
-        var multiBatchResult = SqlMetadataService.BuildReadonlyBatchResult(
+        var multiBatchResult = QueryResults.BuildReadonlyBatchResult(
             cols,
             rows,
             [
@@ -417,10 +417,10 @@ public sealed class AuditGapRegressionTests
     public async Task Round4_ModuleLimit_BuildIdentity_ReadLobOffset_AndTableScopedColumnSuggestions()
     {
         // 1. get_module_definition limit is null for full definitions, and clamped for sliced requests.
-        Assert.Null(SqlMetadataService.GetModuleDefinitionEffectiveLimit("full", 500));
-        Assert.Equal(500, SqlMetadataService.GetModuleDefinitionEffectiveLimit("line_range", 500));
-        Assert.Equal(500, SqlMetadataService.GetModuleDefinitionEffectiveLimit("keyword", 500));
-        Assert.Equal(5000, SqlMetadataService.GetModuleDefinitionEffectiveLimit("keywords", 9000));
+        Assert.Null(ModuleSlices.GetModuleDefinitionEffectiveLimit("full", 500));
+        Assert.Equal(500, ModuleSlices.GetModuleDefinitionEffectiveLimit("line_range", 500));
+        Assert.Equal(500, ModuleSlices.GetModuleDefinitionEffectiveLimit("keyword", 500));
+        Assert.Equal(5000, ModuleSlices.GetModuleDefinitionEffectiveLimit("keywords", 9000));
 
         // 2. health_check build identification exposes startup assembly SHA-256 and informational version.
         var sha256 = HealthCheckService.GetLoadedAssemblySha256();
@@ -459,7 +459,7 @@ public sealed class AuditGapRegressionTests
         Assert.Equal(1, host.CredentialReads);
 
         // 4. Error 207 column suggestions extract SQL table scope, strictly exclude unrelated tables, and inline compact columns on insufficient match.
-        var refs = SqlMetadataService.ExtractReferencedObjectNames(
+        var refs = ErrorReferences.ExtractReferencedObjectNames(
             """
             WITH cte AS (SELECT id FROM #tmp)
             SELECT A.id, A.publish_status
@@ -469,7 +469,7 @@ public sealed class AuditGapRegressionTests
             """);
         Assert.Equal([(null, "dbo", "AppForm")], refs);
 
-        var ranked = SqlMetadataService.RankColumnSuggestions(
+        var ranked = ColumnSuggestions.RankColumnSuggestions(
             "publish_status",
             [
                 (null, "dbo", "UserSessions", "publish_status"),
@@ -487,7 +487,7 @@ public sealed class AuditGapRegressionTests
         Assert.DoesNotContain("dbo.UserSessions.status", ranked);
         Assert.DoesNotContain("dbo.UserSessions.publish_status", ranked);
 
-        var noMatchOnRefTable = SqlMetadataService.RankColumnSuggestions(
+        var noMatchOnRefTable = ColumnSuggestions.RankColumnSuggestions(
             "publish_status",
             [
                 (null, "dbo", "UserSessions", "publish_status"),
@@ -548,7 +548,7 @@ public sealed class AuditGapRegressionTests
             FROM LogRows;
             SELECT id FROM dbo.OtherTable;
             """;
-        Assert.Equal([(null, "dbo", table)], SqlMetadataService.ExtractReferencedObjectNames(sql, line));
+        Assert.Equal([(null, "dbo", table)], ErrorReferences.ExtractReferencedObjectNames(sql, line));
     }
 
     [Theory]
@@ -568,7 +568,7 @@ public sealed class AuditGapRegressionTests
             ELSE
                 SELECT bad FROM dbo.Selected;
             """;
-        Assert.Equal([(null, "dbo", table)], SqlMetadataService.ExtractReferencedObjectNames(sql, line));
+        Assert.Equal([(null, "dbo", table)], ErrorReferences.ExtractReferencedObjectNames(sql, line));
     }
 
     [Theory]
@@ -580,14 +580,14 @@ public sealed class AuditGapRegressionTests
     public void Sql207_NoMatchingStatementFallsBackToScript(int? line)
     {
         const string sql = "SELECT id FROM dbo.A;\n-- gap\nSELECT id FROM dbo.B;";
-        Assert.Equal([(null, "dbo", "A"), (null, "dbo", "B")], SqlMetadataService.ExtractReferencedObjectNames(sql, line));
+        Assert.Equal([(null, "dbo", "A"), (null, "dbo", "B")], ErrorReferences.ExtractReferencedObjectNames(sql, line));
     }
 
     [Fact]
     public void Sql207_SharedLineCannotDisambiguateSiblingStatements()
     {
         const string sql = "SELECT id FROM dbo.A; SELECT missing_column FROM dbo.B;";
-        Assert.Equal([(null, "dbo", "A"), (null, "dbo", "B")], SqlMetadataService.ExtractReferencedObjectNames(sql, 1));
+        Assert.Equal([(null, "dbo", "A"), (null, "dbo", "B")], ErrorReferences.ExtractReferencedObjectNames(sql, 1));
     }
 
     [Fact]
@@ -595,7 +595,7 @@ public sealed class AuditGapRegressionTests
     {
         const string sql = "WITH Logs AS (SELECT id FROM dbo.A) SELECT id FROM Logs;\n"
             + "SELECT missing FROM Logs WHERE message = N'first\nsecond'";
-        Assert.Equal([(null, null, "Logs")], SqlMetadataService.ExtractReferencedObjectNames(sql, 3));
+        Assert.Equal([(null, null, "Logs")], ErrorReferences.ExtractReferencedObjectNames(sql, 3));
     }
 
     [Fact]
@@ -604,7 +604,7 @@ public sealed class AuditGapRegressionTests
         var sql = "SELECT * FROM dbo.pb_web_form;\nSELECT * FROM dbo.WideTable;\n"
             + new string('\n', 35) + "SELECT missing FROM dbo.smSysConfigLogs;";
         var requested = new List<string>();
-        var suggestions = await SqlMetadataService.GetReferencedColumnSuggestionsAsync(
+        var suggestions = await ColumnSuggestions.GetReferencedColumnSuggestionsAsync(
             ["missing"], sql, 38, "MainDb", CreateOptions(), batch =>
             {
                 requested.AddRange(batch.Objects.Select(o => o.Name));
@@ -623,7 +623,7 @@ public sealed class AuditGapRegressionTests
     public async Task Sql207_FallsBackToAllowedScriptObjectsOnlyWhenStatementHasNoVisibleColumns(string statement, int expectedLookups)
     {
         var calls = 0;
-        var suggestions = await SqlMetadataService.GetReferencedColumnSuggestionsAsync(
+        var suggestions = await ColumnSuggestions.GetReferencedColumnSuggestionsAsync(
             ["bad"], "SELECT id FROM dbo.Visible;\n" + statement, 2, "MainDb", CreateOptions(), batch =>
             {
                 Assert.Equal("MainDb", batch.Database);
@@ -658,8 +658,8 @@ public sealed class AuditGapRegressionTests
         Assert.Contains(parameters, p => p.ParameterName == "@refObj1" && Equals(p.Value, "Orders"));
 
         // Even an exact-name column (score 1.0 >= 0.85) from an unrelated table must never leak when referenced scope exists.
-        var refs = SqlMetadataService.ExtractReferencedObjectNames("SELECT exact_col FROM dbo.TargetTable;");
-        var suggestions = SqlMetadataService.RankColumnSuggestions(
+        var refs = ErrorReferences.ExtractReferencedObjectNames("SELECT exact_col FROM dbo.TargetTable;");
+        var suggestions = ColumnSuggestions.RankColumnSuggestions(
             "exact_col",
             [
                 (null, "dbo", "UnrelatedTable", "exact_col"),
@@ -681,15 +681,15 @@ public sealed class AuditGapRegressionTests
                              Invalid column name 'ORDER_NUM'.
                              Could not use view or function 'dbo.v_ignored' because of binding errors.
                              """;
-        Assert.Equal(["order_num", "totally_missing"], SqlMetadataService.ExtractInvalidColumnNames(englishMessage));
+        Assert.Equal(["order_num", "totally_missing"], ErrorReferences.ExtractInvalidColumnNames(englishMessage));
 
         var chineseMessage = "列名 '单据状态' 无效。\r\n列名 '创建时间' 无效。\r\n列名 '单据状态' 无效。";
-        Assert.Equal(["单据状态", "创建时间"], SqlMetadataService.ExtractInvalidColumnNames(chineseMessage));
+        Assert.Equal(["单据状态", "创建时间"], ErrorReferences.ExtractInvalidColumnNames(chineseMessage));
 
         var fallbackMessage = "Unknown column 'alpha_col' and 'beta_col' and 'alpha_col'.";
-        Assert.Equal(["alpha_col", "beta_col"], SqlMetadataService.ExtractInvalidColumnNames(fallbackMessage));
+        Assert.Equal(["alpha_col", "beta_col"], ErrorReferences.ExtractInvalidColumnNames(fallbackMessage));
 
-        var refs = SqlMetadataService.ExtractReferencedObjectNames("SELECT order_num, cust_code, totally_missing FROM dbo.Orders;");
+        var refs = ErrorReferences.ExtractReferencedObjectNames("SELECT order_num, cust_code, totally_missing FROM dbo.Orders;");
         var rows = new (string? Database, string Schema, string ObjectName, string ColumnName)[]
         {
             (null, "dbo", "Orders", "id"),
@@ -700,14 +700,14 @@ public sealed class AuditGapRegressionTests
         };
 
         // When every invalid column has a high-similarity match, return per-column suggestions without dumping full columns.
-        var allMatched = SqlMetadataService.RankColumnSuggestions(["order_num", "cust_code"], rows, refs);
+        var allMatched = ColumnSuggestions.RankColumnSuggestions(["order_num", "cust_code"], rows, refs);
         Assert.Equal(2, allMatched.Length);
         Assert.Contains(allMatched, s => s.StartsWith("Invalid column 'order_num' ->", StringComparison.Ordinal) && s.Contains("dbo.Orders.order_no", StringComparison.Ordinal));
         Assert.Contains(allMatched, s => s.StartsWith("Invalid column 'cust_code' ->", StringComparison.Ordinal) && s.Contains("dbo.Orders.customer_code", StringComparison.Ordinal));
         Assert.DoesNotContain(allMatched, s => s.Contains("columns (", StringComparison.Ordinal));
 
         // When any invalid column misses a high-similarity match, keep matches for the others and inline real columns once.
-        var partialMatch = SqlMetadataService.RankColumnSuggestions(["order_num", "totally_missing"], rows, refs);
+        var partialMatch = ColumnSuggestions.RankColumnSuggestions(["order_num", "totally_missing"], rows, refs);
         Assert.Contains(partialMatch, s => s.StartsWith("Invalid column 'order_num' ->", StringComparison.Ordinal) && s.Contains("dbo.Orders.order_no", StringComparison.Ordinal));
         Assert.Contains("dbo.Orders columns (4): id, order_no, customer_code, usable", partialMatch);
         Assert.DoesNotContain(partialMatch, s => s.Contains("OtherOrders", StringComparison.OrdinalIgnoreCase));
@@ -717,10 +717,10 @@ public sealed class AuditGapRegressionTests
     public void Sql207_InlineColumns_Enforces60ColumnTableThreshold_MultiTableTotalCap_AndWideTableCountHint()
     {
         // Exactly 60 columns -> inline all real columns in order instead of returning Call describe_table.
-        var exact60Rows = Enumerable.Range(1, SqlMetadataService.InlineTableColumnLimit)
+        var exact60Rows = Enumerable.Range(1, ColumnSuggestions.InlineTableColumnLimit)
             .Select(i => ((string?)null, "dbo", "Table60", $"col_{i}"))
             .ToArray();
-        var exact60Suggestions = SqlMetadataService.RankColumnSuggestions(
+        var exact60Suggestions = ColumnSuggestions.RankColumnSuggestions(
             "nonexistent_xyz",
             exact60Rows,
             [(null, "dbo", "Table60")]);
@@ -740,7 +740,7 @@ public sealed class AuditGapRegressionTests
         }
 
         // "user_id" vs "id" scores ~0.536 (>= 0.52 candidate, < 0.65 high-similarity).
-        var wide61Suggestions = SqlMetadataService.RankColumnSuggestions(
+        var wide61Suggestions = ColumnSuggestions.RankColumnSuggestions(
             "user_id",
             wide61Rows,
             [(null, "dbo", "WideTable61")]);
@@ -760,7 +760,7 @@ public sealed class AuditGapRegressionTests
             }
         }
 
-        var multiTableSuggestions = SqlMetadataService.RankColumnSuggestions(
+        var multiTableSuggestions = ColumnSuggestions.RankColumnSuggestions(
             "nonexistent_xyz",
             multiTableRows,
             [
@@ -778,7 +778,7 @@ public sealed class AuditGapRegressionTests
     [Fact]
     public void Sql207_CrossDatabaseThreePartNames_ExtractsRespectsAllowedDatabases_AndFormatsDatabasePrefix()
     {
-        var refs = SqlMetadataService.ExtractReferencedObjectNames(
+        var refs = ErrorReferences.ExtractReferencedObjectNames(
             """
             WITH SyncTask AS (SELECT id FROM IntegrationDb.dbo.SyncTask)
             SELECT s.bad_a, l.bad_b, o.bad_c
@@ -798,7 +798,7 @@ public sealed class AuditGapRegressionTests
             refs);
 
         // Regex fallback path on malformed SQL also supports 3-part & omitted-schema names while skipping 4-part linked servers.
-        var fallbackRefs = SqlMetadataService.ExtractReferencedObjectNames(
+        var fallbackRefs = ErrorReferences.ExtractReferencedObjectNames(
             "SELECT FROM IntegrationDb.dbo.SyncTask INNER JOIN [AuditLogDb]..[ApiAudit] ON JOIN LinkedSrv.IntegrationDb.dbo.RemoteIgnored");
         Assert.Equal(
             [
@@ -812,7 +812,7 @@ public sealed class AuditGapRegressionTests
             database: "AppDb",
             allowedDatabases: ["AppDb", "IntegrationDb", "AuditLogDb"],
             allowCrossDatabase: true);
-        var scope = SqlMetadataService.ResolveReferencedObjectScope(
+        var scope = ReferenceScope.ResolveReferencedObjectScope(
             [
                 (null, "dbo", "LocalOrders"),
                 ("IntegrationDb", "dbo", "SyncTask"),
@@ -833,7 +833,7 @@ public sealed class AuditGapRegressionTests
             database: "AppDb",
             allowedDatabases: ["AppDb", "IntegrationDb"],
             allowCrossDatabase: false);
-        var singleScope = SqlMetadataService.ResolveReferencedObjectScope(
+        var singleScope = ReferenceScope.ResolveReferencedObjectScope(
             [
                 ("AppDb", "dbo", "LocalOrders"),
                 ("IntegrationDb", "dbo", "SyncTask")
@@ -844,7 +844,7 @@ public sealed class AuditGapRegressionTests
         Assert.Contains(singleScope.SkippedNotes, n => n.Contains("IntegrationDb.dbo.SyncTask", StringComparison.Ordinal) && n.Contains("allowCrossDatabase=false", StringComparison.Ordinal));
 
         // Ranking keeps same-named tables isolated by database and prefixes cross-DB objects with Database.Schema.Object.
-        var crossDbRanked = SqlMetadataService.RankColumnSuggestions(
+        var crossDbRanked = ColumnSuggestions.RankColumnSuggestions(
             ["sync_stat", "unknown_col"],
             [
                 ("AppDb", "dbo", "SyncTask", "sync_stat"),

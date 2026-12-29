@@ -12,12 +12,12 @@ public sealed class StructureObjectNameMapperTests
     [InlineData("VWP_CustomerOrder", "CustomerOrder")]
     public void MapStructureObjectName_StripsKnownViewPrefixes(string name, string expected)
     {
-        Assert.Equal(expected, SqlMetadataService.MapStructureObjectName(name));
+        Assert.Equal(expected, ObjectNames.MapStructureObjectName(name));
     }
 
     [Fact]
     public void MapStructureObjectName_ReturnsNullForPlainObjectName()
     {
-        Assert.Null(SqlMetadataService.MapStructureObjectName("CustomerOrder"));
+        Assert.Null(ObjectNames.MapStructureObjectName("CustomerOrder"));
     }
 }

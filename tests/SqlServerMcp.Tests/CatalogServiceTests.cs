@@ -51,11 +51,11 @@ public sealed class CatalogServiceTests
     {
         var source = SqlServerRouterTests.Router().Lookup("dev", "Test").Metadata;
         var filter = CatalogService.BuildFindObjectsFilter(" x ", ["table"], null, null);
-        var first = new SqlMetadataService.ObjectMatchRow(1, "dbo", "T", "U", "USER_TABLE",
+        var first = new ObjectMatchRow(1, "dbo", "T", "U", "USER_TABLE",
             null, null, default, default, "X", true, false, false, true, false);
         var partial = first with { ObjectId = 2, ObjectName = "T2" };
         var rows = new[] { first, first with { ColumnName = "x" } }
-            .Concat(Enumerable.Repeat(partial, SqlMetadataService.FindObjectsScanLimit - 1)).ToArray();
+            .Concat(Enumerable.Repeat(partial, ObjectModels.FindObjectsScanLimit - 1)).ToArray();
         var page = JsonSerializer.SerializeToElement(source.Catalog.BuildFindObjectsPage(rows, filter, 4, null, 0),
             JsonResponse.Options);
         Assert.True(page.GetProperty("scanTruncated").GetBoolean());

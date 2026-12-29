@@ -145,10 +145,10 @@ public sealed class LocalCompareServiceTests : IDisposable
         File.WriteAllText(_path, script, Encoding.GetEncoding(codePage));
         var length = new FileInfo(_path).Length;
         var match = await LocalCompareService.CompareModuleAsync("SampleDb", "dbo", "审]核", _path,
-            SqlMetadataService.BuildDiffOutputOptions(1, "summary", 1, 0), (schema, name, _) =>
+            ModuleDiff.BuildDiffOutputOptions(1, "summary", 1, 0), (schema, name, _) =>
             {
                 File.WriteAllText(_path, "CREATE PROC dbo.Other AS SELECT -1");
-                return Task.FromResult(new SqlMetadataService.ModuleDefinitionInfo(schema, name, "procedure",
+                return Task.FromResult(new ModuleDefinitionInfo(schema, name, "procedure",
                     "SQL_STORED_PROCEDURE", default, default, true, false, script));
             }, default);
 
@@ -166,8 +166,8 @@ public sealed class LocalCompareServiceTests : IDisposable
         const string header = "CREATE PROC [sampleDb].[dbo].[Audit] AS\n";
         File.WriteAllText(_path, header + "SELECT 10;\nSELECT 2;\nSELECT 30;");
         var result = await LocalCompareService.CompareModuleAsync("SampleDb", "dbo", "Audit", _path,
-            SqlMetadataService.BuildDiffOutputOptions(0, "compact", 1, 1), (schema, name, _) =>
-                Task.FromResult(new SqlMetadataService.ModuleDefinitionInfo(schema, name, "procedure",
+            ModuleDiff.BuildDiffOutputOptions(0, "compact", 1, 1), (schema, name, _) =>
+                Task.FromResult(new ModuleDefinitionInfo(schema, name, "procedure",
                     "SQL_STORED_PROCEDURE", default, default, true, false,
                     header + "SELECT 1;\nSELECT 2;\nSELECT 3;")), default);
 
@@ -183,7 +183,7 @@ public sealed class LocalCompareServiceTests : IDisposable
         : ILocalComparisonSource
     {
         public string Database => "SampleDb";
-        public Task<SqlMetadataService.ModuleDefinitionInfo> ReadModuleAsync(
+        public Task<ModuleDefinitionInfo> ReadModuleAsync(
             string schema, string name, CancellationToken token) => throw new InvalidOperationException();
         public Task<TableSchemaModel?> TryReadTableAsync(string schema, string name, CancellationToken token) =>
             read(schema, name, token);
@@ -227,7 +227,7 @@ public sealed class LocalCompareServiceTests : IDisposable
     {
         File.WriteAllText(_path, "CREATE TABLE dbo.Other (id int)");
         var parsed = TableScriptAnalyzer.Analyze(File.ReadAllText(_path), "dbo", "Audit");
-        var result = Assert.IsType<Dictionary<string, object?>>(SqlMetadataService.BuildTableComparisonResult(
+        var result = Assert.IsType<Dictionary<string, object?>>(TableComparison.BuildTableComparisonResult(
             "dbo", "Audit", new FileInfo(_path), parsed, null, true, false, null, null));
         Assert.Equal("local_invalid", result["status"]);
         var analysis = Assert.IsType<TableScriptAnalysis>(result["analysis"]);

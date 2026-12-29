@@ -1,3 +1,4 @@
+using SqlServerMcp.Core;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
 
@@ -94,12 +95,12 @@ internal static class TsqlValidation
 
         var objectRows = await source.LoadValidationObjectsAsync(localReferences, cancellationToken);
         var objectLookup = objectRows
-            .GroupBy(row => SqlMetadataService.BuildTargetKey(row.Schema, row.Name), StringComparer.OrdinalIgnoreCase)
+            .GroupBy(row => SqlText.BuildTargetKey(row.Schema, row.Name), StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
         var objectResults = new List<TsqlObjectValidation>();
         foreach (var reference in localReferences)
         {
-            var key = SqlMetadataService.BuildTargetKey(reference.Schema, reference.Name);
+            var key = SqlText.BuildTargetKey(reference.Schema, reference.Name);
             if (!objectLookup.TryGetValue(key, out var found))
             {
                 if (plannedModules?.Contains(key) == true)
@@ -163,7 +164,7 @@ internal static class TsqlValidation
                 continue;
             }
 
-            var key = SqlMetadataService.BuildTargetKey(binding.Schema, binding.Name);
+            var key = SqlText.BuildTargetKey(binding.Schema, binding.Name);
             if (!objectLookup.TryGetValue(key, out var found))
             {
                 continue;
@@ -206,7 +207,7 @@ internal static class TsqlValidation
         var lookup = await source.LoadValidationTypesAsync(uniqueTypes, cancellationToken);
         return uniqueTypes.Select(type =>
         {
-            var exists = lookup.TryGetValue(SqlMetadataService.BuildTargetKey(type.Schema, type.Name), out var isTableType);
+            var exists = lookup.TryGetValue(SqlText.BuildTargetKey(type.Schema, type.Name), out var isTableType);
             if (!exists)
             {
                 diagnostics.Add(new TsqlValidationDiagnostic(
@@ -229,7 +230,7 @@ internal static class TsqlValidation
 
     internal static void AddTargetParameterContractDiagnostics(
         IReadOnlyList<TsqlParameterDefinition> localParameters,
-        IReadOnlyList<SqlMetadataService.ValidationParameter> targetParameters,
+        IReadOnlyList<ValidationParameter> targetParameters,
         List<TsqlValidationDiagnostic> diagnostics,
         TsqlModuleTarget? module)
     {

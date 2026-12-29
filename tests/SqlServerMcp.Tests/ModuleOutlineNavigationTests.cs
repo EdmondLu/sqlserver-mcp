@@ -7,7 +7,7 @@ namespace SqlServerMcp.Tests;
 public sealed class ModuleOutlineNavigationTests
 {
     private static JsonElement Outline(string sql) =>
-        JsonSerializer.SerializeToElement(SqlMetadataService.BuildModuleOutline(
+        JsonSerializer.SerializeToElement(ModuleOutline.BuildModuleOutline(
             new("dbo", "Sample", "procedure", "SQL_STORED_PROCEDURE", default, default, true, false, sql)),
             JsonResponse.Options).GetProperty("outline");
 

@@ -10,7 +10,7 @@ public sealed class ModuleDefinitionSelectionTests
     public void KeywordLimitCountsOnlyDistinctNonblankTerms(int count, bool truncated)
     {
         var terms = Enumerable.Range(1, count).Select(i => $"item{i:D2}").ToArray();
-        var slice = SqlMetadataService.BuildModuleDefinitionSlice(
+        var slice = ModuleSlices.BuildModuleDefinitionSlice(
             "item01\nITEM20\nitem21", " item01 ", [" ", "ITEM01", .. terms.Skip(1)],
             null, null, 0, null, null, null, null, true, 500);
 
@@ -27,7 +27,7 @@ public sealed class ModuleDefinitionSelectionTests
     public void DefaultMatchLimitCountsLinesBeforeContextExpansion(int count, bool truncated)
     {
         var definition = string.Join('\n', Enumerable.Repeat("hit hit", count));
-        var slice = SqlMetadataService.BuildModuleDefinitionSlice(definition, "hit", null, null, 0, 500);
+        var slice = ModuleSlices.BuildModuleDefinitionSlice(definition, "hit", null, null, 0, 500);
 
         Assert.Equal(100, slice.MaxMatches);
         Assert.Equal(count, slice.TotalMatchingLines);
@@ -39,7 +39,7 @@ public sealed class ModuleDefinitionSelectionTests
     [Fact]
     public void EffectiveLimitsAreReportedEvenWhenContextIncludesAnotherHit()
     {
-        var slice = SqlMetadataService.BuildModuleDefinitionSlice(
+        var slice = ModuleSlices.BuildModuleDefinitionSlice(
             "hit\nhit\nother\nhit", "hit", null, null, null, 99, -1, 1, 0, null, true, 500);
 
         Assert.Equal(50, slice.ContextLines);
@@ -57,7 +57,7 @@ public sealed class ModuleDefinitionSelectionTests
     [InlineData(3, "")]
     public void OccurrenceSelectsFromAllHitsWithoutMatchLimitTruncation(int occurrence, string expected)
     {
-        var slice = SqlMetadataService.BuildModuleDefinitionSlice(
+        var slice = ModuleSlices.BuildModuleDefinitionSlice(
             "hit A\nhit B", "hit", null, null, null, 0, null, null, 1, occurrence, true, 500);
 
         Assert.Equal(expected, slice.Definition);
@@ -70,7 +70,7 @@ public sealed class ModuleDefinitionSelectionTests
     [Fact]
     public void OccurrenceStillReportsLineBudgetTruncation()
     {
-        var slice = SqlMetadataService.BuildModuleDefinitionSlice(
+        var slice = ModuleSlices.BuildModuleDefinitionSlice(
             "hit A\nhit B\ncontext", "hit", null, null, null, 0, 0, 1, 1, 2, true, 1);
 
         Assert.Equal([2], slice.MatchedLines);
@@ -81,7 +81,7 @@ public sealed class ModuleDefinitionSelectionTests
     [Fact]
     public void LineRangeMarksHitsWithoutApplyingKeywordMatchLimit()
     {
-        var slice = SqlMetadataService.BuildModuleDefinitionSlice(
+        var slice = ModuleSlices.BuildModuleDefinitionSlice(
             "hit A\nhit B\nhit C", "hit", null, 1, 2, 0, null, null, 1, null, true, 500);
 
         Assert.Equal([1, 2], slice.MatchedLines);

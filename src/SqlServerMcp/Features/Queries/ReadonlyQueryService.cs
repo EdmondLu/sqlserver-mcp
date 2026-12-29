@@ -9,7 +9,11 @@ using SqlServerMcp.Core;
 using SqlServerMcp.Core.Reports;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Sql;
-using static SqlServerMcp.Sql.SqlMetadataService;
+using static SqlServerMcp.Core.SqlText;
+using static SqlServerMcp.Sql.QueryResults;
+using static SqlServerMcp.Sql.ShowplanSummaryBuilder;
+using static SqlServerMcp.Sql.SqlParameters;
+using static SqlServerMcp.Sql.TableDescription;
 
 namespace SqlServerMcp.Features.Queries;
 

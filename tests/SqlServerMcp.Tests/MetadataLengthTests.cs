@@ -14,11 +14,11 @@ public sealed class MetadataLengthTests
     [InlineData("sysname", 256, "sysname")]
     public void CompactColumn_UsesDeclaredCapacityAndScale(string type, short bytes, string expected)
     {
-        var row = new SqlMetadataService.ColumnInfo(
-            1, "value", type, bytes, SqlMetadataService.NormalizeMaxLengthCharacters(bytes, type),
+        var row = new ColumnInfo(
+            1, "value", type, bytes, TableDescription.NormalizeMaxLengthCharacters(bytes, type),
             18, 4, true, false, false, null, null, null, null);
 
-        Assert.Equal($"value: {expected} NULL", SqlMetadataService.FormatCompactColumn(row, false, false));
+        Assert.Equal($"value: {expected} NULL", TableDescription.FormatCompactColumn(row, false, false));
     }
 
     [Theory]
@@ -29,7 +29,7 @@ public sealed class MetadataLengthTests
     [InlineData(32, "varbinary")]
     public void NormalizeMaxLengthCharacters_ReturnsNullForNonCharacterTypes(short maxLength, string dataType)
     {
-        Assert.Null(SqlMetadataService.NormalizeMaxLengthCharacters(maxLength, dataType));
+        Assert.Null(TableDescription.NormalizeMaxLengthCharacters(maxLength, dataType));
     }
 
     [Theory]
@@ -42,7 +42,7 @@ public sealed class MetadataLengthTests
         string dataType,
         int expected)
     {
-        Assert.Equal(expected, SqlMetadataService.NormalizeMaxLengthCharacters(maxLength, dataType));
+        Assert.Equal(expected, TableDescription.NormalizeMaxLengthCharacters(maxLength, dataType));
     }
 
     [Theory]
@@ -53,7 +53,7 @@ public sealed class MetadataLengthTests
         int maxLength,
         string systemTypeName)
     {
-        Assert.Null(SqlMetadataService.NormalizeResultMaxLengthCharacters(maxLength, systemTypeName));
+        Assert.Null(TableDescription.NormalizeResultMaxLengthCharacters(maxLength, systemTypeName));
     }
 
     [Theory]
@@ -65,6 +65,6 @@ public sealed class MetadataLengthTests
         string systemTypeName,
         int expected)
     {
-        Assert.Equal(expected, SqlMetadataService.NormalizeResultMaxLengthCharacters(maxLength, systemTypeName));
+        Assert.Equal(expected, TableDescription.NormalizeResultMaxLengthCharacters(maxLength, systemTypeName));
     }
 }

@@ -7,7 +7,7 @@ public sealed class UsageMatchingTests
     [Fact]
     public void AnalyzeUsageMatches_TreatsUnderscoresAsLiteralIdentifierCharacters()
     {
-        var source = new SqlMetadataService.UsageModuleSource(
+        var source = new UsageModuleSource(
             "dbo",
             "Caller",
             "procedure",
@@ -20,7 +20,7 @@ public sealed class UsageMatchingTests
             """,
             DateTime.UtcNow);
 
-        var matches = SqlMetadataService.AnalyzeUsageMatches(
+        var matches = UsageSearch.AnalyzeUsageMatches(
             source,
             "spappDSCM_domain_puRequest_UnAudit",
             "dbo",
@@ -37,7 +37,7 @@ public sealed class UsageMatchingTests
     [Fact]
     public void AnalyzeUsageMatches_ClassifiesDynamicSqlSeparately()
     {
-        var source = new SqlMetadataService.UsageModuleSource(
+        var source = new UsageModuleSource(
             "dbo",
             "Caller",
             "procedure",
@@ -45,7 +45,7 @@ public sealed class UsageMatchingTests
             "EXEC(N'EXEC reserve_yarn_suite_ids');",
             DateTime.UtcNow);
 
-        var match = Assert.Single(SqlMetadataService.AnalyzeUsageMatches(
+        var match = Assert.Single(UsageSearch.AnalyzeUsageMatches(
             source,
             "reserve_yarn_suite_ids",
             null,
@@ -58,7 +58,7 @@ public sealed class UsageMatchingTests
     [Fact]
     public void AnalyzeUsageMatches_DemotesCommentsAndExcludesThemFromExactIdentifierMode()
     {
-        var source = new SqlMetadataService.UsageModuleSource(
+        var source = new UsageModuleSource(
             "dbo",
             "Caller",
             "procedure",
@@ -66,12 +66,12 @@ public sealed class UsageMatchingTests
             "-- EXEC dbo.TargetProc;\nSELECT 1;",
             DateTime.UtcNow);
 
-        var ranked = Assert.Single(SqlMetadataService.AnalyzeUsageMatches(
+        var ranked = Assert.Single(UsageSearch.AnalyzeUsageMatches(
             source,
             "TargetProc",
             "dbo",
             "ranked"));
-        var exact = SqlMetadataService.AnalyzeUsageMatches(
+        var exact = UsageSearch.AnalyzeUsageMatches(
             source,
             "TargetProc",
             "dbo",
@@ -88,6 +88,6 @@ public sealed class UsageMatchingTests
     [InlineData("REGEX", "regex")]
     public void NormalizeUsageMatchMode_ReturnsSupportedModes(string? input, string expected)
     {
-        Assert.Equal(expected, SqlMetadataService.NormalizeUsageMatchMode(input));
+        Assert.Equal(expected, UsageSearch.NormalizeUsageMatchMode(input));
     }
 }

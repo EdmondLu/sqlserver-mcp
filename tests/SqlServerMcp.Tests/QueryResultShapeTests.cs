@@ -56,7 +56,7 @@ public sealed class QueryResultShapeTests
     [InlineData("time", 5, null, 0, "time(0)", 5)]
     public void ColumnTypes_UseSqlFacets(string type, int size, int? precision, int? scale, string expected, int length)
     {
-        var column = SqlMetadataService.BuildResultColumn("id", "id_2", 1, type, new TestColumn(size, precision, scale));
+        var column = QueryResults.BuildResultColumn("id", "id_2", 1, type, new TestColumn(size, precision, scale));
         var json = JsonSerializer.SerializeToElement(column, JsonResponse.Options);
         Assert.Equal(type, json.GetProperty("dataType").GetString());
         Assert.Equal(expected, json.GetProperty("sqlType").GetString());
@@ -84,7 +84,7 @@ public sealed class QueryResultShapeTests
         Assert.True(set.RowLimitTruncated);
         Assert.Equal(1, set.TextValuesTruncated);
         Assert.Equal(["a"], set.ColumnsWithTruncatedText);
-        var query = SqlMetadataService.BuildReadonlyQueryResult(set.Columns, set.Rows, true, null, "next",
+        var query = QueryResults.BuildReadonlyQueryResult(set.Columns, set.Rows, true, null, "next",
             true, 1, ["a"], 1, 100, 1, set.EstimatedBytes, "maxRows,maxTextLength", null, "SELECT 1",
             null, [], 1, rowFormat: format, includeColumnTypes: includeTypes);
         service.EnsureQueryResultBudget(query);
@@ -134,7 +134,7 @@ public sealed class QueryResultShapeTests
             sets.Add(set.ToBatchResultSet(1, 5, 100));
         }
 
-        var batch = SqlMetadataService.BuildReadonlyBatchResult(set.Columns, set.Rows, sets, count, count,
+        var batch = QueryResults.BuildReadonlyBatchResult(set.Columns, set.Rows, sets, count, count,
             false, 0, [], 5, 500, 100, 1, set.EstimatedBytes, null, [], 1, rowFormat: "compact");
         service.EnsureQueryResultBudget(batch);
         var json = JsonSerializer.SerializeToElement(batch, JsonResponse.Options);

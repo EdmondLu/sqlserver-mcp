@@ -12,12 +12,12 @@ public sealed class ModuleDefinitionSliceTests
     public void Outline_LineNumbersCanBeUsedDirectlyForSlicesAfterLexicalErrors()
     {
         const string definition = "CREATE PROC dbo.Sample AS\r\n-- 1. Header\r\nSELECT 'unterminated\r\n-- 二、处理\r\n";
-        var summary = SqlMetadataService.BuildModuleOutline(
+        var summary = ModuleOutline.BuildModuleOutline(
             new("dbo", "Sample", "procedure", "SQL_STORED_PROCEDURE", default, default, true, false, definition));
         using var json = System.Text.Json.JsonDocument.Parse(JsonResponse.Success(summary));
         var comments = json.RootElement.GetProperty("outline").GetProperty("sectionComments");
         var line = comments[1].GetProperty("line").GetInt32();
-        var slice = SqlMetadataService.BuildModuleDefinitionSlice(definition, null, line, line, null, 500);
+        var slice = ModuleSlices.BuildModuleDefinitionSlice(definition, null, line, line, null, 500);
         Assert.Equal(4, line);
         Assert.Equal("-- 二、处理", slice.Definition);
         Assert.Equal(slice.TotalLines, json.RootElement.GetProperty("lineCount").GetInt32());
@@ -36,7 +36,7 @@ public sealed class ModuleDefinitionSliceTests
                                   END
                                   """;
 
-        var slice = SqlMetadataService.BuildModuleDefinitionSlice(
+        var slice = ModuleSlices.BuildModuleDefinitionSlice(
             definition,
             "Customer",
             null,
@@ -62,7 +62,7 @@ public sealed class ModuleDefinitionSliceTests
     {
         const string definition = "CREATE PROC dbo.Sample\nAS\nBEGIN\n    SELECT Id\n    FROM dbo.Customer\nEND";
 
-        var fullNumbered = SqlMetadataService.BuildModuleDefinitionSlice(
+        var fullNumbered = ModuleSlices.BuildModuleDefinitionSlice(
             definition,
             null,
             null,
@@ -76,7 +76,7 @@ public sealed class ModuleDefinitionSliceTests
         Assert.Contains("1: CREATE PROC dbo.Sample", fullNumbered.Definition);
         Assert.Contains("5:     FROM dbo.Customer", fullNumbered.Definition);
 
-        var partialNumbered = SqlMetadataService.BuildModuleDefinitionSlice(
+        var partialNumbered = ModuleSlices.BuildModuleDefinitionSlice(
             definition,
             "Customer",
             null,
@@ -98,7 +98,7 @@ public sealed class ModuleDefinitionSliceTests
     {
         const string definition = "line 1\nline 2\nline 3\nline 4";
 
-        var slice = SqlMetadataService.BuildModuleDefinitionSlice(
+        var slice = ModuleSlices.BuildModuleDefinitionSlice(
             definition,
             null,
             2,
@@ -117,7 +117,7 @@ public sealed class ModuleDefinitionSliceTests
     {
         var definition = string.Join('\n', Enumerable.Range(1, 10).Select(line => $"line {line}"));
 
-        var slice = SqlMetadataService.BuildModuleDefinitionSlice(
+        var slice = ModuleSlices.BuildModuleDefinitionSlice(
             definition,
             null,
             null,
@@ -135,7 +135,7 @@ public sealed class ModuleDefinitionSliceTests
     [Fact]
     public void BuildModuleDefinitionSlice_RejectsInvalidLineRange()
     {
-        var ex = Assert.Throws<SqlMcpException>(() => SqlMetadataService.BuildModuleDefinitionSlice(
+        var ex = Assert.Throws<SqlMcpException>(() => ModuleSlices.BuildModuleDefinitionSlice(
             "line 1\nline 2",
             null,
             3,
@@ -158,7 +158,7 @@ public sealed class ModuleDefinitionSliceTests
                                   UPDATE A SET value=2
                                   """;
 
-        var slice = SqlMetadataService.BuildModuleDefinitionSlice(
+        var slice = ModuleSlices.BuildModuleDefinitionSlice(
             definition,
             null,
             ["UPDATE A", "INSERT INTO"],
@@ -182,7 +182,7 @@ public sealed class ModuleDefinitionSliceTests
     {
         var definition = string.Join('\n', Enumerable.Range(1, 12).Select(line => $"line {line}"));
 
-        var slice = SqlMetadataService.BuildModuleDefinitionSlice(
+        var slice = ModuleSlices.BuildModuleDefinitionSlice(
             definition,
             null,
             ["line 2", "line 10"],

@@ -8,10 +8,10 @@ using Serilog.Events;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Core.Validation;
-using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Features;
-using SqlServerMcp.Features.Catalog;
 using SqlServerMcp.Features.Batch;
+using SqlServerMcp.Features.Catalog;
+using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
 using SqlServerMcp.Sql;
@@ -199,7 +199,7 @@ public sealed class ToolContractFixTests : IDisposable
     public void PaginationPreservesTarget()
     {
         var query = CatalogService.BuildFindObjectsFilter("Item", null, null, null);
-        var first = new SqlMetadataService.ObjectMatchRow(1, "dbo", "ItemA", "U", "USER_TABLE",
+        var first = new ObjectMatchRow(1, "dbo", "ItemA", "U", "USER_TABLE",
             null, null, default, default, null, true, false, false, false, false);
         var page = _backend.Metadata.Catalog.BuildFindObjectsPage([first, first with { ObjectId = 2, ObjectName = "ItemB" }], query, 1, null, 0);
         var next = JsonSerializer.SerializeToElement(page, JsonResponse.Options).GetProperty("nextRequest");
@@ -210,7 +210,7 @@ public sealed class ToolContractFixTests : IDisposable
     [Fact]
     public void QueryPageIncludesTargetAndKeepsAdviceOutsideArguments()
     {
-        var result = SqlMetadataService.BuildReadonlyQueryResult([], [], true, null, "next", true, 0, [],
+        var result = QueryResults.BuildReadonlyQueryResult([], [], true, null, "next", true, 0, [],
             1, 100, 1, 0, "maxRows", null, "SELECT 1", null, [], 1, connection: "mirror", database: "SampleDb");
         var json = JsonSerializer.SerializeToElement(result, JsonResponse.Options);
         var next = json.GetProperty("nextRequest");

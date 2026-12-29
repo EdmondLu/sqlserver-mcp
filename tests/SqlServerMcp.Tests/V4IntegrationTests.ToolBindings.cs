@@ -1,6 +1,5 @@
 using System.IO.Compression;
 using System.Text.Json;
-using ModelContextProtocol.Protocol;
 using SqlServerMcp.Configuration;
 using SqlServerMcp.Core;
 using SqlServerMcp.Infrastructure;
@@ -59,7 +58,7 @@ public sealed partial class V4IntegrationTests
         static async Task<string> Read(SqlMetadataService metadata, string definition)
         {
             var modules = await metadata.MetadataCache.GetModulesAsync("Test",
-                _ => Task.FromResult<SqlMetadataService.UsageModuleSource[]>(
+                _ => Task.FromResult<UsageModuleSource[]>(
                     [new("dbo", "Probe", "procedure", "SQL_STORED_PROCEDURE", definition, DateTime.UnixEpoch, 1)]),
                 _ => Task.FromResult(new Dictionary<int, DateTime> { [1] = DateTime.UnixEpoch }), default);
             return Assert.Single(modules).Definition;

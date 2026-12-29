@@ -8,7 +8,7 @@ public sealed class UserSqlParameterTests
     [Fact]
     public void BuildUserSqlParameters_NormalizesNamesAndTypes()
     {
-        var parameters = SqlMetadataService.BuildUserSqlParameters(new Dictionary<string, object?>
+        var parameters = SqlParameters.BuildUserSqlParameters(new Dictionary<string, object?>
         {
             ["id"] = 42,
             ["@name"] = "Ada",
@@ -47,7 +47,7 @@ public sealed class UserSqlParameterTests
     [InlineData("dbo.id")]
     public void BuildUserSqlParameters_RejectsInvalidNames(string name)
     {
-        var ex = Assert.Throws<SqlMcpException>(() => SqlMetadataService.BuildUserSqlParameters(
+        var ex = Assert.Throws<SqlMcpException>(() => SqlParameters.BuildUserSqlParameters(
             new Dictionary<string, object?> { [name] = 1 }));
 
         Assert.Equal(ErrorCodes.ConfigInvalid, ex.ErrorCode);

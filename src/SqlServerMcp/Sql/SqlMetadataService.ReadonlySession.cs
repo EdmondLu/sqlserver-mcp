@@ -1,56 +1,10 @@
 using System.Data;
-using System.Text.Json;
 using Microsoft.Data.SqlClient;
-using SqlServerMcp.Infrastructure;
 
 namespace SqlServerMcp.Sql;
 
 public sealed partial class SqlMetadataService
 {
-    internal static IReadOnlyDictionary<string, object?>? ValidateSessionContext(
-        IReadOnlyDictionary<string, object?>? values)
-    {
-        if (values is null || values.Count == 0)
-        {
-            return null;
-        }
-
-        if (values.Count > 20)
-        {
-            throw new SqlMcpException(ErrorCodes.ConfigInvalid, "sessionContext accepts at most 20 entries.");
-        }
-
-        var normalized = new Dictionary<string, object?>(StringComparer.Ordinal);
-        foreach (var (key, raw) in values)
-        {
-            if (string.IsNullOrWhiteSpace(key) || key.Length > 128)
-            {
-                throw new SqlMcpException(ErrorCodes.ConfigInvalid, "sessionContext keys must be nonblank and at most 128 characters.");
-            }
-
-            if (raw is JsonElement { ValueKind: JsonValueKind.Undefined })
-            {
-                throw new SqlMcpException(ErrorCodes.ConfigInvalid, "Undefined sessionContext value.");
-            }
-
-            var value = NormalizeParameterValue(raw);
-            normalized[key] = value switch
-            {
-                null => null,
-                string text when text.Length <= 4000 => text,
-                bool or byte or short or int or long or decimal => value,
-                sbyte or ushort or uint => Convert.ToInt64(value),
-                ulong number => (decimal)number,
-                float number when float.IsFinite(number) => number,
-                double number when double.IsFinite(number) => number,
-                _ => throw new SqlMcpException(ErrorCodes.ConfigInvalid,
-                    "sessionContext values must be null, boolean, finite numbers or strings of at most 4000 characters.")
-            };
-        }
-
-        return normalized;
-    }
-
     // The caller owns the connection and disposes this scope after the reader, before returning it to the pool.
     internal class ReadonlySession(SqlConnection connection, int timeout) : IAsyncDisposable
     {

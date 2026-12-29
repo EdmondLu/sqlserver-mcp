@@ -1,9 +1,9 @@
-using SqlServerMcp.Core;
-using SqlServerMcp.Features.LowCode;
 using System.Text;
 using System.Text.Json;
 using SqlServerMcp.Configuration;
+using SqlServerMcp.Core;
 using SqlServerMcp.Core.Validation;
+using SqlServerMcp.Features.LowCode;
 using SqlServerMcp.Features.Validation;
 using SqlServerMcp.Infrastructure;
 using SqlServerMcp.Mcp;
@@ -68,15 +68,15 @@ public sealed class ValidationServiceTests : IDisposable
         {
             Assert.Equal(token.Token, ct);
             calls.Add($"target:{target.Schema}.{target.Name}");
-            return Task.FromResult(new SqlMetadataService.ValidationTarget(
+            return Task.FromResult(new ValidationTarget(
                 target.Schema, target.Name, target.Type, state != "target_missing", []));
         }, (schema, name, ct) =>
         {
             Assert.Equal(token.Token, ct);
             calls.Add($"definition:{schema}.{name}");
             if (state == "target_missing") throw new SqlMcpException(ErrorCodes.ObjectNotFound, "Missing.");
-            if (state == "inconclusive") throw SqlMetadataService.BuildModuleDefinitionUnavailableException(schema, name, false, null);
-            return Task.FromResult(new SqlMetadataService.ModuleDefinitionInfo(schema, name, "procedure",
+            if (state == "inconclusive") throw ModuleOutline.BuildModuleDefinitionUnavailableException(schema, name, false, null);
+            return Task.FromResult(new ModuleDefinitionInfo(schema, name, "procedure",
                 "SQL_STORED_PROCEDURE", DateTime.UnixEpoch, DateTime.UnixEpoch, true, false,
                 state == "equivalent" ? Script : Script.Replace("SELECT 1", "SELECT 2")));
         });
@@ -109,8 +109,8 @@ public sealed class ValidationServiceTests : IDisposable
         Assert.StartsWith("modules[1]", error.Message);
 
         var service = new ValidationService(_source, _source.LowCode, (target, _) => Task.FromResult(
-            new SqlMetadataService.ValidationTarget(target.Schema, target.Name, target.Type, true, [])),
-            (schema, name, _) => Task.FromResult(new SqlMetadataService.ModuleDefinitionInfo(schema, name, "procedure",
+            new ValidationTarget(target.Schema, target.Name, target.Type, true, [])),
+            (schema, name, _) => Task.FromResult(new ModuleDefinitionInfo(schema, name, "procedure",
                 "SQL_STORED_PROCEDURE", DateTime.UnixEpoch, DateTime.UnixEpoch, true, false, Script)));
         var result = Json(await service.VerifyDeploymentSetAsync(
             [new("T", table + ".missing")],
@@ -152,7 +152,7 @@ public sealed class ValidationServiceTests : IDisposable
         var api = _source.Validation;
         var pathError = await Assert.ThrowsAsync<SqlMcpException>(() => api.ValidateTsqlFileAsync("relative.sql", null, default));
         Assert.Equal(ErrorCodes.ConfigInvalid, pathError.ErrorCode);
-        using (var file = File.Create(FilePath)) file.SetLength(SqlMetadataService.MaxCompareFileBytes + 1);
+        using (var file = File.Create(FilePath)) file.SetLength(ModuleComparison.MaxCompareFileBytes + 1);
         var sizeError = await Assert.ThrowsAsync<SqlMcpException>(() => api.ValidateDeploymentAsync(FilePath, null, null, false, default));
         Assert.Equal(ErrorCodes.ConfigInvalid, sizeError.ErrorCode);
         var tooMany = Enumerable.Repeat(new DeploymentModuleInput("P", FilePath), 100).ToArray();

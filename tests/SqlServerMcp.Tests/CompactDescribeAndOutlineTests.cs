@@ -15,8 +15,8 @@ namespace SqlServerMcp.Tests;
 
 public sealed class CompactDescribeAndOutlineTests
 {
-    private static SqlMetadataService.ColumnInfo Column(string name, string type = "int", short bytes = 4) =>
-        new(1, name, type, bytes, SqlMetadataService.NormalizeMaxLengthCharacters(bytes, type),
+    private static ColumnInfo Column(string name, string type = "int", short bytes = 4) =>
+        new(1, name, type, bytes, TableDescription.NormalizeMaxLengthCharacters(bytes, type),
             18, 4, true, false, false, null, null, null, null);
 
     [Theory]
@@ -24,8 +24,8 @@ public sealed class CompactDescribeAndOutlineTests
     [InlineData(" SUMMARY ")]
     public void CompactPreset_DisablesAllExtras(string mode)
     {
-        Assert.Equal(new SqlMetadataService.DescribeTablePreset("compact", false, false, false, false, false, false),
-            SqlMetadataService.BuildDescribeTablePreset(mode));
+        Assert.Equal(new DescribeTablePreset("compact", false, false, false, false, false, false),
+            TableDescription.BuildDescribeTablePreset(mode));
     }
 
     [Theory]
@@ -37,9 +37,9 @@ public sealed class CompactDescribeAndOutlineTests
     [InlineData("full")]
     public void ExistingPresets_PreserveStructuredColumnsAndOnlyFullEnablesTriggers(string? mode)
     {
-        var preset = SqlMetadataService.BuildDescribeTablePreset(mode);
+        var preset = TableDescription.BuildDescribeTablePreset(mode);
         Assert.Equal(mode == "full", preset.IncludeTriggers);
-        var (columns, selection) = SqlMetadataService.FormatDescribeColumns(
+        var (columns, selection) = TableDescription.FormatDescribeColumns(
             [Column("name", "nvarchar", 100)], preset.Mode == "compact", preset.IncludeDefaults,
             preset.IncludeDescriptions, null, null);
         Assert.Null(selection);
@@ -62,14 +62,14 @@ public sealed class CompactDescribeAndOutlineTests
             Column("amount", "decimal") with { DefaultDefinition = "((0))", Nullable = false },
             Column("total") with { Computed = true, ComputedDefinition = "([amount]+1)" }
         };
-        var (columns, _) = SqlMetadataService.FormatDescribeColumns(rows, true, true, true, null, null);
+        var (columns, _) = TableDescription.FormatDescribeColumns(rows, true, true, true, null, null);
         Assert.Equal(new[]
         {
             "id: bigint NOT NULL IDENTITY", "name: nvarchar(50) NULL",
             "list_sql: nvarchar(max) NULL -- 列表查询脚本", "amount: decimal(18,4) NOT NULL DEFAULT ((0))",
             "total: int NULL COMPUTED"
         }, Assert.IsType<string[]>(columns));
-        var (minimal, _) = SqlMetadataService.FormatDescribeColumns(rows, true, false, false, null, null);
+        var (minimal, _) = TableDescription.FormatDescribeColumns(rows, true, false, false, null, null);
         Assert.Equal("list_sql: nvarchar(max) NULL", minimal[2]);
         Assert.Equal("amount: decimal(18,4) NOT NULL", minimal[3]);
     }
@@ -86,7 +86,7 @@ public sealed class CompactDescribeAndOutlineTests
     public void ColumnPattern_IsCaseInsensitiveAndOnlyStarAndPercentAreWildcards(string pattern, string expected)
     {
         var rows = new[] { Column("id"), Column("list_SQL"), Column("search_sql"), Column("sqlText") };
-        var (columns, selection) = SqlMetadataService.FormatDescribeColumns(rows, true, false, false, null, pattern);
+        var (columns, selection) = TableDescription.FormatDescribeColumns(rows, true, false, false, null, pattern);
         Assert.Equal(expected, string.Join(",", columns.Cast<string>().Select(c => c.Split(':')[0])));
         Assert.Equal(pattern, selection!.ColumnPattern);
         Assert.Equal(columns.Length, selection.ReturnedCount);
@@ -96,7 +96,7 @@ public sealed class CompactDescribeAndOutlineTests
     public void ColumnPattern_IntersectsRequestedNamesWithoutParsingFormattedStrings()
     {
         var rows = new[] { Column("id"), Column("list:sql"), Column("search_sql") };
-        var (columns, selection) = SqlMetadataService.FormatDescribeColumns(
+        var (columns, selection) = TableDescription.FormatDescribeColumns(
             rows, true, false, false, [" ID ", "LIST:sql", "list:sql", "unknown"], "sql");
         Assert.Equal("list:sql: int NULL", Assert.Single(columns));
         Assert.Equal(["LIST:sql"], selection!.Matched);
@@ -108,8 +108,8 @@ public sealed class CompactDescribeAndOutlineTests
     public void WideTable_CompactColumnsAreLessThanOneFifthOfStructuredPayload()
     {
         var rows = Enumerable.Range(1, 366).Select(i => Column($"col_{i}", "nvarchar", 100)).ToArray();
-        var compact = SqlMetadataService.FormatDescribeColumns(rows, true, false, false, null, null);
-        var shape = SqlMetadataService.FormatDescribeColumns(rows, false, false, false, null, null);
+        var compact = TableDescription.FormatDescribeColumns(rows, true, false, false, null, null);
+        var shape = TableDescription.FormatDescribeColumns(rows, false, false, false, null, null);
         Assert.Equal(366, compact.Columns.Length);
         Assert.True(JsonSerializer.Serialize(compact.Columns).Length * 5 < JsonSerializer.Serialize(shape.Columns).Length);
     }
@@ -117,9 +117,9 @@ public sealed class CompactDescribeAndOutlineTests
     [Fact]
     public void Triggers_GroupEventsAndPreserveOverviewFlag()
     {
-        var row = new SqlMetadataService.TriggerEventRow(1, "tr", "INSERT", true, true,
+        var row = new TriggerEventRow(1, "tr", "INSERT", true, true,
             new DateTime(2026, 1, 1), new DateTime(2026, 12, 21));
-        var triggers = SqlMetadataService.GroupTriggerEvents(
+        var triggers = TableDescription.GroupTriggerEvents(
             [row, row, row with { EventName = "UPDATE" }, row with { Id = 2, Name = "tr2", EventName = null }]);
         var json = JsonSerializer.SerializeToElement(triggers, JsonResponse.Options);
         Assert.Equal(2, json.GetArrayLength());
@@ -133,7 +133,7 @@ public sealed class CompactDescribeAndOutlineTests
     }
 
     private static JsonElement Outline(string definition) =>
-        JsonSerializer.SerializeToElement(SqlMetadataService.BuildModuleOutline(
+        JsonSerializer.SerializeToElement(ModuleOutline.BuildModuleOutline(
             new("dbo", "Sample", "procedure", "SQL_STORED_PROCEDURE", new DateTime(2025, 1, 1),
                 new DateTime(2026, 12, 21), true, false, definition)), JsonResponse.Options);
 
@@ -276,7 +276,7 @@ public sealed class CompactDescribeAndOutlineTests
         var service = new SqlMetadataService(options, factory,
             new ReadonlySqlGuard(options), ToolResponse.GetSuccessPayloadLengthBytes);
         var query = CatalogService.BuildFindObjectsFilter("order", ["trigger", "table"], "2026-12-21", "name");
-        var trigger = new SqlMetadataService.ObjectMatchRow(1, "dbo", "OrderAudit", "TR", "SQL_TRIGGER",
+        var trigger = new ObjectMatchRow(1, "dbo", "OrderAudit", "TR", "SQL_TRIGGER",
             null, "Orders", new DateTime(2026, 1, 1), new DateTime(2026, 12, 21), null,
             true, false, false, false, false);
         var table = trigger with { ObjectId = 2, ObjectType = "U", ObjectName = "Orders", ParentObject = null };

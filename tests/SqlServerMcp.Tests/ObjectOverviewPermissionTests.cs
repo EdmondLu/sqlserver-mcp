@@ -14,7 +14,7 @@ public sealed class ObjectOverviewPermissionTests
     private static Task<object[]> Rows(Exception? failure, string value) =>
         failure is null ? Task.FromResult<object[]>([value]) : Task.FromException<object[]>(failure);
 
-    private static readonly SqlMetadataService.DbObjectInfo Procedure =
+    private static readonly DbObjectInfo Procedure =
         new(1, "dbo", "Sample", "P", "SQL_STORED_PROCEDURE", default, default, null);
 
     [Fact]

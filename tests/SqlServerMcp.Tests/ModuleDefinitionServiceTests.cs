@@ -14,13 +14,13 @@ public sealed class ModuleDefinitionServiceTests
     {
         internal int Reads { get; private set; }
 
-        public Task<SqlMetadataService.ModuleDefinitionInfo> ReadModuleAsync(
+        public Task<ModuleDefinitionInfo> ReadModuleAsync(
             string schema, string name, CancellationToken cancellationToken)
         {
             Assert.Equal(("dbo", "P"), (schema, name));
             Reads++;
             cancellationToken.ThrowIfCancellationRequested();
-            return Task.FromResult(new SqlMetadataService.ModuleDefinitionInfo(
+            return Task.FromResult(new ModuleDefinitionInfo(
                 schema, name, "procedure", "SQL_STORED_PROCEDURE", default, default, true, false, Script));
         }
     }

@@ -25,15 +25,15 @@ internal static class ValidationExtensions
 internal sealed class ValidationService(
     SqlMetadataService source,
     IConfigPatchVerifier patches,
-    Func<TsqlModuleTarget, CancellationToken, Task<SqlMetadataService.ValidationTarget>> loadTarget,
-    Func<string, string, CancellationToken, Task<SqlMetadataService.ModuleDefinitionInfo>> readModule)
+    Func<TsqlModuleTarget, CancellationToken, Task<ValidationTarget>> loadTarget,
+    Func<string, string, CancellationToken, Task<ModuleDefinitionInfo>> readModule)
 {
     internal async Task<object> ValidateTsqlFileAsync(
         string filePath,
         string? detailLevel,
         CancellationToken cancellationToken)
     {
-        var decoded = await SqlFileTextDecoder.ReadSqlFileAsync(filePath, cancellationToken, SqlMetadataService.MaxCompareFileBytes);
+        var decoded = await SqlFileTextDecoder.ReadSqlFileAsync(filePath, cancellationToken, ModuleComparison.MaxCompareFileBytes);
         return await ValidateTsqlScriptAsync(decoded.Text, decoded.FullPath, detailLevel, cancellationToken);
     }
 
@@ -58,8 +58,8 @@ internal sealed class ValidationService(
         bool includeDiff,
         CancellationToken cancellationToken)
     {
-        var file = SqlMetadataService.GetReadableCompareFile(filePath);
-        var decoded = await SqlFileTextDecoder.ReadSqlFileAsync(file.FullName, cancellationToken, SqlMetadataService.MaxCompareFileBytes);
+        var file = ModuleComparison.GetReadableCompareFile(filePath);
+        var decoded = await SqlFileTextDecoder.ReadSqlFileAsync(file.FullName, cancellationToken, ModuleComparison.MaxCompareFileBytes);
         var script = decoded.Text;
         var analysis = TsqlScriptAnalyzer.Analyze(script);
         if (analysis.Module is { } module)
@@ -99,7 +99,7 @@ internal sealed class ValidationService(
             };
         }
 
-        var diffOptions = SqlMetadataService.BuildDiffOutputOptions(
+        var diffOptions = ModuleDiff.BuildDiffOutputOptions(
             contextLines: 3,
             diffMode: string.IsNullOrWhiteSpace(diffMode) ? "summary" : diffMode,
             maxHunks: null,
@@ -110,7 +110,7 @@ internal sealed class ValidationService(
                 analysis.Module.Schema,
                 analysis.Module.Name,
                 cancellationToken);
-            var comparison = SqlMetadataService.BuildModuleFileComparison(databaseModule, file, script, diffOptions);
+            var comparison = ModuleComparison.BuildModuleFileComparison(databaseModule, file, script, diffOptions);
             var matched = comparison.DifferenceKind is "exact_match" or "wrapper_only" or "format_only" or "comment_only";
             var state = matched ? "equivalent" : "definition_mismatch";
             var deploymentAssessment = EvaluateDeploymentReadiness(staticValidationPassed, state);
@@ -203,12 +203,12 @@ internal sealed class ValidationService(
             throw new SqlMcpException(ErrorCodes.ConfigInvalid, "script is required.");
         }
 
-        if (Encoding.UTF8.GetByteCount(script) > SqlMetadataService.MaxCompareFileBytes)
+        if (Encoding.UTF8.GetByteCount(script) > ModuleComparison.MaxCompareFileBytes)
         {
             throw new SqlMcpException(
                 ErrorCodes.ConfigInvalid,
                 "T-SQL script is too large.",
-                $"Maximum validation size is {SqlMetadataService.MaxCompareFileBytes} bytes.");
+                $"Maximum validation size is {ModuleComparison.MaxCompareFileBytes} bytes.");
         }
 
         var stopwatch = Stopwatch.StartNew();
@@ -220,7 +220,7 @@ internal sealed class ValidationService(
             diagnostics,
             plannedModules,
             cancellationToken);
-        var targets = new List<SqlMetadataService.ValidationTarget>(analysis.Modules.Length);
+        var targets = new List<ValidationTarget>(analysis.Modules.Length);
         foreach (var module in analysis.Modules)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -280,7 +280,7 @@ internal sealed class ValidationService(
             ["databaseWritten"] = false,
             ["source"] = sourceName,
             ["scriptLength"] = script.Length,
-            ["scriptSha256"] = SqlMetadataService.ComputeSha256Hex(script),
+            ["scriptSha256"] = SqlText.ComputeSha256Hex(script),
             ["syntaxValid"] = analysis.SyntaxValid,
             ["wrapper"] = new
             {
@@ -374,7 +374,7 @@ internal sealed class ValidationService(
                 "Pass at most 100 modules.");
         }
 
-        var diffOptions = SqlMetadataService.BuildDiffOutputOptions(
+        var diffOptions = ModuleDiff.BuildDiffOutputOptions(
             contextLines: 3,
             diffMode: string.IsNullOrWhiteSpace(diffMode) ? "summary" : diffMode,
             maxHunks: null,
@@ -393,13 +393,13 @@ internal sealed class ValidationService(
                 var (_, resolvedPlanSchema, resolvedPlanName) = source.ResolveComparisonTarget(
                     module.Schema,
                     module.Name);
-                plannedModules.Add(SqlMetadataService.BuildTargetKey(resolvedPlanSchema, resolvedPlanName));
+                plannedModules.Add(SqlText.BuildTargetKey(resolvedPlanSchema, resolvedPlanName));
             }
             catch (SqlMcpException)
             {
                 if (!string.IsNullOrWhiteSpace(module.Schema))
                 {
-                    plannedModules.Add(SqlMetadataService.BuildTargetKey(module.Schema, module.Name));
+                    plannedModules.Add(SqlText.BuildTargetKey(module.Schema, module.Name));
                 }
             }
         }
@@ -486,7 +486,7 @@ internal sealed class ValidationService(
                     moduleSchema,
                     moduleName,
                     cancellationToken);
-                var comparison = SqlMetadataService.BuildModuleFileComparison(databaseModule, file, script, diffOptions);
+                var comparison = ModuleComparison.BuildModuleFileComparison(databaseModule, file, script, diffOptions);
                 var matched = comparison.DifferenceKind is "exact_match" or "wrapper_only" or "format_only" or "comment_only";
                 var deploymentAssessment = EvaluateDeploymentReadiness(
                     staticValidationPassed,
@@ -614,9 +614,9 @@ internal sealed class ValidationService(
             diffMode = diffOptions.Mode,
             onlyMismatches,
             includeDiff = effectiveIncludeDiff,
-            maxTotalTokens = SqlMetadataService.NormalizeDeploymentTokenBudget(maxTotalTokens),
+            maxTotalTokens = TableComparison.NormalizeDeploymentTokenBudget(maxTotalTokens),
             statusCounts,
-            deploymentState = SqlMetadataService.AggregateDeploymentState(items.Select(item => item["deploymentState"]?.ToString() ?? "inconclusive")),
+            deploymentState = TableComparison.AggregateDeploymentState(items.Select(item => item["deploymentState"]?.ToString() ?? "inconclusive")),
             truncated = budgeted.Truncated,
             truncationReason = budgeted.Truncated ? "maxTotalTokens" : null,
             items = budgeted.Items
@@ -804,7 +804,7 @@ internal sealed class ValidationService(
             .GroupBy(state => state, StringComparer.OrdinalIgnoreCase)
             .OrderBy(group => group.Key, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key, group => group.Count(), StringComparer.OrdinalIgnoreCase);
-        var deploymentState = SqlMetadataService.AggregateDeploymentState(items.Select(item => item.GetValueOrDefault("deploymentState")?.ToString() ?? "inconclusive"));
+        var deploymentState = TableComparison.AggregateDeploymentState(items.Select(item => item.GetValueOrDefault("deploymentState")?.ToString() ?? "inconclusive"));
         var selected = onlyMismatches
             ? items.Where(item => item.GetValueOrDefault("deploymentState")?.ToString() is not ("deployed" or "equivalent")).ToList()
             : items;
@@ -819,7 +819,7 @@ internal sealed class ValidationService(
             omittedCount = selected.Count - budgeted.Items.Count,
             onlyMismatches,
             includeDiff,
-            maxTotalTokens = SqlMetadataService.NormalizeDeploymentTokenBudget(maxTotalTokens),
+            maxTotalTokens = TableComparison.NormalizeDeploymentTokenBudget(maxTotalTokens),
             stateCounts,
             truncated = budgeted.Truncated,
             truncationReason = budgeted.Truncated ? "maxTotalTokens" : null,
